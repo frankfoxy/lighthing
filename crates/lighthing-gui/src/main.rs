@@ -57,7 +57,7 @@ use windows_sys::Win32::UI::Controls::{
     SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F5,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1,
     VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -155,6 +155,7 @@ const CMD_TOOLS_RUN_ENTER_TOP: usize = 2505;
 const CMD_TOOLS_QUICK_10: usize = 2506;
 const CMD_TOOLS_QUICK_36: usize = 2507;
 const CMD_TOOLS_OPEN_CFG_DIR: usize = 2508;
+const CMD_TOOLS_EDIT_CONFIG: usize = 2509;
 
 const CMD_HELP_SHORTCUTS: usize = 2601;
 const CMD_HELP_ABOUT: usize = 2602;
@@ -796,28 +797,38 @@ fn layout_children(st: &GuiState) {
     }
 }
 
-fn build_main_menu() -> HMENU {
+fn menu_label(base: &str, key: &str) -> String {
+    let k = key.trim();
+    if k.is_empty() || k.eq_ignore_ascii_case("none") || k.eq_ignore_ascii_case("disabled") {
+        base.to_string()
+    } else {
+        format!("{base}\t{k}")
+    }
+}
+
+fn build_main_menu(cfg: &AppConfig) -> HMENU {
+    let sc = &cfg.shortcuts;
     unsafe {
         let menu = CreateMenu();
 
         let m_file = CreatePopupMenu();
         AppendMenuW(m_file, MF_STRING, CMD_FILE_OPEN_ITEM, wide("&Open\tEnter").as_ptr());
-        AppendMenuW(m_file, MF_STRING, CMD_FILE_OPEN_PATH, wide("Open &Path\tCtrl+Enter").as_ptr());
-        AppendMenuW(m_file, MF_STRING, CMD_FILE_TERMINAL, wide("Open in &Terminal\tCtrl+Shift+T").as_ptr());
+        AppendMenuW(m_file, MF_STRING, CMD_FILE_OPEN_PATH, wide(&menu_label("Open &Path", &sc.open_path)).as_ptr());
+        AppendMenuW(m_file, MF_STRING, CMD_FILE_TERMINAL, wide(&menu_label("Open in &Terminal", &sc.open_terminal)).as_ptr());
         AppendMenuW(m_file, MF_SEPARATOR, 0, null());
-        AppendMenuW(m_file, MF_STRING, CMD_FILE_OPEN_INDEX, wide("Open &Index File...\tCtrl+O").as_ptr());
-        AppendMenuW(m_file, MF_STRING, CMD_FILE_PROPS, wide("P&roperties\tAlt+Enter").as_ptr());
+        AppendMenuW(m_file, MF_STRING, CMD_FILE_OPEN_INDEX, wide(&menu_label("Open &Index File...", &sc.open_index)).as_ptr());
+        AppendMenuW(m_file, MF_STRING, CMD_FILE_PROPS, wide(&menu_label("P&roperties", &sc.properties)).as_ptr());
         AppendMenuW(m_file, MF_SEPARATOR, 0, null());
         AppendMenuW(m_file, MF_STRING, CMD_FILE_CLOSE, wide("E&xit").as_ptr());
         AppendMenuW(menu, MF_POPUP, m_file as usize, wide("&File").as_ptr());
 
         let m_edit = CreatePopupMenu();
-        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_FILE, wide("&Copy File(s)\tCtrl+C").as_ptr());
-        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_PATH, wide("Copy Full &Path\tCtrl+Shift+C").as_ptr());
-        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_NAME, wide("Copy &Name\tCtrl+Alt+C").as_ptr());
-        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_WSL, wide("Copy &WSL Path\tAlt+Shift+C").as_ptr());
+        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_FILE, wide(&menu_label("&Copy File(s)", &sc.copy_file)).as_ptr());
+        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_PATH, wide(&menu_label("Copy Full &Path", &sc.copy_path)).as_ptr());
+        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_NAME, wide(&menu_label("Copy &Name", &sc.copy_name)).as_ptr());
+        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_WSL, wide(&menu_label("Copy &WSL Path", &sc.copy_wsl_path)).as_ptr());
         AppendMenuW(m_edit, MF_SEPARATOR, 0, null());
-        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_FIND, wide("&Focus Search\tCtrl+F").as_ptr());
+        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_FIND, wide(&menu_label("&Focus Search", &sc.focus_search)).as_ptr());
         AppendMenuW(menu, MF_POPUP, m_edit as usize, wide("&Edit").as_ptr());
 
         let m_view = CreatePopupMenu();
@@ -827,12 +838,12 @@ fn build_main_menu() -> HMENU {
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_QUICK_COL, wide("&Quick Select Column (键)").as_ptr());
         AppendMenuW(m_view, MF_SEPARATOR, 0, null());
         let m_sort = CreatePopupMenu();
-        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_NAME, wide("&Name").as_ptr());
-        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_PATH, wide("&Path").as_ptr());
-        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_SIZE, wide("&Size").as_ptr());
-        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_MOD, wide("Date &Modified").as_ptr());
+        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_NAME, wide(&menu_label("&Name", &sc.sort_name)).as_ptr());
+        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_PATH, wide(&menu_label("&Path", &sc.sort_path)).as_ptr());
+        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_SIZE, wide(&menu_label("&Size", &sc.sort_size)).as_ptr());
+        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_MOD, wide(&menu_label("Date &Modified", &sc.sort_modified)).as_ptr());
         AppendMenuW(m_view, MF_POPUP, m_sort as usize, wide("Sort &By").as_ptr());
-        AppendMenuW(m_view, MF_STRING, CMD_VIEW_REFRESH, wide("&Refresh\tF5").as_ptr());
+        AppendMenuW(m_view, MF_STRING, CMD_VIEW_REFRESH, wide(&menu_label("&Refresh", &sc.refresh)).as_ptr());
         AppendMenuW(m_view, MF_SEPARATOR, 0, null());
         let m_theme = CreatePopupMenu();
         AppendMenuW(m_theme, MF_STRING, CMD_VIEW_THEME_SYSTEM, wide("Follow &System").as_ptr());
@@ -850,17 +861,17 @@ fn build_main_menu() -> HMENU {
         AppendMenuW(menu, MF_POPUP, m_view as usize, wide("&View").as_ptr());
 
         let m_search = CreatePopupMenu();
-        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_CASE, wide("Match &Case\tAlt+C").as_ptr());
-        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_WHOLE, wide("Match &Whole Words\tAlt+W").as_ptr());
-        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_PATH, wide("Match &Path\tAlt+Q").as_ptr());
-        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_REGEX, wide("&Regular Expressions\tCtrl+R").as_ptr());
-        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_PINYIN, wide("Chinese &Pinyin Search\tAlt+Z").as_ptr());
+        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_CASE, wide(&menu_label("Match &Case", &sc.toggle_match_case)).as_ptr());
+        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_WHOLE, wide(&menu_label("Match &Whole Words", &sc.toggle_whole_word)).as_ptr());
+        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_PATH, wide(&menu_label("Match &Path", &sc.toggle_match_path)).as_ptr());
+        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_REGEX, wide(&menu_label("&Regular Expressions", &sc.toggle_regex)).as_ptr());
+        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_PINYIN, wide(&menu_label("Chinese &Pinyin Search", &sc.toggle_pinyin)).as_ptr());
         AppendMenuW(m_search, MF_SEPARATOR, 0, null());
-        AppendMenuW(m_search, MF_STRING, CMD_FOCUS_FILTER, wide("Select F&ilter\tCtrl+E").as_ptr());
+        AppendMenuW(m_search, MF_STRING, CMD_FOCUS_FILTER, wide(&menu_label("Select F&ilter", &sc.focus_filter)).as_ptr());
         AppendMenuW(m_search, MF_SEPARATOR, 0, null());
         for (i, (name, _)) in FILTERS.iter().enumerate() {
             let label = if i == 1 {
-                format!("&{name}\tAlt+F")
+                menu_label(&format!("&{name}"), &sc.toggle_folder_only)
             } else {
                 (*name).to_string()
             };
@@ -874,19 +885,19 @@ fn build_main_menu() -> HMENU {
         AppendMenuW(menu, MF_POPUP, m_search as usize, wide("&Search").as_ptr());
 
         let m_index = CreatePopupMenu();
-        AppendMenuW(m_index, MF_STRING, CMD_INDEX_INFO, wide("&Index Statistics & Health...\tCtrl+Shift+D").as_ptr());
+        AppendMenuW(m_index, MF_STRING, CMD_INDEX_INFO, wide(&menu_label("&Index Statistics & Health...", &sc.index_info)).as_ptr());
         AppendMenuW(m_index, MF_SEPARATOR, 0, null());
         AppendMenuW(m_index, MF_STRING, CMD_INDEX_MODE_MMAP, wide("Mode: &SSD-mmap (~12 MiB)").as_ptr());
         AppendMenuW(m_index, MF_STRING, CMD_INDEX_MODE_MEM, wide("Mode: In-&Memory (~345 MiB)").as_ptr());
         AppendMenuW(menu, MF_POPUP, m_index as usize, wide("&Index").as_ptr());
 
         let m_hist = CreatePopupMenu();
-        AppendMenuW(m_hist, MF_STRING, CMD_TOOLS_RUN_HISTORY, wide("&Run History...\tCtrl+G").as_ptr());
+        AppendMenuW(m_hist, MF_STRING, CMD_TOOLS_RUN_HISTORY, wide(&menu_label("&Run History...", &sc.run_history)).as_ptr());
         AppendMenuW(m_hist, MF_STRING, CMD_TOOLS_RUN_ENTER_TOP, wide("Enter Selects &Top Run Count").as_ptr());
         AppendMenuW(menu, MF_POPUP, m_hist as usize, wide("&History").as_ptr());
 
         let m_tools = CreatePopupMenu();
-        AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_RUN_HISTORY, wide("&Run History...\tCtrl+G").as_ptr());
+        AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_RUN_HISTORY, wide(&menu_label("&Run History...", &sc.run_history)).as_ptr());
         AppendMenuW(m_tools, MF_SEPARATOR, 0, null());
         AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_IME_OFF, wide("Auto Turn Off &IME in Search Box").as_ptr());
         AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_CLOSE_ON_EXEC, wide("&Hide Window on Execute").as_ptr());
@@ -895,6 +906,7 @@ fn build_main_menu() -> HMENU {
         AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_QUICK_10, wide("Quick Select: Alt+&0..9 (Top 10)").as_ptr());
         AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_QUICK_36, wide("Quick Select: Alt+0..9, &A..Z (Top 36)").as_ptr());
         AppendMenuW(m_tools, MF_SEPARATOR, 0, null());
+        AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_EDIT_CONFIG, wide("&Edit Config (lighthing.ini)").as_ptr());
         AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_OPEN_CFG_DIR, wide("Open Config &Folder").as_ptr());
         AppendMenuW(menu, MF_POPUP, m_tools as usize, wide("&Tools").as_ptr());
 
@@ -1629,8 +1641,15 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             st.save_config();
             sync_menu_checks(st);
         }
+        CMD_TOOLS_EDIT_CONFIG => {
+            let ini = AppConfig::ini_path();
+            if !ini.exists() {
+                st.save_config();
+            }
+            open_item(st.hwnd_main, &ini.to_string_lossy());
+        }
         CMD_TOOLS_OPEN_CFG_DIR => open_folder(st.hwnd_main, &AppConfig::config_dir()),
-        CMD_HELP_SHORTCUTS => dialogs::show_shortcuts_dialog(st.hwnd_main),
+        CMD_HELP_SHORTCUTS => dialogs::show_shortcuts_dialog(st.hwnd_main, &st.cfg),
         CMD_HELP_ABOUT => dialogs::show_about_dialog(st.hwnd_main),
         _ => {}
     }
@@ -1650,97 +1669,95 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
     let shift = GetKeyState(VK_SHIFT as i32) < 0;
     let alt = GetKeyState(VK_MENU as i32) < 0;
 
-    // 1. Alt + Shift + C -> Copy WSL path
-    if alt && shift && !ctrl && vk == b'C' as u16 {
-        handle_command(st, CMD_EDIT_COPY_WSL);
+    // 1. User-configured [Shortcuts] from lighthing.ini (checked BEFORE Alt+A..Z quick-select)
+    let matched_cmd = {
+        let sc = &st.cfg.shortcuts;
+        let cmd_bindings = [
+            (sc.copy_wsl_path.as_str(), CMD_EDIT_COPY_WSL),
+            (sc.copy_name.as_str(), CMD_EDIT_COPY_NAME),
+            (sc.copy_path.as_str(), CMD_EDIT_COPY_PATH),
+            (sc.open_terminal.as_str(), CMD_FILE_TERMINAL),
+            (sc.index_info.as_str(), CMD_INDEX_INFO),
+            (sc.focus_filter.as_str(), CMD_FOCUS_FILTER),
+            (sc.toggle_regex.as_str(), CMD_SEARCH_REGEX),
+            (sc.toggle_match_path.as_str(), CMD_SEARCH_PATH),
+            (sc.toggle_whole_word.as_str(), CMD_SEARCH_WHOLE),
+            (sc.toggle_match_case.as_str(), CMD_SEARCH_CASE),
+            (sc.toggle_pinyin.as_str(), CMD_SEARCH_PINYIN),
+            (sc.open_index.as_str(), CMD_FILE_OPEN_INDEX),
+            (sc.run_history.as_str(), CMD_TOOLS_RUN_HISTORY),
+            (sc.open_path.as_str(), CMD_FILE_OPEN_PATH),
+            (sc.properties.as_str(), CMD_FILE_PROPS),
+            (sc.refresh.as_str(), CMD_VIEW_REFRESH),
+            (sc.sort_name.as_str(), CMD_VIEW_SORT_NAME),
+            (sc.sort_path.as_str(), CMD_VIEW_SORT_PATH),
+            (sc.sort_size.as_str(), CMD_VIEW_SORT_SIZE),
+            (sc.sort_modified.as_str(), CMD_VIEW_SORT_MOD),
+        ];
+        cmd_bindings
+            .iter()
+            .find(|(spec, _)| config::chord_matches(spec, ctrl, alt, shift, vk))
+            .map(|(_, cmd)| *cmd)
+    };
+    if let Some(cmd) = matched_cmd {
+        handle_command(st, cmd);
         return true;
     }
-    // 2. Ctrl + Alt + C -> Copy File Name
-    if ctrl && alt && !shift && vk == b'C' as u16 {
-        handle_command(st, CMD_EDIT_COPY_NAME);
+
+    if config::chord_matches(&st.cfg.shortcuts.focus_search, ctrl, alt, shift, vk) {
+        focus_search_select_all(st);
         return true;
     }
-    // 3. Ctrl + Shift shortcuts
-    if ctrl && shift && !alt {
-        match vk {
-            x if x == b'C' as u16 => {
-                handle_command(st, CMD_EDIT_COPY_PATH);
-                return true;
+    if config::chord_matches(&st.cfg.shortcuts.toggle_folder_only, ctrl, alt, shift, vk) {
+        let next = if st.filter_idx == 1 {
+            st.prev_non_folder_filter
+        } else {
+            1
+        };
+        set_filter_index(st, next);
+        return true;
+    }
+    if config::chord_matches(&st.cfg.shortcuts.copy_file, ctrl, alt, shift, vk) {
+        let focus = GetFocus();
+        let mut copy_file = focus != st.hwnd_edit;
+        if !copy_file {
+            let mut s: u32 = 0;
+            let mut e: u32 = 0;
+            SendMessageW(
+                st.hwnd_edit,
+                EM_GETSEL,
+                &mut s as *mut _ as WPARAM,
+                &mut e as *mut _ as LPARAM,
+            );
+            if s == e {
+                copy_file = true;
             }
-            x if x == b'T' as u16 => {
-                handle_command(st, CMD_FILE_TERMINAL);
-                return true;
-            }
-            x if x == b'I' as u16 || x == b'D' as u16 => {
-                handle_command(st, CMD_INDEX_INFO);
-                return true;
-            }
-            _ => {}
+        }
+        if copy_file {
+            handle_command(st, CMD_EDIT_COPY_FILE);
+            return true;
         }
     }
-    // 4. Ctrl + key shortcuts
-    if ctrl && !alt && !shift {
-        match vk {
-            x if x == b'F' as u16 || x == b'L' as u16 => {
-                focus_search_select_all(st);
-                return true;
-            }
-            x if x == b'E' as u16 => {
-                handle_command(st, CMD_FOCUS_FILTER);
-                return true;
-            }
-            x if x == b'R' as u16 => {
-                handle_command(st, CMD_SEARCH_REGEX);
-                return true;
-            }
-            x if x == b'O' as u16 => {
-                handle_command(st, CMD_FILE_OPEN_INDEX);
-                return true;
-            }
-            x if x == b'J' as u16 || x == b'G' as u16 => {
-                handle_command(st, CMD_TOOLS_RUN_HISTORY);
-                return true;
-            }
-            x if x == b'1' as u16 => {
-                set_sort_column(st, SortKey::Name);
-                return true;
-            }
-            x if x == b'2' as u16 => {
-                set_sort_column(st, SortKey::Path);
-                return true;
-            }
-            x if x == b'3' as u16 => {
-                set_sort_column(st, SortKey::Size);
-                return true;
-            }
-            x if x == b'4' as u16 => {
-                set_sort_column(st, SortKey::Modified);
-                return true;
-            }
-            x if x == b'C' as u16 => {
-                let focus = GetFocus();
-                let mut copy_file = focus != st.hwnd_edit;
-                if !copy_file {
-                    let mut s: u32 = 0;
-                    let mut e: u32 = 0;
-                    SendMessageW(st.hwnd_edit, EM_GETSEL, &mut s as *mut _ as WPARAM, &mut e as *mut _ as LPARAM);
-                    if s == e {
-                        copy_file = true;
-                    }
-                }
-                if copy_file {
-                    handle_command(st, CMD_EDIT_COPY_FILE);
-                    return true;
-                }
-            }
-            VK_RETURN => {
-                handle_command(st, CMD_FILE_OPEN_PATH);
-                return true;
-            }
-            _ => {}
-        }
+
+    // 2. Everything-compatible secondary aliases
+    if ctrl && shift && !alt && vk == b'I' as u16 {
+        handle_command(st, CMD_INDEX_INFO);
+        return true;
     }
-    // 5. Alt + key shortcuts (Quick Select + search toggles)
+    if ctrl && !alt && !shift && vk == b'L' as u16 {
+        focus_search_select_all(st);
+        return true;
+    }
+    if ctrl && !alt && !shift && vk == b'J' as u16 {
+        handle_command(st, CMD_TOOLS_RUN_HISTORY);
+        return true;
+    }
+    if alt && !ctrl && !shift && vk == b'D' as u16 {
+        focus_search_select_all(st);
+        return true;
+    }
+
+    // 3. Alt + 0..9 / Alt + A..Z Quick Select (unclaimed Alt keys)
     if alt && !ctrl && !shift {
         let mut slot: Option<usize> = None;
         if st.cfg.quick_select_alt_mode >= 10 {
@@ -1763,44 +1780,8 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
             }
             return true;
         }
-        match vk {
-            x if x == b'F' as u16 => {
-                let next = if st.filter_idx == 1 {
-                    st.prev_non_folder_filter
-                } else {
-                    1
-                };
-                set_filter_index(st, next);
-                return true;
-            }
-            x if x == b'Q' as u16 => {
-                handle_command(st, CMD_SEARCH_PATH);
-                return true;
-            }
-            x if x == b'W' as u16 => {
-                handle_command(st, CMD_SEARCH_WHOLE);
-                return true;
-            }
-            x if x == b'C' as u16 => {
-                handle_command(st, CMD_SEARCH_CASE);
-                return true;
-            }
-            x if x == b'Z' as u16 => {
-                handle_command(st, CMD_SEARCH_PINYIN);
-                return true;
-            }
-            x if x == b'D' as u16 => {
-                focus_search_select_all(st);
-                return true;
-            }
-            VK_RETURN => {
-                handle_command(st, CMD_FILE_PROPS);
-                return true;
-            }
-            _ => {}
-        }
     }
-    // 6. Plain navigation & Two-step Enter
+    // 4. Plain navigation & Two-step Enter
     if !ctrl && !alt {
         match vk {
             VK_DOWN => {
@@ -1834,10 +1815,6 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
             }
             VK_F1 => {
                 handle_command(st, CMD_HELP_SHORTCUTS);
-                return true;
-            }
-            VK_F5 => {
-                handle_command(st, CMD_VIEW_REFRESH);
                 return true;
             }
             VK_ESCAPE => {
@@ -2017,7 +1994,7 @@ unsafe extern "system" fn wnd_proc(
             apply_window_dark_mode(hwnd, st.dark);
             let hinst = cs.hInstance;
 
-            st.hmenu_main = build_main_menu();
+            st.hmenu_main = build_main_menu(&st.cfg);
             if st.cfg.show_menu_bar {
                 SetMenu(hwnd, st.hmenu_main);
             }

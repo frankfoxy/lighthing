@@ -473,43 +473,71 @@ pub fn show_run_history_dialog(parent: HWND, history: Arc<Mutex<RunHistory>>, da
     }
 }
 
-pub fn show_shortcuts_dialog(hwnd: HWND) {
-    let text = "\
+pub fn show_shortcuts_dialog(hwnd: HWND, cfg: &AppConfig) {
+    let sc = &cfg.shortcuts;
+    let text = format!(
+        "\
 Navigation & Two-Step Enter:
   Up / Down           Move highlighted selection
   Enter               Unselected: select highest Run Count item; Selected: open it
   Alt+1..9 / Alt+0    Quick-select & open top 1..10 items
-  Ctrl+Enter          Open folder in Explorer
-  Alt+Enter           Properties
-  Ctrl+Shift+T        Open terminal in directory (wt -d)
+  {:<19} Open folder in Explorer
+  {:<19} Properties
+  {:<19} Open terminal in directory (wt -d)
 
 Clipboard Copy (Left-Hand):
-  Ctrl+C              Copy file(s) (CF_HDROP)
-  Ctrl+Shift+C        Copy full Windows path(s)
-  Ctrl+Alt+C          Copy file name(s)
-  Alt+Shift+C         Copy WSL path(s) (/mnt/...)
+  {:<19} Copy file(s) (CF_HDROP)
+  {:<19} Copy full Windows path(s)
+  {:<19} Copy file name(s)
+  {:<19} Copy WSL path(s) (/mnt/...)
 
 Filters & Search Modifiers (Left-Hand):
-  Alt+Z               Toggle Chinese Pinyin + English search
-  Ctrl+E              Focus & open Filter dropdown
-  Alt+F               Toggle Folder-only search
-  Alt+Q               Toggle Match Path
-  Alt+W               Toggle Match Whole Words
-  Alt+C               Toggle Match Case
-  Ctrl+R              Toggle Regular Expressions
+  {:<19} Toggle Chinese Pinyin + English search
+  {:<19} Focus & open Filter dropdown
+  {:<19} Toggle Folder-only search
+  {:<19} Toggle Match Path
+  {:<19} Toggle Match Whole Words
+  {:<19} Toggle Match Case
+  {:<19} Toggle Regular Expressions
 
-Window & Tools (Left-Hand + Everything Aliases):
-  Ctrl+1..4           Sort by Name / Path / Size / Date Modified
-  Ctrl+G / Ctrl+J     Run History manager
-  Ctrl+Shift+D / I    Index Statistics & Health
-  Ctrl+O              Open / switch .lthg index file
-  Ctrl+F / Alt+D      Focus & select search box
-  F5 / Esc            Refresh / Clear search or hide to tray
-  Alt+Shift+Space     Global show/hide hotkey";
+Window & Tools:
+  {}/{}/{}/{}  Sort by Name / Path / Size / Date Modified
+  {:<19} Run History manager (alias Ctrl+J)
+  {:<19} Index Statistics & Health (alias Ctrl+Shift+I)
+  {:<19} Open / switch .lthg index file
+  {:<19} Focus & select search box (aliases Ctrl+L / Alt+D)
+  {} / Esc          Refresh / Clear search or hide to tray
+  Alt+Shift+Space     Global show/hide hotkey
+
+Config File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+        sc.open_path,
+        sc.properties,
+        sc.open_terminal,
+        sc.copy_file,
+        sc.copy_path,
+        sc.copy_name,
+        sc.copy_wsl_path,
+        sc.toggle_pinyin,
+        sc.focus_filter,
+        sc.toggle_folder_only,
+        sc.toggle_match_path,
+        sc.toggle_whole_word,
+        sc.toggle_match_case,
+        sc.toggle_regex,
+        sc.sort_name,
+        sc.sort_path,
+        sc.sort_size,
+        sc.sort_modified,
+        sc.run_history,
+        sc.index_info,
+        sc.open_index,
+        sc.focus_search,
+        sc.refresh,
+    );
     unsafe {
         MessageBoxW(
             hwnd,
-            wide(text).as_ptr(),
+            wide(&text).as_ptr(),
             wide("Lighthing — Keyboard Shortcuts").as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
@@ -566,13 +594,13 @@ pub fn show_index_info_dialog(
 
 pub fn show_about_dialog(hwnd: HWND) {
     let msg = concat!(
-        "Lighthing v0.2.1 (Phase 1)\n\n",
+        "Lighthing v0.2.4 (Phase 1)\n\n",
         "Ultra-lightweight hybrid NTFS/file search engine in pure Win32 + Rust.\n",
         "• Zstd-compressed 512-entry blocks + delta-varint trigram & ext pruning\n",
         "• Two-stage progressive Top-K sorting + lazy non-ASCII Pinyin mixed search\n",
         "• Native Windows Explorer IContextMenu + two-step Run Count Enter + Named Pipe IPC\n\n",
         "Repository: https://github.com/frankfoxy/lighthing\n",
-        "Config Dir: %LOCALAPPDATA%\\Lighthing\\"
+        "Config File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini"
     );
     unsafe {
         MessageBoxW(
