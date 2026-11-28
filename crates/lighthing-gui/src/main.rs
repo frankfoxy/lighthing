@@ -53,8 +53,8 @@ use windows_sys::Win32::UI::Controls::{
     LVM_SETSELECTIONMARK, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_GETDISPINFOW, LVN_ITEMCHANGED,
     LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_EX_LABELTIP,
     LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW,
-    NMLVDISPINFOW, NMLVKEYDOWN, NMMOUSE, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, SB_SETPARTS,
-    SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
+    NMLVDISPINFOW, NMLVKEYDOWN, NMMOUSE, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, SB_SETICON,
+    SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F5,
@@ -62,14 +62,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CheckMenuItem, CheckMenuRadioItem, CreateMenu, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
     FindWindowW, GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
     MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
     TrackPopupMenu, TranslateMessage, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW, IDYES, MB_ICONERROR,
+    ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, IDC_ARROW, IDYES, MB_ICONERROR,
     MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
@@ -91,10 +91,10 @@ use shell_menu::{
     CTX_TOP_COPY_PATH, CTX_TOP_COPY_WSL, CTX_TOP_OPEN_PATH, CTX_TOP_TERMINAL,
 };
 use theme::{
-    apply_control_theme, apply_listview_theme, apply_window_dark_mode, create_ui_font,
-    create_ui_font_bold, disable_ime_for_window, enable_dark_menus, enable_dpi_awareness,
-    is_system_dark_mode, load_app_icon, scale, set_header_sort_arrow, set_window_topmost, wide,
-    window_dpi, ThemePalette,
+    apply_combobox_theme, apply_control_theme, apply_listview_theme, apply_window_dark_mode,
+    create_ui_font, create_ui_font_bold, disable_ime_for_window, enable_dark_menus,
+    enable_dpi_awareness, is_system_dark_mode, load_app_icon, load_mono_icon, scale,
+    set_header_sort_arrow, set_window_topmost, wide, window_dpi, ThemePalette,
 };
 use tray::{TrayHandle, CMD_TRAY_EXIT, CMD_TRAY_SHOW, HOTKEY_TOGGLE_ID, WM_TRAY};
 
@@ -274,6 +274,7 @@ struct GuiState {
     hwnd_list: HWND,
     hwnd_header: HWND,
     hwnd_status: HWND,
+    status_icon: HICON,
     hmenu_main: HMENU,
     font: HFONT,
     font_bold: HFONT,
@@ -362,8 +363,9 @@ impl GuiState {
         apply_window_dark_mode(self.hwnd_main, self.dark);
         apply_listview_theme(self.hwnd_list, self.dark, &self.pal);
         apply_control_theme(self.hwnd_edit, self.dark);
-        apply_control_theme(self.hwnd_filter, self.dark);
+        apply_combobox_theme(self.hwnd_filter, self.dark);
         apply_control_theme(self.hwnd_status, self.dark);
+        update_status_bar_icon(self);
         unsafe {
             InvalidateRect(self.hwnd_main, null(), 1);
             InvalidateRect(self.hwnd_list, null(), 1);
@@ -691,6 +693,21 @@ fn update_status_bar(st: &GuiState) {
     }
 }
 
+fn update_status_bar_icon(st: &mut GuiState) {
+    if st.hwnd_status.is_null() {
+        return;
+    }
+    unsafe {
+        let icon_sz = scale(16, window_dpi(st.hwnd_main));
+        let new_icon = load_mono_icon(GetModuleHandleW(null()), st.dark, icon_sz);
+        SendMessageW(st.hwnd_status, SB_SETICON, 0, new_icon as LPARAM);
+        if !st.status_icon.is_null() {
+            let _ = DestroyIcon(st.status_icon);
+        }
+        st.status_icon = new_icon;
+    }
+}
+
 fn focus_search_select_all(st: &GuiState) {
     unsafe {
         SetFocus(st.hwnd_edit);
@@ -706,9 +723,9 @@ fn layout_children(st: &GuiState) {
         let w = (rc.right - rc.left).max(scale(420, dpi));
         let h = (rc.bottom - rc.top).max(scale(220, dpi));
 
-        let pad = scale(6, dpi);
-        let top_h = scale(26, dpi);
-        let status_h = if st.cfg.show_status_bar { scale(24, dpi) } else { 0 };
+        let pad = scale(5, dpi);
+        let top_h = scale(23, dpi);
+        let status_h = if st.cfg.show_status_bar { scale(22, dpi) } else { 0 };
         let filter_w = if st.cfg.show_filter_bar {
             scale(124, dpi)
         } else {
@@ -2026,7 +2043,7 @@ unsafe extern "system" fn wnd_proc(
                 null(),
             );
             SendMessageW(st.hwnd_filter, WM_SETFONT, st.font as WPARAM, 1);
-            apply_control_theme(st.hwnd_filter, st.dark);
+            apply_combobox_theme(st.hwnd_filter, st.dark);
             for (label, _) in FILTERS {
                 SendMessageW(st.hwnd_filter, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
             }
@@ -2127,6 +2144,7 @@ unsafe extern "system" fn wnd_proc(
             );
             SendMessageW(st.hwnd_status, WM_SETFONT, st.font as WPARAM, 1);
             apply_control_theme(st.hwnd_status, st.dark);
+            update_status_bar_icon(st);
 
             if !st.smoke_test {
                 st.tray = Some(TrayHandle::init(hwnd, true));
@@ -2491,6 +2509,10 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 st.tray = None;
+                if !st.status_icon.is_null() {
+                    let _ = DestroyIcon(st.status_icon);
+                    st.status_icon = null_mut();
+                }
                 for f in [st.font, st.font_bold] {
                     if !f.is_null() {
                         DeleteObject(f);
@@ -2843,6 +2865,7 @@ fn main() {
         hwnd_list: null_mut(),
         hwnd_header: null_mut(),
         hwnd_status: null_mut(),
+        status_icon: null_mut(),
         hmenu_main: null_mut(),
         font: null_mut(),
         font_bold: null_mut(),

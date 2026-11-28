@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, HICON, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
 };
 
-use crate::theme::{load_app_icon, wide};
+use crate::theme::{is_taskbar_dark_mode, load_mono_icon, wide};
 
 pub const WM_TRAY: u32 = WM_APP + 2;
 pub const HOTKEY_TOGGLE_ID: i32 = 1;
@@ -35,7 +35,7 @@ impl TrayHandle {
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
-        let icon = unsafe { load_app_icon(GetModuleHandleW(null()), 16) };
+        let icon = unsafe { load_mono_icon(GetModuleHandleW(null()), is_taskbar_dark_mode(), 16) };
         nid.hIcon = icon;
         let tip = wide("Lighthing — Hybrid File Search (Alt+Shift+Space)");
         let copy_len = tip.len().min(nid.szTip.len());

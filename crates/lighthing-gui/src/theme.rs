@@ -3,7 +3,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY, FF_DONTCARE, FW_BOLD,
+    CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE, FW_BOLD,
     FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -133,6 +133,40 @@ pub fn is_system_dark_mode() -> bool {
     status == 0 && val == 0
 }
 
+pub fn is_taskbar_dark_mode() -> bool {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = wide("SystemUsesLightTheme");
+    let mut val: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut val as *mut _ as *mut _,
+            &mut size,
+        )
+    };
+    if status == 0 {
+        val == 0
+    } else {
+        is_system_dark_mode()
+    }
+}
+
+pub fn apply_combobox_theme(hwnd: HWND, dark: bool) {
+    let theme = if dark {
+        wide("DarkMode_CFD")
+    } else {
+        wide("Explorer")
+    };
+    unsafe {
+        let _ = SetWindowTheme(hwnd, theme.as_ptr(), null());
+    }
+}
+
 pub fn apply_window_dark_mode(hwnd: HWND, dark: bool) {
     let val: i32 = i32::from(dark);
     unsafe {
@@ -175,7 +209,8 @@ pub fn apply_listview_theme(hwnd_list: HWND, dark: bool, pal: &ThemePalette) {
 }
 
 fn create_font_with_weight(dpi: u32, weight: i32) -> HFONT {
-    let height = -((13 * dpi as i32) / 96);
+    // Standard Windows 9 pt Segoe UI = -12 px @ 96 DPI (matches Everything at 100% scale).
+    let height = -((12 * dpi as i32 + 48) / 96);
     let face = wide("Segoe UI");
     unsafe {
         CreateFontW(
@@ -190,7 +225,7 @@ fn create_font_with_weight(dpi: u32, weight: i32) -> HFONT {
             DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            DEFAULT_QUALITY as u32,
+            CLEARTYPE_QUALITY as u32,
             FF_DONTCARE as u32,
             face.as_ptr(),
         )
@@ -250,12 +285,12 @@ pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
     }
 }
 
-/// Loads embedded icon resource ID 1 at the requested pixel size, falling back to `IDI_APPLICATION`.
-pub fn load_app_icon(hinst: HINSTANCE, size_px: i32) -> HICON {
+/// Loads an embedded `RT_GROUP_ICON` resource at the requested pixel size.
+pub fn load_icon_res(hinst: HINSTANCE, res_id: usize, size_px: i32) -> HICON {
     unsafe {
         let h = LoadImageW(
             hinst,
-            std::ptr::without_provenance::<u16>(1),
+            std::ptr::without_provenance::<u16>(res_id),
             IMAGE_ICON,
             size_px,
             size_px,
@@ -266,6 +301,16 @@ pub fn load_app_icon(hinst: HINSTANCE, size_px: i32) -> HICON {
         }
         LoadIconW(null_mut(), IDI_APPLICATION)
     }
+}
+
+/// Loads embedded main application icon (resource ID 1).
+pub fn load_app_icon(hinst: HINSTANCE, size_px: i32) -> HICON {
+    load_icon_res(hinst, 1, size_px)
+}
+
+/// Loads monochrome black/white icon (ID 2 = white glyph for dark UI, ID 3 = black glyph for light UI).
+pub fn load_mono_icon(hinst: HINSTANCE, light_glyph: bool, size_px: i32) -> HICON {
+    load_icon_res(hinst, if light_glyph { 2 } else { 3 }, size_px)
 }
 
 /// Configures Windows 10/11 undocumented `uxtheme.dll` dark popup menu mode so both Lighthing
