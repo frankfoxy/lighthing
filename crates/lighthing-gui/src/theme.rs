@@ -241,6 +241,37 @@ pub fn create_ui_font_bold(dpi: u32) -> HFONT {
     create_font_with_weight(dpi, FW_BOLD as i32)
 }
 
+fn create_font_custom(dpi: u32, pt_px: i32, weight: i32, face_name: &str) -> HFONT {
+    let height = -((pt_px * dpi as i32 + 48) / 96);
+    let face = wide(face_name);
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            FF_DONTCARE as u32,
+            face.as_ptr(),
+        )
+    }
+}
+
+pub fn create_micro_font_bold(dpi: u32) -> HFONT {
+    create_font_custom(dpi, 10, FW_BOLD as i32, "Segoe UI")
+}
+
+pub fn create_pinyin_font(dpi: u32) -> HFONT {
+    create_font_custom(dpi, 10, FW_BOLD as i32, "Microsoft YaHei UI")
+}
+
 pub fn set_header_sort_arrow(hwnd_list: HWND, active_col: i32, ascending: bool, num_cols: i32) {
     unsafe {
         let hdr = SendMessageW(hwnd_list, LVM_GETHEADER, 0, 0) as HWND;

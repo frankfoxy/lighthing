@@ -35,6 +35,7 @@
   "menu.view.sort.path": "路径(&P)",
   "menu.view.sort.size": "大小(&S)",
   "menu.view.sort.modified": "修改日期(&M)",
+  "menu.view.sort.folders_first": "文件夹置顶(&F)",
   "menu.view.refresh": "刷新(&R)",
   "menu.view.theme": "外观主题(&T)",
   "menu.view.theme.system": "跟随系统(&S)",
@@ -170,5 +171,5 @@
   "dlg.index_info.body": "索引文件：{path}\n文件大小：{file_mib} MiB (.lthg v1，拼音零膨胀)\n存储模式：{mode}\n总条目：{entries}（含目录 {dirs}）\n分块数量：{blocks} 块（512 条/块）\n扩展名数：{exts}  |  Trigram 数：{trigrams}\n原始文件名：{raw_mib} MiB -> Zstd-3：{comp_mib} MiB（压缩率 {ratio}x）\n拼音索引：{pinyin}\n\n进程私有内存：{priv_mib} MiB\n工作集内存：{ws_mib} MiB\n\n同步与高载保护默认策略：\n  高频增删冷却：{burst_on}（>{burst_ops} ops/s -> 冷却 {burst_sec}s）\n  磁盘高载避让：{disk_on}（>{disk_pct}% 占用 -> 延迟 {disk_sec}s）",
 
   "dlg.about.title": "关于 Lighthing",
-  "dlg.about.body": "Lighthing v0.2.5\n\n纯 Win32 + Rust 打造的高并发极速检索工具。\n• Zstd-3 压缩 512 条目块 + Delta-Varint Trigram / 扩展名剪枝\n• 支持 Hybrid（内存+磁盘混合）与 In-RAM（全内存）双模式 + 惰性拼音混搜\n• 提速版资源管理器右键 + BCP-47 多语言国际化 + lighthing.ini 配置\n\n项目主页：https://github.com/frankfoxy/lighthing\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini"
+  "dlg.about.body": "Lighthing v0.2.6\n\n纯 Win32 + Rust 打造的高并发极速检索工具。\n• Zstd-3 压缩 512 条目块 + Delta-Varint Trigram / 扩展名剪枝\n• 支持 Hybrid（内存+磁盘混合）与 In-RAM（全内存）双模式 + 惰性拼音混搜\n• 提速版资源管理器右键 + BCP-47 多语言国际化 + lighthing.ini 配置\n\n项目主页：https://github.com/frankfoxy/lighthing\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini"
 }

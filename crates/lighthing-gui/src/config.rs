@@ -102,6 +102,13 @@ pub struct AppConfig {
     pub show_status_bar: bool,
     pub show_quick_select_col: bool,
     pub pinyin_search: bool,
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub match_path: bool,
+    pub regex: bool,
+    pub filter_index: usize,
+    pub last_active_filter: usize,
+    pub folders_first: bool,
     pub ime_default_off: bool,
     pub close_window_on_execute: bool,
     pub double_quote_copy_path: bool,
@@ -285,6 +292,13 @@ impl Default for AppConfig {
             show_status_bar: true,
             show_quick_select_col: true,
             pinyin_search: true,
+            match_case: false,
+            whole_word: false,
+            match_path: false,
+            regex: false,
+            filter_index: 0,
+            last_active_filter: 1,
+            folders_first: false,
             ime_default_off: true,
             close_window_on_execute: false,
             double_quote_copy_path: false,
@@ -431,6 +445,41 @@ impl AppConfig {
             "pinyin_search" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.pinyin_search = b;
+                }
+            }
+            "match_case" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.match_case = b;
+                }
+            }
+            "whole_word" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.whole_word = b;
+                }
+            }
+            "match_path" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.match_path = b;
+                }
+            }
+            "regex" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.regex = b;
+                }
+            }
+            "filter_index" => {
+                if let Ok(n) = val.parse::<usize>() {
+                    self.filter_index = n.min(9);
+                }
+            }
+            "last_active_filter" => {
+                if let Ok(n) = val.parse::<usize>() {
+                    self.last_active_filter = n.clamp(1, 9);
+                }
+            }
+            "folders_first" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.folders_first = b;
                 }
             }
             "ime_default_off" => {
@@ -700,6 +749,13 @@ show_filter_bar = {}
 show_status_bar = {}
 show_quick_select_col = {}
 pinyin_search = {}
+match_case = {}
+whole_word = {}
+match_path = {}
+regex = {}
+filter_index = {}
+last_active_filter = {}
+folders_first = {}
 ime_default_off = {}
 close_window_on_execute = {}
 double_quote_copy_path = {}
@@ -766,6 +822,13 @@ idle_compact_secs = {}
             self.show_status_bar,
             self.show_quick_select_col,
             self.pinyin_search,
+            self.match_case,
+            self.whole_word,
+            self.match_path,
+            self.regex,
+            self.filter_index,
+            self.last_active_filter,
+            self.folders_first,
             self.ime_default_off,
             self.close_window_on_execute,
             self.double_quote_copy_path,
@@ -849,6 +912,13 @@ mod tests {
             context_menu_mode: ContextMenuMode::Fast,
             shell_menu_warmup: false,
             language: "zh-CN".into(),
+            match_case: true,
+            whole_word: true,
+            match_path: true,
+            regex: true,
+            filter_index: 4,
+            last_active_filter: 4,
+            folders_first: true,
             storage_mode: StorageMode::InMemory,
             quick_select_alt_mode: 36,
             terminal_cmd: "cmd.exe /K cd /d \"{dir}\"".into(),

@@ -35,6 +35,7 @@
   "menu.view.sort.path": "&Path",
   "menu.view.sort.size": "&Size",
   "menu.view.sort.modified": "Date &Modified",
+  "menu.view.sort.folders_first": "&Folders First",
   "menu.view.refresh": "&Refresh",
   "menu.view.theme": "&Theme",
   "menu.view.theme.system": "Follow &System",
@@ -170,5 +171,5 @@
   "dlg.index_info.body": "Index File: {path}\nFile Size: {file_mib} MiB (.lthg v1, +0 B for Pinyin)\nStorage Mode: {mode}\nEntries: {entries} ({dirs} folders)\nBlocks: {blocks} (512 entries/block)\nExtensions: {exts}  |  Trigrams: {trigrams}\nRaw Names: {raw_mib} MiB -> Zstd-3: {comp_mib} MiB ({ratio}x)\nPinyin Index: {pinyin}\n\nProcess Private RAM: {priv_mib} MiB\nWorking Set: {ws_mib} MiB\n\nSync & I/O Policy Defaults:\n  Burst Storm Cooldown: {burst_on} (>{burst_ops} ops/s -> wait {burst_sec}s)\n  Disk-Busy Defer: {disk_on} (>{disk_pct}% busy -> wait {disk_sec}s)",
 
   "dlg.about.title": "About Lighthing",
-  "dlg.about.body": "Lighthing v0.2.5\n\nUltra-lightweight hybrid NTFS/file search engine in pure Win32 + Rust.\n• Zstd-compressed 512-entry blocks + delta-varint trigram & ext pruning\n• Hybrid (RAM + Disk mmap) & In-RAM modes + lazy non-ASCII Pinyin search\n• Accelerated Explorer IContextMenu + BCP-47 I18N + lighthing.ini config\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini"
+  "dlg.about.body": "Lighthing v0.2.6\n\nUltra-lightweight hybrid NTFS/file search engine in pure Win32 + Rust.\n• Zstd-compressed 512-entry blocks + delta-varint trigram & ext pruning\n• Hybrid (RAM + Disk mmap) & In-RAM modes + lazy non-ASCII Pinyin search\n• Accelerated Explorer IContextMenu + BCP-47 I18N + lighthing.ini config\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini"
 }

@@ -1,19 +1,30 @@
 use std::ptr::null_mut;
 
 use lighthing_core::StorageMode;
-use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, FillRect, FrameRect,
-    GetStockObject, LineTo, MoveToEx, Polygon, Rectangle, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    HDC, HFONT, NULL_BRUSH, PS_SOLID, TRANSPARENT,
+    BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, FillRect, GetWindowDC, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
+    DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, HGDIOBJ,
+    SRCCOPY, TRANSPARENT,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, HICON, DI_NORMAL};
+use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetClientRect, GetMenuBarInfo, GetMenuItemInfoW, GetWindowRect, DI_NORMAL, HICON,
+    HMENU, MENUBARINFO, MENUITEMINFOW, MIIM_STRING, OBJID_MENU,
+};
 
 use crate::config::{FilterIndicatorStyle, StatusBarStyle};
 use crate::theme::{rgb, scale, wide};
 
+pub const WM_UAHDRAWMENU: u32 = 0x0091;
+pub const WM_UAHDRAWMENUITEM: u32 = 0x0092;
+
 const ODS_SELECTED: u32 = 0x0001;
+const ODS_HOTLIGHT: u32 = 0x0040;
+const ODS_INACTIVE: u32 = 0x0080;
+const ODS_NOACCEL: u32 = 0x0100;
 const ODS_COMBOBOXEDIT: u32 = 0x1000;
 
 #[derive(Clone, Copy)]
@@ -26,6 +37,398 @@ pub enum StatusIconKind {
     Hybrid,
     InRam,
     RamGauge,
+}
+
+#[inline]
+fn unpack_rgb(c: u32) -> (u8, u8, u8) {
+    ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8)
+}
+
+/// Top-down 32-bit BGRA DIB canvas with software SDF/supersampled anti-aliasing and GDI ClearType text support.
+struct Canvas {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    pixels: *mut u8,
+    w: i32,
+    h: i32,
+}
+
+impl Canvas {
+    unsafe fn new(ref_dc: HDC, w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(ref_dc);
+        if mem_dc.is_null() {
+            return None;
+        }
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        let mut bits: *mut std::ffi::c_void = null_mut();
+        let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if hbmp.is_null() || bits.is_null() {
+            if !hbmp.is_null() {
+                DeleteObject(hbmp as _);
+            }
+            DeleteDC(mem_dc);
+            return None;
+        }
+        let old_bmp = SelectObject(mem_dc, hbmp as _);
+        Some(Self {
+            mem_dc,
+            hbmp,
+            old_bmp,
+            pixels: bits as *mut u8,
+            w,
+            h,
+        })
+    }
+
+    fn fill_solid(&mut self, color: u32) {
+        let (r, g, b) = unpack_rgb(color);
+        let len = (self.w as usize) * (self.h as usize);
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.pixels, len * 4) };
+        for px in slice.chunks_exact_mut(4) {
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
+            px[3] = 255;
+        }
+    }
+
+    #[inline]
+    fn blend_px(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, alpha: f32) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || alpha <= 0.002 {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        let off = ((y * self.w + x) as usize) * 4;
+        unsafe {
+            let p = self.pixels.add(off);
+            let inv = 1.0 - a;
+            *p = ((*p as f32) * inv + (b as f32) * a + 0.5) as u8;
+            *p.add(1) = ((*p.add(1) as f32) * inv + (g as f32) * a + 0.5) as u8;
+            *p.add(2) = ((*p.add(2) as f32) * inv + (r as f32) * a + 0.5) as u8;
+            *p.add(3) = 255;
+        }
+    }
+
+    fn fill_rect_alpha(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32, alpha: f32) {
+        let (r, g, b) = unpack_rgb(color);
+        let sx = x0.max(0);
+        let sy = y0.max(0);
+        let ex = x1.min(self.w);
+        let ey = y1.min(self.h);
+        if sx >= ex || sy >= ey {
+            return;
+        }
+        if alpha >= 0.998 {
+            for y in sy..ey {
+                for x in sx..ex {
+                    let off = ((y * self.w + x) as usize) * 4;
+                    unsafe {
+                        let p = self.pixels.add(off);
+                        *p = b;
+                        *p.add(1) = g;
+                        *p.add(2) = r;
+                        *p.add(3) = 255;
+                    }
+                }
+            }
+        } else {
+            for y in sy..ey {
+                for x in sx..ex {
+                    self.blend_px(x, y, r, g, b, alpha);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_round_rect_aa(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        color: u32,
+        alpha: f32,
+    ) {
+        let (r, g, b) = unpack_rgb(color);
+        let hw = ((x1 - x0) * 0.5).max(0.0);
+        let hh = ((y1 - y0) * 0.5).max(0.0);
+        let rad = radius.min(hw).min(hh).max(0.0);
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let ix0 = (x0.floor() as i32 - 1).max(0);
+        let iy0 = (y0.floor() as i32 - 1).max(0);
+        let ix1 = (x1.ceil() as i32 + 1).min(self.w);
+        let iy1 = (y1.ceil() as i32 + 1).min(self.h);
+
+        for py in iy0..iy1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - (hh - rad);
+            for px in ix0..ix1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - (hw - rad);
+                let qx = dx.max(0.0);
+                let qy = dy.max(0.0);
+                let dist = (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - rad;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px(px, py, r, g, b, alpha * cov);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_round_rect_aa(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        stroke_w: f32,
+        color: u32,
+        alpha: f32,
+    ) {
+        let (r, g, b) = unpack_rgb(color);
+        let hw = ((x1 - x0) * 0.5).max(0.0);
+        let hh = ((y1 - y0) * 0.5).max(0.0);
+        let rad = radius.min(hw).min(hh).max(0.0);
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let half_s = stroke_w * 0.5;
+        let pad = half_s.ceil() as i32 + 2;
+        let ix0 = (x0.floor() as i32 - pad).max(0);
+        let iy0 = (y0.floor() as i32 - pad).max(0);
+        let ix1 = (x1.ceil() as i32 + pad).min(self.w);
+        let iy1 = (y1.ceil() as i32 + pad).min(self.h);
+
+        for py in iy0..iy1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - (hh - rad);
+            for px in ix0..ix1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - (hw - rad);
+                let qx = dx.max(0.0);
+                let qy = dy.max(0.0);
+                let dist = (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - rad;
+                let cov = (half_s + 0.5 - dist.abs()).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px(px, py, r, g, b, alpha * cov);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_line_aa(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stroke_w: f32,
+        color: u32,
+        alpha: f32,
+    ) {
+        let (r, g, b) = unpack_rgb(color);
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len_sq = vx * vx + vy * vy;
+        let half_s = stroke_w * 0.5;
+        let pad = half_s.ceil() as i32 + 2;
+        let ix0 = (x0.min(x1).floor() as i32 - pad).max(0);
+        let iy0 = (y0.min(y1).floor() as i32 - pad).max(0);
+        let ix1 = (x0.max(x1).ceil() as i32 + pad).min(self.w);
+        let iy1 = (y0.max(y1).ceil() as i32 + pad).min(self.h);
+
+        for py in iy0..iy1 {
+            let fy = py as f32 + 0.5;
+            for px in ix0..ix1 {
+                let fx = px as f32 + 0.5;
+                let dist = if len_sq <= 1e-6 {
+                    ((fx - x0).powi(2) + (fy - y0).powi(2)).sqrt()
+                } else {
+                    let t = (((fx - x0) * vx + (fy - y0) * vy) / len_sq).clamp(0.0, 1.0);
+                    let dx = fx - (x0 + t * vx);
+                    let dy = fy - (y0 + t * vy);
+                    (dx * dx + dy * dy).sqrt()
+                };
+                let cov = (half_s + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px(px, py, r, g, b, alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn stroke_polyline_aa(
+        &mut self,
+        pts: &[(f32, f32)],
+        closed: bool,
+        stroke_w: f32,
+        color: u32,
+        alpha: f32,
+    ) {
+        if pts.len() < 2 {
+            return;
+        }
+        let (r, g, b) = unpack_rgb(color);
+        let half_s = stroke_w * 0.5;
+        let mut min_x = pts[0].0;
+        let mut max_x = pts[0].0;
+        let mut min_y = pts[0].1;
+        let mut max_y = pts[0].1;
+        for &(x, y) in pts.iter().skip(1) {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let pad = half_s.ceil() as i32 + 2;
+        let ix0 = (min_x.floor() as i32 - pad).max(0);
+        let iy0 = (min_y.floor() as i32 - pad).max(0);
+        let ix1 = (max_x.ceil() as i32 + pad).min(self.w);
+        let iy1 = (max_y.ceil() as i32 + pad).min(self.h);
+
+        let seg_count = if closed { pts.len() } else { pts.len() - 1 };
+        for py in iy0..iy1 {
+            let fy = py as f32 + 0.5;
+            for px in ix0..ix1 {
+                let fx = px as f32 + 0.5;
+                let mut min_d = f32::MAX;
+                for i in 0..seg_count {
+                    let (ax, ay) = pts[i];
+                    let (bx, by) = pts[(i + 1) % pts.len()];
+                    let vx = bx - ax;
+                    let vy = by - ay;
+                    let len_sq = vx * vx + vy * vy;
+                    let d = if len_sq <= 1e-6 {
+                        ((fx - ax).powi(2) + (fy - ay).powi(2)).sqrt()
+                    } else {
+                        let t = (((fx - ax) * vx + (fy - ay) * vy) / len_sq).clamp(0.0, 1.0);
+                        let dx = fx - (ax + t * vx);
+                        let dy = fy - (ay + t * vy);
+                        (dx * dx + dy * dy).sqrt()
+                    };
+                    if d < min_d {
+                        min_d = d;
+                    }
+                }
+                let cov = (half_s + 0.5 - min_d).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px(px, py, r, g, b, alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn fill_circle_aa(&mut self, cx: f32, cy: f32, rad: f32, color: u32, alpha: f32) {
+        let (r, g, b) = unpack_rgb(color);
+        let ix0 = ((cx - rad).floor() as i32 - 1).max(0);
+        let iy0 = ((cy - rad).floor() as i32 - 1).max(0);
+        let ix1 = ((cx + rad).ceil() as i32 + 1).min(self.w);
+        let iy1 = ((cy + rad).ceil() as i32 + 1).min(self.h);
+
+        for py in iy0..iy1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in ix0..ix1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dist = (dx * dx + dy * dy).sqrt() - rad;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px(px, py, r, g, b, alpha * cov);
+                }
+            }
+        }
+    }
+
+    fn fill_poly_aa(&mut self, pts: &[(f32, f32)], color: u32, alpha: f32) {
+        if pts.len() < 3 {
+            return;
+        }
+        let (r, g, b) = unpack_rgb(color);
+        let mut min_x = pts[0].0;
+        let mut max_x = pts[0].0;
+        let mut min_y = pts[0].1;
+        let mut max_y = pts[0].1;
+        for &(x, y) in pts.iter().skip(1) {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let ix0 = (min_x.floor() as i32 - 1).max(0);
+        let iy0 = (min_y.floor() as i32 - 1).max(0);
+        let ix1 = (max_x.ceil() as i32 + 1).min(self.w);
+        let iy1 = (max_y.ceil() as i32 + 1).min(self.h);
+
+        const SUB: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+        for py in iy0..iy1 {
+            for px in ix0..ix1 {
+                let mut inside = 0u32;
+                for &sy in &SUB {
+                    let y = py as f32 + sy;
+                    for &sx in &SUB {
+                        let x = px as f32 + sx;
+                        let mut hit = false;
+                        let mut j = pts.len() - 1;
+                        for i in 0..pts.len() {
+                            let (xi, yi) = pts[i];
+                            let (xj, yj) = pts[j];
+                            if ((yi > y) != (yj > y))
+                                && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)
+                            {
+                                hit = !hit;
+                            }
+                            j = i;
+                        }
+                        if hit {
+                            inside += 1;
+                        }
+                    }
+                }
+                if inside > 0 {
+                    let cov = inside as f32 / 16.0;
+                    self.blend_px(px, py, r, g, b, alpha * cov);
+                }
+            }
+        }
+    }
+
+    unsafe fn blit_to(&self, dst: HDC, dx: i32, dy: i32) {
+        let _ = BitBlt(dst, dx, dy, self.w, self.h, self.mem_dc, 0, 0, SRCCOPY);
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_null() {
+                if !self.old_bmp.is_null() {
+                    SelectObject(self.mem_dc, self.old_bmp);
+                }
+                if !self.hbmp.is_null() {
+                    DeleteObject(self.hbmp as _);
+                }
+                DeleteDC(self.mem_dc);
+            }
+        }
+    }
 }
 
 pub fn filter_accent_color(idx: usize, dark: bool) -> u32 {
@@ -58,350 +461,239 @@ pub fn filter_accent_color(idx: usize, dark: bool) -> u32 {
     }
 }
 
-fn fill_solid(hdc: HDC, rc: &RECT, color: u32) {
-    unsafe {
-        let br = CreateSolidBrush(color);
-        FillRect(hdc, rc, br);
-        DeleteObject(br as _);
-    }
-}
+/// Draws SVG-exact anti-aliased filter micro-icon mapped from viewBox `0..14` onto `x0..x0+sz, y0..y0+sz`.
+fn draw_filter_icon_aa(cv: &mut Canvas, x0: f32, y0: f32, sz: f32, idx: usize, color: u32) {
+    let s = sz / 14.0;
+    let p = |vx: f32, vy: f32| -> (f32, f32) { (x0 + vx * s, y0 + vy * s) };
 
-fn draw_round_box(hdc: HDC, rc: &RECT, radius: i32, fill: Option<u32>, border: Option<u32>, pen_w: i32) {
-    unsafe {
-        let old_br = match fill {
-            Some(c) => SelectObject(hdc, CreateSolidBrush(c) as _),
-            None => SelectObject(hdc, GetStockObject(NULL_BRUSH)),
-        };
-        let old_pen = match border {
-            Some(c) => SelectObject(hdc, CreatePen(PS_SOLID, pen_w.max(1), c) as _),
-            None => SelectObject(hdc, CreatePen(PS_SOLID, 1, fill.unwrap_or(0)) as _),
-        };
-        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-        let used_br = SelectObject(hdc, old_br);
-        let used_pen = SelectObject(hdc, old_pen);
-        if fill.is_some() {
-            DeleteObject(used_br);
+    match idx {
+        0 => {
+            // Everything: 2x2 rounded grid; bottom-right filled 35%
+            let sw = (1.3 * s).max(1.0);
+            let r = 1.0 * s;
+            let (ax, ay) = p(1.8, 1.8);
+            let (bx, by) = p(6.2, 6.2);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, r, sw, color, 1.0);
+            let (ax, ay) = p(7.8, 1.8);
+            let (bx, by) = p(12.2, 6.2);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, r, sw, color, 1.0);
+            let (ax, ay) = p(1.8, 7.8);
+            let (bx, by) = p(6.2, 12.2);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, r, sw, color, 1.0);
+            let (ax, ay) = p(7.8, 7.8);
+            let (bx, by) = p(12.2, 12.2);
+            cv.fill_round_rect_aa(ax, ay, bx, by, r, color, 0.35);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, r, sw, color, 1.0);
         }
-        DeleteObject(used_pen);
+        1 => {
+            // Folder: fill 24% + outline
+            let pts = [
+                p(1.5, 2.8),
+                p(5.5, 2.8),
+                p(6.7, 4.0),
+                p(12.5, 4.0),
+                p(12.5, 11.3),
+                p(1.5, 11.3),
+            ];
+            cv.fill_poly_aa(&pts, color, 0.24);
+            cv.stroke_polyline_aa(&pts, true, (1.25 * s).max(1.0), color, 1.0);
+        }
+        2 => {
+            // Files: page + folded corner
+            let pts = [p(3.0, 1.8), p(8.3, 1.8), p(11.2, 4.7), p(11.2, 12.2), p(3.0, 12.2)];
+            let sw = (1.25 * s).max(1.0);
+            cv.stroke_polyline_aa(&pts, true, sw, color, 1.0);
+            let fold = [p(8.1, 1.8), p(8.1, 4.9), p(11.2, 4.9)];
+            cv.stroke_polyline_aa(&fold, false, (1.15 * s).max(1.0), color, 1.0);
+        }
+        3 => {
+            // Audio: beamed eighth notes
+            let beam = [p(5.5, 10.4), p(5.5, 3.1), p(11.2, 2.0), p(11.2, 9.2)];
+            cv.stroke_polyline_aa(&beam, false, (1.3 * s).max(1.0), color, 1.0);
+            let (cx1, cy1) = p(4.0, 10.5);
+            let (cx2, cy2) = p(9.7, 9.3);
+            cv.fill_circle_aa(cx1, cy1, 1.75 * s, color, 1.0);
+            cv.fill_circle_aa(cx2, cy2, 1.75 * s, color, 1.0);
+        }
+        4 => {
+            // Compressed: box 18% fill + zipper dashes + clasp
+            let (ax, ay) = p(2.0, 2.0);
+            let (bx, by) = p(12.0, 12.0);
+            cv.fill_round_rect_aa(ax, ay, bx, by, 1.5 * s, color, 0.18);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, 1.5 * s, (1.25 * s).max(1.0), color, 1.0);
+            for (y_a, y_b) in [(2.4, 3.8), (4.8, 6.2), (7.0, 8.0)] {
+                let (lx0, ly0) = p(7.0, y_a);
+                let (lx1, ly1) = p(7.0, y_b);
+                cv.stroke_line_aa(lx0, ly0, lx1, ly1, (1.25 * s).max(1.0), color, 1.0);
+            }
+            let (cx0, cy0) = p(5.4, 7.8);
+            let (cx1, cy1) = p(8.6, 10.2);
+            cv.fill_round_rect_aa(cx0, cy0, cx1, cy1, 0.6 * s, color, 1.0);
+        }
+        5 => {
+            // Document: outline + 3 lines
+            let (ax, ay) = p(2.4, 1.8);
+            let (bx, by) = p(11.6, 12.2);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, 1.2 * s, (1.25 * s).max(1.0), color, 1.0);
+            let lsw = (1.2 * s).max(1.0);
+            for (y, x_end) in [(4.8, 9.4), (7.1, 9.4), (9.4, 7.6)] {
+                let (lx0, ly0) = p(4.6, y);
+                let (lx1, ly1) = p(x_end, y);
+                cv.stroke_line_aa(lx0, ly0, lx1, ly1, lsw, color, 1.0);
+            }
+        }
+        6 => {
+            // Executable: app window + >_
+            let (ax, ay) = p(1.6, 2.4);
+            let (bx, by) = p(12.4, 11.6);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, 1.4 * s, (1.25 * s).max(1.0), color, 1.0);
+            let sw = (1.25 * s).max(1.0);
+            cv.stroke_polyline_aa(&[p(3.8, 5.6), p(5.8, 7.1), p(3.8, 8.6)], false, sw, color, 1.0);
+            let (lx0, ly0) = p(6.8, 8.8);
+            let (lx1, ly1) = p(9.6, 8.8);
+            cv.stroke_line_aa(lx0, ly0, lx1, ly1, sw, color, 1.0);
+        }
+        7 => {
+            // Image: frame + sun + mountain
+            let (ax, ay) = p(1.8, 2.2);
+            let (bx, by) = p(12.2, 11.8);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, 1.3 * s, (1.25 * s).max(1.0), color, 1.0);
+            let (sx, sy) = p(4.8, 5.2);
+            cv.fill_circle_aa(sx, sy, 1.1 * s, color, 1.0);
+            let mt = [p(2.6, 10.6), p(5.6, 7.4), p(7.7, 9.4), p(9.5, 7.7), p(11.5, 10.6)];
+            cv.stroke_polyline_aa(&mt, false, (1.2 * s).max(1.0), color, 1.0);
+        }
+        8 => {
+            // Video: frame + play triangle
+            let (ax, ay) = p(1.6, 2.5);
+            let (bx, by) = p(12.4, 11.5);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, 1.4 * s, (1.25 * s).max(1.0), color, 1.0);
+            cv.fill_poly_aa(&[p(5.7, 4.9), p(9.6, 7.0), p(5.7, 9.1)], color, 1.0);
+        }
+        _ => {
+            // Code / EDA: </>
+            let sw = (1.3 * s).max(1.0);
+            cv.stroke_polyline_aa(&[p(4.6, 4.1), p(1.8, 7.0), p(4.6, 9.9)], false, sw, color, 1.0);
+            cv.stroke_polyline_aa(&[p(9.4, 4.1), p(12.2, 7.0), p(9.4, 9.9)], false, sw, color, 1.0);
+            let (lx0, ly0) = p(7.9, 3.1);
+            let (lx1, ly1) = p(6.1, 10.9);
+            cv.stroke_line_aa(lx0, ly0, lx1, ly1, sw, color, 1.0);
+        }
     }
 }
 
-fn line(hdc: HDC, x0: i32, y0: i32, x1: i32, y1: i32) {
-    unsafe {
-        MoveToEx(hdc, x0, y0, null_mut());
-        LineTo(hdc, x1, y1);
-    }
-}
+/// Draws SVG-exact non-text status icons mapped from viewBox `0..14` centered at `(cx, cy)`.
+fn draw_status_vector_aa(
+    cv: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    sz: f32,
+    kind: StatusIconKind,
+    color: u32,
+) {
+    let x0 = cx - sz * 0.5;
+    let y0 = cy - sz * 0.5;
+    let s = sz / 14.0;
+    let p = |vx: f32, vy: f32| -> (f32, f32) { (x0 + vx * s, y0 + vy * s) };
 
-/// Draws crisp pure-GDI vector micro-icons centered at `(cx, cy)` inside box `sz x sz`.
-pub fn draw_filter_icon(hdc: HDC, cx: i32, cy: i32, sz: i32, idx: usize, color: u32) {
-    let r = (sz / 2).max(4);
-    let x0 = cx - r;
-    let y0 = cy - r;
-    let x1 = cx + r;
-    let y1 = cy + r;
-    let pw = (sz / 10).max(1);
+    match kind {
+        StatusIconKind::Case => {}
+        StatusIconKind::Whole => {
+            // └─┘ bracket below 'ab'
+            let sw = (1.25 * s).max(1.0);
+            let br = [p(1.4, 10.2), p(1.4, 12.8), p(12.6, 12.8), p(12.6, 10.2)];
+            cv.stroke_polyline_aa(&br, false, sw, color, 1.0);
+        }
+        StatusIconKind::Path => {
+            let pts = [
+                p(1.5, 2.7),
+                p(5.3, 2.7),
+                p(6.5, 3.9),
+                p(12.5, 3.9),
+                p(12.5, 11.4),
+                p(1.5, 11.4),
+            ];
+            cv.stroke_polyline_aa(&pts, true, (1.25 * s).max(1.0), color, 1.0);
+            let (lx0, ly0) = p(5.4, 9.7);
+            let (lx1, ly1) = p(8.6, 5.4);
+            cv.stroke_line_aa(lx0, ly0, lx1, ly1, (1.45 * s).max(1.0), color, 1.0);
+        }
+        StatusIconKind::Regex => {
+            let (dx, dy) = p(3.1, 10.2);
+            cv.fill_circle_aa(dx, dy, 1.55 * s, color, 1.0);
+            let sw = (1.4 * s).max(1.0);
+            for ((ax, ay), (bx, by)) in [
+                ((9.1, 2.2), (9.1, 8.9)),
+                ((6.2, 3.85), (12.0, 7.25)),
+                ((12.0, 3.85), (6.2, 7.25)),
+            ] {
+                let (x_a, y_a) = p(ax, ay);
+                let (x_b, y_b) = p(bx, by);
+                cv.stroke_line_aa(x_a, y_a, x_b, y_b, sw, color, 1.0);
+            }
+        }
+        StatusIconKind::Pinyin => {
+            let (ax, ay) = p(-0.4, -0.4);
+            let (bx, by) = p(14.4, 14.4);
+            cv.stroke_round_rect_aa(ax, ay, bx, by, 2.5 * s, (1.15 * s).max(1.0), color, 1.0);
+        }
+        StatusIconKind::Hybrid => {
+            // Bottom disk drive tray + LED + top RAM chip with 3 pins
+            let sw = (1.15 * s).max(1.0);
+            let (tx0, ty0) = p(1.5, 7.3);
+            let (tx1, ty1) = p(12.5, 12.1);
+            cv.stroke_round_rect_aa(tx0, ty0, tx1, ty1, 1.1 * s, sw, color, 1.0);
+            let (lx, ly) = p(10.2, 9.7);
+            cv.fill_circle_aa(lx, ly, 0.85 * s, color, 1.0);
+            let (sx0, sy0) = p(3.2, 9.7);
+            let (sx1, sy1) = p(6.6, 9.7);
+            cv.stroke_line_aa(sx0, sy0, sx1, sy1, sw, color, 1.0);
 
-    unsafe {
-        let pen = CreatePen(PS_SOLID, pw, color);
-        let br_solid = CreateSolidBrush(color);
-        let null_br = GetStockObject(NULL_BRUSH);
-        let old_pen = SelectObject(hdc, pen as _);
-        let old_br = SelectObject(hdc, null_br);
-
-        match idx {
-            0 => {
-                // Everything: 2x2 grid squares
-                let g = (sz / 10).max(1);
-                let box_sz = ((sz - g * 2) / 2).max(3);
-                Rectangle(hdc, x0, y0, x0 + box_sz, y0 + box_sz);
-                Rectangle(hdc, x1 - box_sz, y0, x1, y0 + box_sz);
-                Rectangle(hdc, x0, y1 - box_sz, x0 + box_sz, y1);
-                SelectObject(hdc, br_solid as _);
-                Rectangle(hdc, x1 - box_sz, y1 - box_sz, x1, y1);
-                SelectObject(hdc, null_br);
+            let (cx0, cy0) = p(3.5, 2.0);
+            let (cx1, cy1) = p(10.5, 6.1);
+            cv.fill_round_rect_aa(cx0, cy0, cx1, cy1, 0.8 * s, color, 0.22);
+            cv.stroke_round_rect_aa(cx0, cy0, cx1, cy1, 0.8 * s, sw, color, 1.0);
+            for px_v in [5.2, 7.0, 8.8] {
+                let (px0, py0) = p(px_v, 0.9);
+                let (px1, py1) = p(px_v, 2.0);
+                cv.stroke_line_aa(px0, py0, px1, py1, (1.05 * s).max(1.0), color, 1.0);
             }
-            1 => {
-                // Folder: tab + folder body
-                let tab_h = (sz / 5).max(2);
-                let pts = [
-                    POINT { x: x0, y: y0 + 1 },
-                    POINT { x: cx - 1, y: y0 + 1 },
-                    POINT { x: cx + 1, y: y0 + tab_h + 1 },
-                    POINT { x: x1, y: y0 + tab_h + 1 },
-                    POINT { x: x1, y: y1 - 1 },
-                    POINT { x: x0, y: y1 - 1 },
-                    POINT { x: x0, y: y0 + 1 },
-                ];
-                let _ = Polygon(hdc, pts.as_ptr(), pts.len() as i32);
-            }
-            2 => {
-                // Files: document with folded corner
-                let fold = (sz / 4).max(3);
-                let pts = [
-                    POINT { x: x0 + 1, y: y0 },
-                    POINT { x: x1 - 1 - fold, y: y0 },
-                    POINT { x: x1 - 1, y: y0 + fold },
-                    POINT { x: x1 - 1, y: y1 },
-                    POINT { x: x0 + 1, y: y1 },
-                    POINT { x: x0 + 1, y: y0 },
-                ];
-                let _ = Polygon(hdc, pts.as_ptr(), pts.len() as i32);
-                line(hdc, x1 - 1 - fold, y0, x1 - 1 - fold, y0 + fold);
-                line(hdc, x1 - 1 - fold, y0 + fold, x1 - 1, y0 + fold);
-            }
-            3 => {
-                // Audio: double beamed eighth note
-                line(hdc, cx - 2, y1 - 2, cx - 2, y0 + 1);
-                line(hdc, cx - 2, y0 + 1, x1 - 1, y0);
-                line(hdc, x1 - 1, y0, x1 - 1, y1 - 3);
-                SelectObject(hdc, br_solid as _);
-                let nr = (sz / 6).max(2);
-                Ellipse(hdc, cx - 2 - nr * 2 + 1, y1 - nr * 2, cx - 1, y1 + 1);
-                Ellipse(hdc, x1 - 1 - nr * 2 + 1, y1 - 1 - nr * 2, x1, y1);
-                SelectObject(hdc, null_br);
-            }
-            4 => {
-                // Compressed: box + zipper spine + clasp
-                Rectangle(hdc, x0 + 1, y0 + 1, x1 - 1, y1 - 1);
-                let step = (sz / 5).max(2);
-                let mut zy = y0 + 2;
-                while zy < cy + 1 {
-                    line(hdc, cx - 1, zy, cx + 2, zy);
-                    zy += step;
+        }
+        StatusIconKind::InRam => {
+            let sw = (1.2 * s).max(1.0);
+            let (cx0, cy0) = p(2.8, 2.8);
+            let (cx1, cy1) = p(11.2, 11.2);
+            cv.fill_round_rect_aa(cx0, cy0, cx1, cy1, 1.2 * s, color, 0.20);
+            cv.stroke_round_rect_aa(cx0, cy0, cx1, cy1, 1.2 * s, sw, color, 1.0);
+            let bolt = [
+                p(7.6, 4.2),
+                p(5.3, 7.1),
+                p(7.0, 7.1),
+                p(6.4, 9.8),
+                p(8.7, 6.9),
+                p(7.0, 6.9),
+            ];
+            cv.fill_poly_aa(&bolt, color, 1.0);
+            let psw = (1.05 * s).max(1.0);
+            for pos in [5.0, 9.0] {
+                for (a, b) in [((pos, 1.1), (pos, 2.8)), ((pos, 11.2), (pos, 12.9)), ((1.1, pos), (2.8, pos)), ((11.2, pos), (12.9, pos))] {
+                    let (lx0, ly0) = p(a.0, a.1);
+                    let (lx1, ly1) = p(b.0, b.1);
+                    cv.stroke_line_aa(lx0, ly0, lx1, ly1, psw, color, 1.0);
                 }
-                SelectObject(hdc, br_solid as _);
-                Rectangle(hdc, cx - 2, cy + 1, cx + 3, y1 - 2);
-                SelectObject(hdc, null_br);
-            }
-            5 => {
-                // Document: page + horizontal lines
-                Rectangle(hdc, x0 + 1, y0, x1 - 1, y1);
-                line(hdc, x0 + 3, y0 + sz / 3, x1 - 3, y0 + sz / 3);
-                line(hdc, x0 + 3, cy, x1 - 3, cy);
-                line(hdc, x0 + 3, y1 - sz / 3, cx + 1, y1 - sz / 3);
-            }
-            6 => {
-                // Executable: app box + >_ prompt
-                Rectangle(hdc, x0, y0 + 1, x1, y1 - 1);
-                line(hdc, x0 + 2, cy - 2, cx, cy);
-                line(hdc, cx, cy, x0 + 2, cy + 2);
-                line(hdc, cx + 1, cy + 2, x1 - 2, cy + 2);
-            }
-            7 => {
-                // Image: frame + sun + mountain
-                Rectangle(hdc, x0, y0 + 1, x1, y1 - 1);
-                line(hdc, x0 + 2, y1 - 2, cx - 1, cy);
-                line(hdc, cx - 1, cy, cx + 1, y1 - 3);
-                line(hdc, cx + 1, y1 - 3, x1 - 3, cy + 1);
-                line(hdc, x1 - 3, cy + 1, x1 - 1, y1 - 2);
-                SelectObject(hdc, br_solid as _);
-                Ellipse(hdc, cx + 1, y0 + 3, cx + 4, y0 + 6);
-                SelectObject(hdc, null_br);
-            }
-            8 => {
-                // Video: frame + play triangle
-                Rectangle(hdc, x0, y0 + 1, x1, y1 - 1);
-                SelectObject(hdc, br_solid as _);
-                let pr = (sz / 4).max(2);
-                let pts = [
-                    POINT { x: cx - pr + 1, y: cy - pr },
-                    POINT { x: cx + pr + 1, y: cy },
-                    POINT { x: cx - pr + 1, y: cy + pr },
-                ];
-                let _ = Polygon(hdc, pts.as_ptr(), 3);
-                SelectObject(hdc, null_br);
-            }
-            _ => {
-                // Code / EDA: < / >
-                line(hdc, cx - 2, cy - 3, x0 + 1, cy);
-                line(hdc, x0 + 1, cy, cx - 2, cy + 3);
-                line(hdc, cx + 2, cy - 3, x1 - 1, cy);
-                line(hdc, x1 - 1, cy, cx + 2, cy + 3);
-                line(hdc, cx + 1, y0 + 2, cx - 1, y1 - 2);
             }
         }
-
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_br);
-        DeleteObject(pen as _);
-        DeleteObject(br_solid as _);
-    }
-}
-
-pub fn draw_status_icon(hdc: HDC, rc: &RECT, kind: StatusIconKind, color: u32, font_bold: HFONT) {
-    let w = (rc.right - rc.left).max(12);
-    let h = (rc.bottom - rc.top).max(12);
-    let sz = w.min(h);
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let r = (sz / 2).max(5);
-
-    unsafe {
-        let old_mode = SetBkMode(hdc, TRANSPARENT as i32);
-        let old_col = SetTextColor(hdc, color);
-        match kind {
-            StatusIconKind::Case => {
-                let old_f = SelectObject(hdc, font_bold as _);
-                let mut tr = *rc;
-                let ws = wide("Aa");
-                DrawTextW(
-                    hdc,
-                    ws.as_ptr(),
-                    (ws.len() - 1) as i32,
-                    &mut tr,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-                SelectObject(hdc, old_f);
-            }
-            StatusIconKind::Whole => {
-                let old_f = SelectObject(hdc, font_bold as _);
-                let mut tr = RECT {
-                    left: rc.left,
-                    top: rc.top - 1,
-                    right: rc.right,
-                    bottom: rc.bottom - 2,
-                };
-                let ws = wide("ab");
-                DrawTextW(
-                    hdc,
-                    ws.as_ptr(),
-                    (ws.len() - 1) as i32,
-                    &mut tr,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-                SelectObject(hdc, old_f);
-                let pen = CreatePen(PS_SOLID, 1, color);
-                let old_p = SelectObject(hdc, pen as _);
-                let bx0 = cx - r;
-                let bx1 = cx + r;
-                let by1 = cy + r - 1;
-                let by0 = by1 - 2;
-                line(hdc, bx0, by0, bx0, by1);
-                line(hdc, bx0, by1, bx1, by1);
-                line(hdc, bx1, by1, bx1, by0);
-                SelectObject(hdc, old_p);
-                DeleteObject(pen as _);
-            }
-            StatusIconKind::Path => {
-                let pen = CreatePen(PS_SOLID, 1, color);
-                let br = GetStockObject(NULL_BRUSH);
-                let old_p = SelectObject(hdc, pen as _);
-                let old_b = SelectObject(hdc, br);
-                let pts = [
-                    POINT { x: cx - r, y: cy - r + 1 },
-                    POINT { x: cx - 1, y: cy - r + 1 },
-                    POINT { x: cx + 1, y: cy - r + 3 },
-                    POINT { x: cx + r, y: cy - r + 3 },
-                    POINT { x: cx + r, y: cy + r - 1 },
-                    POINT { x: cx - r, y: cy + r - 1 },
-                    POINT { x: cx - r, y: cy - r + 1 },
-                ];
-                let _ = Polygon(hdc, pts.as_ptr(), pts.len() as i32);
-                line(hdc, cx - 2, cy + r - 2, cx + 3, cy - r + 4);
-                SelectObject(hdc, old_p);
-                SelectObject(hdc, old_b);
-                DeleteObject(pen as _);
-            }
-            StatusIconKind::Regex => {
-                let pen = CreatePen(PS_SOLID, 1, color);
-                let br = CreateSolidBrush(color);
-                let old_p = SelectObject(hdc, pen as _);
-                let old_b = SelectObject(hdc, br as _);
-                Ellipse(hdc, cx - r, cy + r - 4, cx - r + 4, cy + r);
-                let ax = cx + 2;
-                let ay = cy - 1;
-                let d = (r - 2).max(3);
-                line(hdc, ax, ay - d, ax, ay + d);
-                line(hdc, ax - d, ay - d / 2, ax + d, ay + d / 2);
-                line(hdc, ax + d, ay - d / 2, ax - d, ay + d / 2);
-                SelectObject(hdc, old_p);
-                SelectObject(hdc, old_b);
-                DeleteObject(pen as _);
-                DeleteObject(br as _);
-            }
-            StatusIconKind::Pinyin => {
-                let old_f = SelectObject(hdc, font_bold as _);
-                let frame = RECT {
-                    left: cx - r,
-                    top: cy - r,
-                    right: cx + r + 1,
-                    bottom: cy + r + 1,
-                };
-                draw_round_box(hdc, &frame, 3, None, Some(color), 1);
-                let mut tr = frame;
-                let ws = wide("拼");
-                DrawTextW(
-                    hdc,
-                    ws.as_ptr(),
-                    (ws.len() - 1) as i32,
-                    &mut tr,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-                SelectObject(hdc, old_f);
-            }
-            StatusIconKind::Hybrid => {
-                // RAM chip top + Disk drive bottom
-                let pen = CreatePen(PS_SOLID, 1, color);
-                let br_null = GetStockObject(NULL_BRUSH);
-                let br_sol = CreateSolidBrush(color);
-                let old_p = SelectObject(hdc, pen as _);
-                let old_b = SelectObject(hdc, br_null);
-                // Top chip + pins
-                Rectangle(hdc, cx - 4, cy - r + 1, cx + 5, cy);
-                line(hdc, cx - 2, cy - r - 1, cx - 2, cy - r + 1);
-                line(hdc, cx, cy - r - 1, cx, cy - r + 1);
-                line(hdc, cx + 2, cy - r - 1, cx + 2, cy - r + 1);
-                // Bottom disk tray + activity dot
-                Rectangle(hdc, cx - r, cy + 1, cx + r, cy + r);
-                line(hdc, cx - r + 2, cy + 3, cx, cy + 3);
-                SelectObject(hdc, br_sol as _);
-                Ellipse(hdc, cx + r - 4, cy + 2, cx + r - 1, cy + 5);
-                SelectObject(hdc, old_p);
-                SelectObject(hdc, old_b);
-                DeleteObject(pen as _);
-                DeleteObject(br_sol as _);
-            }
-            StatusIconKind::InRam => {
-                // Microchip with side pins + inner lightning
-                let pen = CreatePen(PS_SOLID, 1, color);
-                let br_null = GetStockObject(NULL_BRUSH);
-                let old_p = SelectObject(hdc, pen as _);
-                let old_b = SelectObject(hdc, br_null);
-                let cr = (r - 2).max(4);
-                Rectangle(hdc, cx - cr, cy - cr, cx + cr + 1, cy + cr + 1);
-                for off in [-2, 2] {
-                    line(hdc, cx + off, cy - cr - 2, cx + off, cy - cr);
-                    line(hdc, cx + off, cy + cr + 1, cx + off, cy + cr + 3);
-                    line(hdc, cx - cr - 2, cy + off, cx - cr, cy + off);
-                    line(hdc, cx + cr + 1, cy + off, cx + cr + 3, cy + off);
-                }
-                line(hdc, cx + 1, cy - 3, cx - 2, cy);
-                line(hdc, cx - 2, cy, cx + 2, cy);
-                line(hdc, cx + 2, cy, cx - 1, cy + 3);
-                SelectObject(hdc, old_p);
-                SelectObject(hdc, old_b);
-                DeleteObject(pen as _);
-            }
-            StatusIconKind::RamGauge => {
-                // 3-bar memory meter over horizontal base
-                let pen = CreatePen(PS_SOLID, 1, color);
-                let br = CreateSolidBrush(color);
-                let old_p = SelectObject(hdc, pen as _);
-                let old_b = SelectObject(hdc, br as _);
-                let by = cy + r - 1;
-                line(hdc, cx - r, by, cx + r, by);
-                Rectangle(hdc, cx - 4, by - 4, cx - 2, by);
-                Rectangle(hdc, cx - 1, by - 8, cx + 1, by);
-                Rectangle(hdc, cx + 2, by - 6, cx + 4, by);
-                SelectObject(hdc, old_p);
-                SelectObject(hdc, old_b);
-                DeleteObject(pen as _);
-                DeleteObject(br as _);
+        StatusIconKind::RamGauge => {
+            let base_y = 11.5;
+            let (bx0, by0) = p(1.4, base_y);
+            let (bx1, by1) = p(12.6, base_y);
+            cv.stroke_line_aa(bx0, by0, bx1, by1, (1.15 * s).max(1.0), color, 1.0);
+            for (vx, vy, alpha) in [(2.2, 6.4, 1.0), (5.7, 2.6, 1.0), (9.2, 4.6, 0.45)] {
+                let (r0x, r0y) = p(vx, vy);
+                let (r1x, r1y) = p(vx + 2.3, base_y);
+                cv.fill_round_rect_aa(r0x, r0y, r1x, r1y, 0.4 * s, color, alpha);
             }
         }
-        SetTextColor(hdc, old_col);
-        SetBkMode(hdc, old_mode);
     }
 }
 
@@ -411,6 +703,8 @@ pub struct StatusDrawContext<'a> {
     pub dpi: u32,
     pub font: HFONT,
     pub font_bold: HFONT,
+    pub font_micro_bold: HFONT,
+    pub font_pinyin: HFONT,
     pub app_icon: HICON,
     pub left_text: &'a str,
     pub ram_text: &'a str,
@@ -422,14 +716,49 @@ pub struct StatusDrawContext<'a> {
     pub filter_idx: usize,
     pub filter_name: &'a str,
     pub mode: StorageMode,
+    pub hot_part: Option<usize>,
+    pub show_grip: bool,
+}
+
+pub fn status_bar_height(dpi: u32) -> i32 {
+    scale(26, dpi)
+}
+
+pub fn status_grip_width(dpi: u32) -> i32 {
+    scale(14, dpi)
+}
+
+pub fn status_part_rects(w: i32, h: i32, dpi: u32) -> [RECT; 9] {
+    let p_icon = scale(30, dpi);
+    let p_filter = scale(108, dpi);
+    let p_mode = scale(80, dpi);
+    let p_ram = scale(108, dpi);
+    let right_sum = p_icon * 5 + p_filter + p_mode + p_ram;
+    let p0 = (w - right_sum).max(scale(80, dpi)).min(w);
+
+    let x1 = (p0 + p_icon).min(w);
+    let x2 = (x1 + p_icon).min(w);
+    let x3 = (x2 + p_icon).min(w);
+    let x4 = (x3 + p_icon).min(w);
+    let x5 = (x4 + p_icon).min(w);
+    let x6 = (x5 + p_filter).min(w);
+    let x7 = (x6 + p_mode).min(w);
+    let edges = [0, p0, x1, x2, x3, x4, x5, x6, x7, w];
+
+    std::array::from_fn(|i| RECT {
+        left: edges[i],
+        top: 0,
+        right: edges[i + 1],
+        bottom: h,
+    })
 }
 
 fn active_pill_colors(
     style: StatusBarStyle,
     dark: bool,
     custom_accent: Option<u32>,
-) -> (u32, u32, u32, Option<u32>) {
-    // Returns: (fill, border, icon/text accent, bottom_indicator_color)
+) -> (u32, f32, u32, f32, u32, u32, Option<u32>) {
+    // Returns: (fill, fill_alpha, border, border_alpha, text_col, icon_col, bottom_indicator_color)
     match style {
         StatusBarStyle::Underline => {
             let ind = custom_accent.unwrap_or_else(|| {
@@ -440,256 +769,473 @@ fn active_pill_colors(
                 }
             });
             if dark {
-                (rgb(44, 50, 62), rgb(64, 72, 86), rgb(243, 244, 246), Some(ind))
+                (
+                    rgb(43, 49, 60),
+                    1.0,
+                    rgb(255, 255, 255),
+                    0.16,
+                    rgb(243, 244, 246),
+                    ind,
+                    Some(ind),
+                )
             } else {
-                (rgb(226, 232, 240), rgb(203, 213, 225), rgb(15, 23, 42), Some(ind))
+                (
+                    rgb(226, 232, 240),
+                    1.0,
+                    rgb(203, 213, 225),
+                    1.0,
+                    rgb(15, 23, 42),
+                    ind,
+                    Some(ind),
+                )
             }
         }
         StatusBarStyle::Blue => {
             if let Some(acc) = custom_accent {
                 if dark {
-                    (rgb(56, 36, 22), acc, rgb(255, 247, 237), None)
+                    (rgb(251, 146, 60), 0.16, acc, 1.0, rgb(255, 247, 237), acc, None)
                 } else {
-                    (rgb(255, 237, 213), acc, rgb(124, 45, 18), None)
+                    (rgb(234, 88, 12), 0.12, acc, 1.0, rgb(124, 45, 18), acc, None)
                 }
             } else if dark {
-                (rgb(27, 58, 97), rgb(59, 130, 246), rgb(96, 165, 250), None)
+                (
+                    rgb(27, 58, 97),
+                    1.0,
+                    rgb(59, 130, 246),
+                    1.0,
+                    rgb(239, 246, 255),
+                    rgb(96, 165, 250),
+                    None,
+                )
             } else {
-                (rgb(219, 234, 254), rgb(59, 130, 246), rgb(37, 99, 235), None)
+                (
+                    rgb(219, 234, 254),
+                    1.0,
+                    rgb(59, 130, 246),
+                    1.0,
+                    rgb(30, 58, 138),
+                    rgb(37, 99, 235),
+                    None,
+                )
             }
         }
         StatusBarStyle::Orange => {
             if dark {
-                (rgb(72, 34, 9), rgb(249, 115, 22), rgb(251, 146, 60), None)
+                (
+                    rgb(72, 34, 9),
+                    1.0,
+                    rgb(249, 115, 22),
+                    1.0,
+                    rgb(255, 247, 237),
+                    rgb(251, 146, 60),
+                    None,
+                )
             } else {
-                (rgb(255, 237, 213), rgb(234, 88, 12), rgb(234, 88, 12), None)
+                (
+                    rgb(255, 237, 213),
+                    1.0,
+                    rgb(234, 88, 12),
+                    1.0,
+                    rgb(154, 52, 18),
+                    rgb(234, 88, 12),
+                    None,
+                )
             }
         }
     }
 }
 
-pub fn draw_status_part(hdc: HDC, rc: &RECT, part: usize, ctx: &StatusDrawContext<'_>) {
+pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(mut cv) = (unsafe { Canvas::new(hdc, w, h) }) else {
+        return;
+    };
+
     let dark = ctx.dark;
-    let bar_bg = if dark { rgb(24, 27, 34) } else { rgb(243, 243, 243) };
-    let divider = if dark { rgb(44, 50, 62) } else { rgb(212, 212, 216) };
+    let dpi = ctx.dpi;
+    let bar_bg = if dark { rgb(24, 27, 34) } else { rgb(243, 244, 246) };
+    let divider = if dark { rgb(42, 48, 60) } else { rgb(226, 232, 240) };
     let fg_main = if dark { rgb(229, 231, 235) } else { rgb(30, 41, 59) };
-    let fg_muted = if dark { rgb(138, 147, 162) } else { rgb(100, 116, 139) };
+    let fg_muted = if dark { rgb(142, 151, 166) } else { rgb(100, 116, 139) };
+    let icon_muted = if dark { rgb(124, 133, 148) } else { rgb(100, 116, 139) };
+    let hover_bg = if dark { rgb(255, 255, 255) } else { rgb(15, 23, 42) };
+    let hover_alpha = if dark { 0.08 } else { 0.06 };
+    let hover_border_alpha = if dark { 0.12 } else { 0.10 };
 
-    fill_solid(hdc, rc, bar_bg);
+    cv.fill_solid(bar_bg);
+    cv.fill_rect_alpha(0, 0, w, 1, divider, 1.0);
 
+    let rects = status_part_rects(w, h, dpi);
+    for r in rects.iter().skip(1) {
+        if r.left > 0 && r.left < w {
+            cv.fill_rect_alpha(r.left, 1, r.left + 1, h, divider, 1.0);
+        }
+    }
+
+    let pad_y = scale(3, dpi);
+    let pill_rad = (3.5 * dpi as f32 / 96.0).max(2.5);
+    let ind_h = (2.0 * dpi as f32 / 96.0).max(2.0);
+    let ind_shift = scale(1, dpi);
+
+    // Track colors & shifts so GDI ClearType text draws cleanly after all buffer writes.
+    let mut part_colors = [fg_muted; 9];
+    let mut part_y_shift = [0i32; 9];
+
+    // Parts 1..=5: icon toggle pills (Aa, ab, Path, Regex, Pinyin)
+    for (part, (active, kind)) in [
+        (1usize, (ctx.match_case, StatusIconKind::Case)),
+        (2, (ctx.whole_word, StatusIconKind::Whole)),
+        (3, (ctx.match_path, StatusIconKind::Path)),
+        (4, (ctx.regex, StatusIconKind::Regex)),
+        (5, (ctx.pinyin, StatusIconKind::Pinyin)),
+    ] {
+        let rc = rects[part];
+        if rc.right - rc.left < 8 {
+            continue;
+        }
+        let px0 = (rc.left + scale(3, dpi)) as f32;
+        let py0 = pad_y as f32;
+        let px1 = (rc.right - scale(2, dpi)) as f32;
+        let py1 = (h - pad_y) as f32;
+        let hovered = ctx.hot_part == Some(part);
+
+        let icon_col = if active {
+            let (fill, fa, border, ba, _, ic, ind) = active_pill_colors(ctx.style, dark, None);
+            cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, fill, fa);
+            cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, border, ba);
+            if let Some(ind_col) = ind {
+                let inset = scale(4, dpi) as f32;
+                cv.fill_round_rect_aa(
+                    px0 + inset,
+                    py1 - ind_h,
+                    px1 - inset,
+                    py1,
+                    ind_h * 0.5,
+                    ind_col,
+                    1.0,
+                );
+                part_y_shift[part] = -ind_shift;
+            }
+            ic
+        } else {
+            if hovered {
+                cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, hover_bg, hover_alpha);
+                cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, hover_bg, hover_border_alpha);
+            }
+            icon_muted
+        };
+        part_colors[part] = icon_col;
+        let cx = (px0 + px1) * 0.5;
+        let cy = (py0 + py1) * 0.5 + part_y_shift[part] as f32;
+        let isz = scale(13, dpi) as f32;
+        draw_status_vector_aa(&mut cv, cx, cy, isz, kind, icon_col);
+    }
+
+    // Part 6: Active Filter pill
+    {
+        let rc = rects[6];
+        let active = ctx.filter_idx != 0;
+        let px0 = (rc.left + scale(4, dpi)) as f32;
+        let py0 = pad_y as f32;
+        let px1 = (rc.right - scale(3, dpi)) as f32;
+        let py1 = (h - pad_y) as f32;
+        let acc = filter_accent_color(ctx.filter_idx, dark);
+        let hovered = ctx.hot_part == Some(6);
+
+        let (text_col, icon_col) = if active {
+            let (fill, fa, border, ba, tc, ic, ind) =
+                active_pill_colors(ctx.style, dark, Some(acc));
+            cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, fill, fa);
+            cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, border, ba);
+            if let Some(ind_col) = ind {
+                let inset = scale(5, dpi) as f32;
+                cv.fill_round_rect_aa(
+                    px0 + inset,
+                    py1 - ind_h,
+                    px1 - inset,
+                    py1,
+                    ind_h * 0.5,
+                    ind_col,
+                    1.0,
+                );
+                part_y_shift[6] = -ind_shift;
+            }
+            (tc, ic)
+        } else {
+            if hovered {
+                cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, hover_bg, hover_alpha);
+                cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, hover_bg, hover_border_alpha);
+            }
+            (fg_muted, icon_muted)
+        };
+        part_colors[6] = text_col;
+        let isz = scale(12, dpi) as f32;
+        let ix0 = px0 + scale(6, dpi) as f32;
+        let iy0 = (py0 + py1) * 0.5 + part_y_shift[6] as f32 - isz * 0.5;
+        draw_filter_icon_aa(&mut cv, ix0, iy0, isz, ctx.filter_idx, icon_col);
+    }
+
+    // Part 7: Storage Mode pill (Hybrid vs In-RAM)
+    {
+        let rc = rects[7];
+        let is_ram = ctx.mode == StorageMode::InMemory;
+        let px0 = (rc.left + scale(4, dpi)) as f32;
+        let py0 = pad_y as f32;
+        let px1 = (rc.right - scale(3, dpi)) as f32;
+        let py1 = (h - pad_y) as f32;
+        let hovered = ctx.hot_part == Some(7);
+
+        let (text_col, icon_col) = if is_ram {
+            let (fill, fa, border, ba, tc, ic, ind) = active_pill_colors(ctx.style, dark, None);
+            cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, fill, fa);
+            cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, border, ba);
+            if let Some(ind_col) = ind {
+                let inset = scale(5, dpi) as f32;
+                cv.fill_round_rect_aa(
+                    px0 + inset,
+                    py1 - ind_h,
+                    px1 - inset,
+                    py1,
+                    ind_h * 0.5,
+                    ind_col,
+                    1.0,
+                );
+                part_y_shift[7] = -ind_shift;
+            }
+            (tc, ic)
+        } else {
+            if hovered {
+                cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, hover_bg, hover_alpha);
+                cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, hover_bg, hover_border_alpha);
+            }
+            let c = if dark { rgb(56, 189, 248) } else { rgb(2, 132, 199) };
+            (fg_muted, c)
+        };
+        part_colors[7] = text_col;
+        let cx = px0 + scale(12, dpi) as f32;
+        let cy = (py0 + py1) * 0.5 + part_y_shift[7] as f32;
+        let isz = scale(13, dpi) as f32;
+        let kind = if is_ram {
+            StatusIconKind::InRam
+        } else {
+            StatusIconKind::Hybrid
+        };
+        draw_status_vector_aa(&mut cv, cx, cy, isz, kind, icon_col);
+    }
+
+    // Part 8: Live RAM Gauge + Memory readout + subtle resize grip
+    {
+        let rc = rects[8];
+        if ctx.hot_part == Some(8) {
+            let px0 = (rc.left + scale(4, dpi)) as f32;
+            let py0 = pad_y as f32;
+            let px1 = (rc.right - scale(if ctx.show_grip { 14 } else { 4 }, dpi)) as f32;
+            let py1 = (h - pad_y) as f32;
+            if px1 > px0 + 10.0 {
+                cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, hover_bg, hover_alpha);
+                cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, hover_bg, hover_border_alpha);
+            }
+        }
+        let cx = (rc.left + scale(13, dpi)) as f32;
+        let cy = (h as f32) * 0.5;
+        let isz = scale(13, dpi) as f32;
+        let gauge_col = if dark { rgb(52, 211, 153) } else { rgb(5, 150, 105) };
+        draw_status_vector_aa(&mut cv, cx, cy, isz, StatusIconKind::RamGauge, gauge_col);
+        part_colors[8] = if ctx.hot_part == Some(8) { fg_main } else { fg_muted };
+
+        if ctx.show_grip {
+            let grip_col = if dark { rgb(92, 102, 118) } else { rgb(148, 163, 184) };
+            let r_dot = (0.9 * dpi as f32 / 96.0).max(0.8);
+            let step = scale(3, dpi) as f32;
+            let bx = (w - scale(4, dpi)) as f32;
+            let by = (h - scale(4, dpi)) as f32;
+            for (dx, dy) in [
+                (0.0, 0.0),
+                (-step, 0.0),
+                (0.0, -step),
+                (-step * 2.0, 0.0),
+                (-step, -step),
+                (0.0, -step * 2.0),
+            ] {
+                cv.fill_circle_aa(bx + dx, by + dy, r_dot, grip_col, 0.85);
+            }
+        }
+    }
+
+    // All buffer writes complete — now draw ClearType GDI text + app icon on canvas.mem_dc.
     unsafe {
-        if part > 0 {
-            let pen = CreatePen(PS_SOLID, 1, divider);
-            let old_p = SelectObject(hdc, pen as _);
-            line(hdc, rc.left, rc.top + 3, rc.left, rc.bottom - 3);
-            SelectObject(hdc, old_p);
-            DeleteObject(pen as _);
+        let hdc_mem = cv.mem_dc;
+        let old_mode = SetBkMode(hdc_mem, TRANSPARENT as i32);
+        let old_font = SelectObject(hdc_mem, ctx.font as _);
+
+        // Part 0: monochrome app icon + status summary
+        {
+            let rc = rects[0];
+            let mut x = rc.left + scale(8, dpi);
+            if !ctx.app_icon.is_null() {
+                let isz = scale(15, dpi);
+                let iy = (h - isz) / 2;
+                let _ = DrawIconEx(hdc_mem, x, iy, ctx.app_icon, isz, isz, 0, null_mut(), DI_NORMAL);
+                x += isz + scale(7, dpi);
+            }
+            SetTextColor(hdc_mem, fg_main);
+            let mut tr = RECT {
+                left: x,
+                top: 1,
+                right: (rc.right - scale(6, dpi)).max(x),
+                bottom: h,
+            };
+            let ws = wide(ctx.left_text);
+            DrawTextW(
+                hdc_mem,
+                ws.as_ptr(),
+                (ws.len() - 1) as i32,
+                &mut tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
         }
 
-        let old_mode = SetBkMode(hdc, TRANSPARENT as i32);
-        let old_font = SelectObject(hdc, ctx.font as _);
-
-        match part {
-            0 => {
-                let mut x = rc.left + scale(6, ctx.dpi);
-                if !ctx.app_icon.is_null() {
-                    let isz = scale(15, ctx.dpi);
-                    let iy = (rc.top + rc.bottom - isz) / 2;
-                    let _ = DrawIconEx(hdc, x, iy, ctx.app_icon, isz, isz, 0, null_mut(), DI_NORMAL);
-                    x += isz + scale(6, ctx.dpi);
-                }
-                SetTextColor(hdc, fg_main);
-                let mut tr = RECT {
-                    left: x,
-                    top: rc.top,
-                    right: rc.right - scale(4, ctx.dpi),
-                    bottom: rc.bottom,
-                };
-                let ws = wide(ctx.left_text);
-                DrawTextW(
-                    hdc,
-                    ws.as_ptr(),
-                    (ws.len() - 1) as i32,
-                    &mut tr,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
-            }
-            1..=5 => {
-                let (active, kind) = match part {
-                    1 => (ctx.match_case, StatusIconKind::Case),
-                    2 => (ctx.whole_word, StatusIconKind::Whole),
-                    3 => (ctx.match_path, StatusIconKind::Path),
-                    4 => (ctx.regex, StatusIconKind::Regex),
-                    _ => (ctx.pinyin, StatusIconKind::Pinyin),
-                };
-                let pill_rc = RECT {
-                    left: rc.left + scale(3, ctx.dpi),
-                    top: rc.top + scale(2, ctx.dpi),
-                    right: rc.right - scale(2, ctx.dpi),
-                    bottom: rc.bottom - scale(2, ctx.dpi),
-                };
-                let icon_col = if active {
-                    let (fill, border, acc, ind) = active_pill_colors(ctx.style, dark, None);
-                    draw_round_box(hdc, &pill_rc, scale(4, ctx.dpi), Some(fill), Some(border), 1);
-                    if let Some(ind_col) = ind {
-                        let ind_rc = RECT {
-                            left: pill_rc.left + scale(4, ctx.dpi),
-                            top: pill_rc.bottom - scale(2, ctx.dpi),
-                            right: pill_rc.right - scale(4, ctx.dpi),
-                            bottom: pill_rc.bottom,
-                        };
-                        fill_solid(hdc, &ind_rc, ind_col);
-                    }
-                    acc
-                } else {
-                    fg_muted
-                };
-                let icon_sz = scale(14, ctx.dpi);
-                let cx = (pill_rc.left + pill_rc.right) / 2;
-                let cy = (pill_rc.top + pill_rc.bottom) / 2;
-                let irc = RECT {
-                    left: cx - icon_sz / 2,
-                    top: cy - icon_sz / 2,
-                    right: cx + icon_sz / 2,
-                    bottom: cy + icon_sz / 2,
-                };
-                draw_status_icon(hdc, &irc, kind, icon_col, ctx.font_bold);
-            }
-            6 => {
-                let active = ctx.filter_idx != 0;
-                let pill_rc = RECT {
-                    left: rc.left + scale(4, ctx.dpi),
-                    top: rc.top + scale(2, ctx.dpi),
-                    right: rc.right - scale(3, ctx.dpi),
-                    bottom: rc.bottom - scale(2, ctx.dpi),
-                };
-                let acc = filter_accent_color(ctx.filter_idx, dark);
-                let text_col = if active {
-                    let (fill, border, _, ind) = active_pill_colors(ctx.style, dark, Some(acc));
-                    draw_round_box(hdc, &pill_rc, scale(4, ctx.dpi), Some(fill), Some(border), 1);
-                    if let Some(ind_col) = ind {
-                        let ind_rc = RECT {
-                            left: pill_rc.left + scale(5, ctx.dpi),
-                            top: pill_rc.bottom - scale(2, ctx.dpi),
-                            right: pill_rc.right - scale(5, ctx.dpi),
-                            bottom: pill_rc.bottom,
-                        };
-                        fill_solid(hdc, &ind_rc, ind_col);
-                    }
-                    if dark { rgb(249, 250, 251) } else { rgb(15, 23, 42) }
-                } else {
-                    fg_muted
-                };
-                let isz = scale(12, ctx.dpi);
-                let icx = pill_rc.left + scale(9, ctx.dpi);
-                let icy = (pill_rc.top + pill_rc.bottom) / 2;
-                draw_filter_icon(hdc, icx, icy, isz, ctx.filter_idx, if active { acc } else { fg_muted });
-                SetTextColor(hdc, text_col);
-                let mut tr = RECT {
-                    left: icx + isz / 2 + scale(4, ctx.dpi),
-                    top: pill_rc.top,
-                    right: pill_rc.right - scale(4, ctx.dpi),
-                    bottom: pill_rc.bottom,
-                };
-                let ws = wide(ctx.filter_name);
-                DrawTextW(
-                    hdc,
-                    ws.as_ptr(),
-                    (ws.len() - 1) as i32,
-                    &mut tr,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
-            }
-            7 => {
-                let is_ram = ctx.mode == StorageMode::InMemory;
-                let pill_rc = RECT {
-                    left: rc.left + scale(4, ctx.dpi),
-                    top: rc.top + scale(2, ctx.dpi),
-                    right: rc.right - scale(3, ctx.dpi),
-                    bottom: rc.bottom - scale(2, ctx.dpi),
-                };
-                let (icon_col, text_col) = if is_ram {
-                    let (fill, border, acc, ind) = active_pill_colors(ctx.style, dark, None);
-                    draw_round_box(hdc, &pill_rc, scale(4, ctx.dpi), Some(fill), Some(border), 1);
-                    if let Some(ind_col) = ind {
-                        let ind_rc = RECT {
-                            left: pill_rc.left + scale(5, ctx.dpi),
-                            top: pill_rc.bottom - scale(2, ctx.dpi),
-                            right: pill_rc.right - scale(5, ctx.dpi),
-                            bottom: pill_rc.bottom,
-                        };
-                        fill_solid(hdc, &ind_rc, ind_col);
-                    }
-                    (acc, if dark { rgb(249, 250, 251) } else { rgb(15, 23, 42) })
-                } else {
-                    let c = if dark { rgb(56, 189, 248) } else { rgb(2, 132, 199) };
-                    (c, fg_muted)
-                };
-                let isz = scale(13, ctx.dpi);
-                let icx = pill_rc.left + scale(10, ctx.dpi);
-                let icy = (pill_rc.top + pill_rc.bottom) / 2;
-                let irc = RECT {
-                    left: icx - isz / 2,
-                    top: icy - isz / 2,
-                    right: icx + isz / 2,
-                    bottom: icy + isz / 2,
-                };
-                let kind = if is_ram {
-                    StatusIconKind::InRam
-                } else {
-                    StatusIconKind::Hybrid
-                };
-                draw_status_icon(hdc, &irc, kind, icon_col, ctx.font_bold);
-                SetTextColor(hdc, text_col);
-                let mut tr = RECT {
-                    left: icx + isz / 2 + scale(4, ctx.dpi),
-                    top: pill_rc.top,
-                    right: pill_rc.right - scale(3, ctx.dpi),
-                    bottom: pill_rc.bottom,
-                };
-                let lbl = if is_ram { "In-RAM" } else { "Hybrid" };
-                let ws = wide(lbl);
-                DrawTextW(
-                    hdc,
-                    ws.as_ptr(),
-                    (ws.len() - 1) as i32,
-                    &mut tr,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-            }
-            8 => {
-                let isz = scale(12, ctx.dpi);
-                let icx = rc.left + scale(12, ctx.dpi);
-                let icy = (rc.top + rc.bottom) / 2;
-                let irc = RECT {
-                    left: icx - isz / 2,
-                    top: icy - isz / 2,
-                    right: icx + isz / 2,
-                    bottom: icy + isz / 2,
-                };
-                let gauge_col = if dark { rgb(52, 211, 153) } else { rgb(5, 150, 105) };
-                draw_status_icon(hdc, &irc, StatusIconKind::RamGauge, gauge_col, ctx.font_bold);
-                SetTextColor(hdc, fg_muted);
-                let mut tr = RECT {
-                    left: icx + isz / 2 + scale(4, ctx.dpi),
-                    top: rc.top,
-                    right: rc.right - scale(14, ctx.dpi),
-                    bottom: rc.bottom,
-                };
-                let ws = wide(ctx.ram_text);
-                DrawTextW(
-                    hdc,
-                    ws.as_ptr(),
-                    (ws.len() - 1) as i32,
-                    &mut tr,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-            }
-            _ => {}
+        // Part 1: "Aa"
+        {
+            let rc = rects[1];
+            SelectObject(hdc_mem, ctx.font_bold as _);
+            SetTextColor(hdc_mem, part_colors[1]);
+            let mut tr = RECT {
+                left: rc.left + scale(3, dpi),
+                top: pad_y + part_y_shift[1],
+                right: rc.right - scale(2, dpi),
+                bottom: h - pad_y + part_y_shift[1],
+            };
+            let ws = wide("Aa");
+            DrawTextW(
+                hdc_mem,
+                ws.as_ptr(),
+                (ws.len() - 1) as i32,
+                &mut tr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
         }
 
-        SelectObject(hdc, old_font);
-        SetBkMode(hdc, old_mode);
+        // Part 2: "ab" above └─┘ bracket
+        {
+            let rc = rects[2];
+            SelectObject(hdc_mem, ctx.font_micro_bold as _);
+            SetTextColor(hdc_mem, part_colors[2]);
+            let cy = (h / 2) + part_y_shift[2];
+            let mut tr = RECT {
+                left: rc.left + scale(3, dpi),
+                top: cy - scale(10, dpi),
+                right: rc.right - scale(2, dpi),
+                bottom: cy + scale(2, dpi),
+            };
+            let ws = wide("ab");
+            DrawTextW(
+                hdc_mem,
+                ws.as_ptr(),
+                (ws.len() - 1) as i32,
+                &mut tr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // Part 5: "拼" strictly centered inside rounded frame
+        {
+            let rc = rects[5];
+            SelectObject(hdc_mem, ctx.font_pinyin as _);
+            SetTextColor(hdc_mem, part_colors[5]);
+            let mut tr = RECT {
+                left: rc.left + scale(3, dpi),
+                top: pad_y + part_y_shift[5],
+                right: rc.right - scale(2, dpi),
+                bottom: h - pad_y + part_y_shift[5],
+            };
+            let ws = wide("拼");
+            DrawTextW(
+                hdc_mem,
+                ws.as_ptr(),
+                (ws.len() - 1) as i32,
+                &mut tr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // Part 6: Filter name
+        {
+            let rc = rects[6];
+            SelectObject(
+                hdc_mem,
+                if ctx.filter_idx != 0 { ctx.font_bold } else { ctx.font } as _,
+            );
+            SetTextColor(hdc_mem, part_colors[6]);
+            let text_x = rc.left + scale(25, dpi);
+            let mut tr = RECT {
+                left: text_x,
+                top: pad_y + part_y_shift[6],
+                right: (rc.right - scale(5, dpi)).max(text_x),
+                bottom: h - pad_y + part_y_shift[6],
+            };
+            let ws = wide(ctx.filter_name);
+            DrawTextW(
+                hdc_mem,
+                ws.as_ptr(),
+                (ws.len() - 1) as i32,
+                &mut tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+
+        // Part 7: Storage mode label ("Hybrid" / "In-RAM")
+        {
+            let rc = rects[7];
+            let is_ram = ctx.mode == StorageMode::InMemory;
+            SelectObject(hdc_mem, if is_ram { ctx.font_bold } else { ctx.font } as _);
+            SetTextColor(hdc_mem, part_colors[7]);
+            let text_x = rc.left + scale(26, dpi);
+            let mut tr = RECT {
+                left: text_x,
+                top: pad_y + part_y_shift[7],
+                right: (rc.right - scale(4, dpi)).max(text_x),
+                bottom: h - pad_y + part_y_shift[7],
+            };
+            let lbl = if is_ram { "In-RAM" } else { "Hybrid" };
+            let ws = wide(lbl);
+            DrawTextW(
+                hdc_mem,
+                ws.as_ptr(),
+                (ws.len() - 1) as i32,
+                &mut tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // Part 8: RAM readout
+        {
+            let rc = rects[8];
+            SelectObject(hdc_mem, ctx.font as _);
+            SetTextColor(hdc_mem, part_colors[8]);
+            let text_x = rc.left + scale(23, dpi);
+            let right_pad = scale(if ctx.show_grip { 14 } else { 6 }, dpi);
+            let mut tr = RECT {
+                left: text_x,
+                top: 1,
+                right: (rc.right - right_pad).max(text_x),
+                bottom: h,
+            };
+            let ws = wide(ctx.ram_text);
+            DrawTextW(
+                hdc_mem,
+                ws.as_ptr(),
+                (ws.len() - 1) as i32,
+                &mut tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+
+        SelectObject(hdc_mem, old_font);
+        SetBkMode(hdc_mem, old_mode);
+        cv.blit_to(hdc, 0, 0);
     }
 }
 
@@ -706,6 +1252,15 @@ pub fn draw_filter_combo_item(
     font: HFONT,
     names: &[&str],
 ) {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(mut cv) = (unsafe { Canvas::new(hdc, w, h) }) else {
+        return;
+    };
+
     let is_edit = (item_state & ODS_COMBOBOXEDIT) != 0;
     let is_sel = (item_state & ODS_SELECTED) != 0;
 
@@ -722,7 +1277,8 @@ pub fn draw_filter_combo_item(
     };
 
     let Some(idx) = idx else {
-        fill_solid(hdc, rc, bg_base);
+        cv.fill_solid(bg_base);
+        unsafe { cv.blit_to(hdc, rc.left, rc.top); }
         return;
     };
 
@@ -741,41 +1297,41 @@ pub fn draw_filter_combo_item(
         bg_base
     };
 
-    fill_solid(hdc, rc, bg);
+    cv.fill_solid(bg);
+    if is_edit && idx != 0 {
+        cv.stroke_round_rect_aa(0.5, 0.5, w as f32 - 0.5, h as f32 - 0.5, 2.0, 1.0, accent, 1.0);
+    }
+
+    let isz = scale(12, dpi) as f32;
+    let ix0 = scale(4, dpi) as f32;
+    let iy0 = (h as f32 - isz) * 0.5;
+    draw_filter_icon_aa(&mut cv, ix0, iy0, isz, idx, accent);
 
     unsafe {
-        if is_edit && idx != 0 {
-            let br = CreateSolidBrush(accent);
-            FrameRect(hdc, rc, br);
-            DeleteObject(br as _);
-        }
-
-        let isz = scale(12, dpi);
-        let icx = rc.left + scale(10, dpi);
-        let icy = (rc.top + rc.bottom) / 2;
-        draw_filter_icon(hdc, icx, icy, isz, idx, accent);
-
-        let old_mode = SetBkMode(hdc, TRANSPARENT as i32);
-        let old_col = SetTextColor(hdc, fg_main);
-        let old_f = SelectObject(hdc, font as _);
+        let hdc_mem = cv.mem_dc;
+        let old_mode = SetBkMode(hdc_mem, TRANSPARENT as i32);
+        let old_col = SetTextColor(hdc_mem, fg_main);
+        let old_f = SelectObject(hdc_mem, font as _);
+        let left = scale(20, dpi);
         let mut tr = RECT {
-            left: icx + isz / 2 + scale(5, dpi),
-            top: rc.top,
-            right: rc.right - scale(4, dpi),
-            bottom: rc.bottom,
+            left,
+            top: 0,
+            right: (w - scale(4, dpi)).max(left),
+            bottom: h,
         };
         let label = names.get(idx).copied().unwrap_or("Everything");
         let ws = wide(label);
         DrawTextW(
-            hdc,
+            hdc_mem,
             ws.as_ptr(),
             (ws.len() - 1) as i32,
             &mut tr,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
-        SelectObject(hdc, old_f);
-        SetTextColor(hdc, old_col);
-        SetBkMode(hdc, old_mode);
+        SelectObject(hdc_mem, old_f);
+        SetTextColor(hdc_mem, old_col);
+        SetBkMode(hdc_mem, old_mode);
+        cv.blit_to(hdc, rc.left, rc.top);
     }
 }
 
@@ -788,46 +1344,196 @@ pub fn draw_filter_chip(
     dpi: u32,
     font: HFONT,
 ) {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(mut cv) = (unsafe { Canvas::new(hdc, w, h) }) else {
+        return;
+    };
+
     let win_bg = if dark { rgb(30, 30, 30) } else { rgb(243, 243, 243) };
     let chip_bg = if dark { rgb(38, 32, 28) } else { rgb(255, 244, 229) };
     let fg = if dark { rgb(249, 250, 251) } else { rgb(15, 23, 42) };
     let accent = filter_accent_color(filter_idx, dark);
+    let rad = (3.5 * dpi as f32 / 96.0).max(2.5);
 
-    fill_solid(hdc, rc, win_bg);
-    let inner = RECT {
-        left: rc.left + 1,
-        top: rc.top + 1,
-        right: rc.right - 1,
-        bottom: rc.bottom - 1,
-    };
-    draw_round_box(hdc, &inner, scale(6, dpi), Some(chip_bg), Some(accent), 1);
+    cv.fill_solid(win_bg);
+    cv.fill_round_rect_aa(1.0, 1.0, w as f32 - 1.0, h as f32 - 1.0, rad, chip_bg, 1.0);
+    cv.stroke_round_rect_aa(1.0, 1.0, w as f32 - 1.0, h as f32 - 1.0, rad, 1.0, accent, 1.0);
 
-    let isz = scale(12, dpi);
-    let icx = inner.left + scale(10, dpi);
-    let icy = (inner.top + inner.bottom) / 2;
-    draw_filter_icon(hdc, icx, icy, isz, filter_idx, accent);
+    let isz = scale(12, dpi) as f32;
+    let ix0 = scale(6, dpi) as f32;
+    let iy0 = (h as f32 - isz) * 0.5;
+    draw_filter_icon_aa(&mut cv, ix0, iy0, isz, filter_idx, accent);
 
     unsafe {
-        let old_mode = SetBkMode(hdc, TRANSPARENT as i32);
-        let old_col = SetTextColor(hdc, fg);
-        let old_f = SelectObject(hdc, font as _);
+        let hdc_mem = cv.mem_dc;
+        let old_mode = SetBkMode(hdc_mem, TRANSPARENT as i32);
+        let old_col = SetTextColor(hdc_mem, fg);
+        let old_f = SelectObject(hdc_mem, font as _);
+        let left = scale(21, dpi);
         let mut tr = RECT {
-            left: icx + isz / 2 + scale(4, dpi),
-            top: inner.top,
-            right: inner.right - scale(4, dpi),
-            bottom: inner.bottom,
+            left,
+            top: 1,
+            right: (w - scale(5, dpi)).max(left),
+            bottom: h - 1,
         };
         let label = format!("{filter_name} ×");
         let ws = wide(&label);
         DrawTextW(
-            hdc,
+            hdc_mem,
             ws.as_ptr(),
             (ws.len() - 1) as i32,
             &mut tr,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
-        SelectObject(hdc, old_f);
-        SetTextColor(hdc, old_col);
-        SetBkMode(hdc, old_mode);
+        SelectObject(hdc_mem, old_f);
+        SetTextColor(hdc_mem, old_col);
+        SetBkMode(hdc_mem, old_mode);
+        cv.blit_to(hdc, rc.left, rc.top);
+    }
+}
+
+#[repr(C)]
+struct UahMenu {
+    hmenu: HMENU,
+    hdc: HDC,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+struct UahMenuItem {
+    i_position: i32,
+    umim: [u32; 8],
+    umpm: [u32; 5],
+}
+
+#[repr(C)]
+struct UahDrawMenuItem {
+    dis: DRAWITEMSTRUCT,
+    um: UahMenu,
+    umi: UahMenuItem,
+}
+
+/// Paints the top-level Win32 menu bar natively in dark mode when Windows switches themes live.
+pub unsafe fn handle_dark_menu_bar(
+    hwnd: HWND,
+    msg: u32,
+    lparam: LPARAM,
+    dark: bool,
+    font: HFONT,
+) -> Option<LRESULT> {
+    if !dark || lparam == 0 {
+        return None;
+    }
+    let menu_bg = rgb(32, 32, 32);
+    let item_hot_bg = rgb(56, 60, 68);
+    let item_fg = rgb(240, 240, 240);
+    let item_inactive_fg = rgb(156, 163, 175);
+
+    match msg {
+        WM_UAHDRAWMENU => {
+            let um = &*(lparam as *const UahMenu);
+            let mut mbi: MENUBARINFO = std::mem::zeroed();
+            mbi.cbSize = std::mem::size_of::<MENUBARINFO>() as u32;
+            if GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mut mbi) != 0 {
+                let mut wr: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut wr);
+                let rc = RECT {
+                    left: mbi.rcBar.left - wr.left,
+                    top: mbi.rcBar.top - wr.top,
+                    right: mbi.rcBar.right - wr.left,
+                    bottom: mbi.rcBar.bottom - wr.top,
+                };
+                let br = CreateSolidBrush(menu_bg);
+                FillRect(um.hdc, &rc, br);
+                DeleteObject(br as _);
+            }
+            Some(0)
+        }
+        WM_UAHDRAWMENUITEM => {
+            let udmi = &*(lparam as *const UahDrawMenuItem);
+            let mut text_buf = [0u16; 128];
+            let mut mii: MENUITEMINFOW = std::mem::zeroed();
+            mii.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+            mii.fMask = MIIM_STRING;
+            mii.dwTypeData = text_buf.as_mut_ptr();
+            mii.cch = (text_buf.len() - 1) as u32;
+
+            let got = GetMenuItemInfoW(udmi.um.hmenu, udmi.umi.i_position as u32, 1, &mut mii);
+            let hot = (udmi.dis.itemState & (ODS_HOTLIGHT | ODS_SELECTED)) != 0;
+            let inactive = (udmi.dis.itemState & ODS_INACTIVE) != 0;
+            let no_accel = (udmi.dis.itemState & ODS_NOACCEL) != 0;
+
+            let bg_col = if hot { item_hot_bg } else { menu_bg };
+            let fg_col = if inactive { item_inactive_fg } else { item_fg };
+
+            let br = CreateSolidBrush(bg_col);
+            FillRect(udmi.dis.hDC, &udmi.dis.rcItem, br);
+            DeleteObject(br as _);
+
+            if got != 0 && mii.cch > 0 {
+                let old_mode = SetBkMode(udmi.dis.hDC, TRANSPARENT as i32);
+                let old_col = SetTextColor(udmi.dis.hDC, fg_col);
+                let old_f = if !font.is_null() {
+                    SelectObject(udmi.dis.hDC, font as _)
+                } else {
+                    null_mut()
+                };
+                let mut rc = udmi.dis.rcItem;
+                let mut flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+                if no_accel {
+                    flags |= DT_HIDEPREFIX;
+                }
+                DrawTextW(udmi.dis.hDC, text_buf.as_ptr(), mii.cch as i32, &mut rc, flags);
+                if !old_f.is_null() {
+                    SelectObject(udmi.dis.hDC, old_f);
+                }
+                SetTextColor(udmi.dis.hDC, old_col);
+                SetBkMode(udmi.dis.hDC, old_mode);
+            }
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+/// Covers the 1px bright system hairline Windows draws beneath the classic menu bar in dark mode.
+pub unsafe fn fix_dark_menu_bar_bottom_line(hwnd: HWND, dark: bool) {
+    if !dark {
+        return;
+    }
+    let mut wr: RECT = std::mem::zeroed();
+    let mut cr: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut wr) == 0 || GetClientRect(hwnd, &mut cr) == 0 {
+        return;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    if ClientToScreen(hwnd, &mut pt) == 0 {
+        return;
+    }
+    let bottom_y = pt.y - wr.top;
+    if bottom_y <= 1 {
+        return;
+    }
+    let left_x = pt.x - wr.left;
+    let right_x = left_x + (cr.right - cr.left);
+    if right_x <= left_x {
+        return;
+    }
+    let hdc = GetWindowDC(hwnd);
+    if !hdc.is_null() {
+        let rc = RECT {
+            left: left_x,
+            top: bottom_y - 1,
+            right: right_x,
+            bottom: bottom_y,
+        };
+        let br = CreateSolidBrush(rgb(48, 48, 48));
+        FillRect(hdc, &rc, br);
+        DeleteObject(br as _);
+        ReleaseDC(hwnd, hdc);
     }
 }

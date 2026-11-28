@@ -29,10 +29,11 @@ use windows_sys::Win32::Foundation::{
     WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetTextExtentPoint32W, IntersectClipRect,
-    InvalidateRect, RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    UpdateWindow, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH,
-    HDC, HFONT, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, RestoreDC, SaveDC, ScreenToClient,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
@@ -47,40 +48,44 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM,
     CDIS_HOT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, CDRF_NOTIFYSUBITEMDRAW,
-    CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, HDF_CENTER, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT,
-    HDI_TEXT, HDITEMW, HDM_GETITEMW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX,
-    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_CENTER, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
-    LVIF_IMAGE, LVIF_TEXT, LVIR_LABEL, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMRECT,
+    CDRF_SKIPDEFAULT, HDF_CENTER, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDI_TEXT,
+    HDITEMW, HDM_GETITEMW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCF_FMT,
+    LVCF_TEXT, LVCF_WIDTH, LVCFMT_CENTER, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE,
+    LVIF_TEXT, LVIR_LABEL, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMRECT,
     LVM_GETITEMSTATE, LVM_GETSUBITEMRECT, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW,
     LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMCOUNT, LVM_SETSELECTIONMARK, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_GETDISPINFOW,
     LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP,
     LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, MEASUREITEMSTRUCT, NMCUSTOMDRAW,
-    NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, NMMOUSE, NM_CLICK,
-    NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, SB_SETICON, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW,
-    WC_LISTVIEWW,
+    NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, NM_CUSTOMDRAW, NM_DBLCLK,
+    NM_RCLICK, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW,
+    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1,
-    VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CheckMenuItem, CheckMenuRadioItem, CreateMenu, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
     DrawMenuBar, FindWindowW, GetAncestor, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, IsZoomed,
     KillTimer, LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, CBS_DROPDOWNLIST, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU,
-    IDC_ARROW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_MEASUREITEM, WM_NOTIFY, WM_SETFOCUS, WM_SETFONT,
-    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetMenu, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA,
+    GWLP_WNDPROC, HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDYES,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
+    WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use config::{
@@ -102,13 +107,16 @@ use shell_menu::{
 };
 use theme::{
     apply_combobox_theme, apply_control_theme, apply_listview_theme, apply_window_dark_mode,
-    create_ui_font, create_ui_font_bold, disable_ime_for_window, enable_dark_menus,
-    enable_dpi_awareness, is_system_dark_mode, load_app_icon, load_mono_icon, scale,
-    set_header_sort_arrow, set_window_topmost, wide, window_dpi, ThemePalette,
+    create_micro_font_bold, create_pinyin_font, create_ui_font, create_ui_font_bold,
+    disable_ime_for_window, enable_dark_menus, enable_dpi_awareness, is_system_dark_mode,
+    load_app_icon, load_mono_icon, scale, set_header_sort_arrow, set_window_topmost, wide,
+    window_dpi, ThemePalette,
 };
 use tray::{TrayHandle, CMD_TRAY_EXIT, CMD_TRAY_SHOW, HOTKEY_TOGGLE_ID, WM_TRAY};
 use ui_draw::{
-    draw_filter_chip, draw_filter_combo_item, draw_status_part, StatusDrawContext,
+    draw_filter_chip, draw_filter_combo_item, fix_dark_menu_bar_bottom_line,
+    handle_dark_menu_bar, paint_status_bar, status_bar_height, status_grip_width,
+    status_part_rects, StatusDrawContext, WM_UAHDRAWMENU, WM_UAHDRAWMENUITEM,
 };
 
 const ID_EDIT: usize = 101;
@@ -152,6 +160,7 @@ const CMD_VIEW_SORT_PATH: usize = 2241;
 const CMD_VIEW_SORT_SIZE: usize = 2242;
 const CMD_VIEW_SORT_MOD: usize = 2243;
 const CMD_VIEW_REFRESH: usize = 2244;
+const CMD_VIEW_SORT_FOLDERS_FIRST: usize = 2245;
 const CMD_VIEW_SB_UNDERLINE: usize = 2250;
 const CMD_VIEW_SB_BLUE: usize = 2251;
 const CMD_VIEW_SB_ORANGE: usize = 2252;
@@ -204,9 +213,7 @@ const CBS_OWNERDRAWFIXED: u32 = 0x0010;
 const CBS_HASSTRINGS: u32 = 0x0200;
 const CB_SETITEMHEIGHT: u32 = 0x0153;
 const BS_OWNERDRAW: u32 = 0x000B;
-const SBARS_TOOLTIPS: u32 = 0x0800;
-const SBT_OWNERDRAW: usize = 0x1000;
-const SB_SETTIPTEXTW: u32 = 0x0411;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const TIMER_DEBOUNCE: usize = 1;
 const TIMER_WARMUP: usize = 2;
@@ -315,10 +322,13 @@ struct GuiState {
     hwnd_list: HWND,
     hwnd_header: HWND,
     hwnd_status: HWND,
+    hwnd_status_tip: HWND,
     status_icon: HICON,
     hmenu_main: HMENU,
     font: HFONT,
     font_bold: HFONT,
+    font_micro_bold: HFONT,
+    font_pinyin: HFONT,
     dark: bool,
     pal: ThemePalette,
     brush_win_bg: HBRUSH,
@@ -357,6 +367,8 @@ struct GuiState {
     manual_selection: bool,
     status_left_text: String,
     status_ram_text: String,
+    status_hot_part: Option<usize>,
+    status_tracking_mouse: bool,
     smoke_test: bool,
     tray: Option<TrayHandle>,
     icons: Option<IconCache>,
@@ -410,9 +422,21 @@ impl GuiState {
         apply_listview_theme(self.hwnd_list, self.dark, &self.pal);
         apply_control_theme(self.hwnd_edit, self.dark);
         apply_combobox_theme(self.hwnd_filter, self.dark);
-        apply_control_theme(self.hwnd_status, self.dark);
+        if !self.hwnd_status_tip.is_null() {
+            apply_control_theme(self.hwnd_status_tip, self.dark);
+        }
         update_status_bar_icon(self);
         unsafe {
+            SetWindowPos(
+                self.hwnd_main,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            DrawMenuBar(self.hwnd_main);
             InvalidateRect(self.hwnd_main, null(), 1);
             InvalidateRect(self.hwnd_list, null(), 1);
             if !self.hwnd_filter.is_null() {
@@ -422,7 +446,7 @@ impl GuiState {
                 InvalidateRect(self.hwnd_chip, null(), 1);
             }
             if !self.hwnd_status.is_null() {
-                InvalidateRect(self.hwnd_status, null(), 1);
+                InvalidateRect(self.hwnd_status, null(), 0);
             }
             if !self.hwnd_header.is_null() {
                 InvalidateRect(self.hwnd_header, null(), 1);
@@ -449,6 +473,7 @@ fn format_size(sz: Option<u64>, is_dir: bool) -> String {
                 String::from("-")
             }
         }
+        Some(0) if is_dir => String::new(),
         Some(b) if b < 1024 => format!("{b} B"),
         Some(b) if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
         Some(b) if b < 1024 * 1024 * 1024 => format!("{:.1} MB", b as f64 / 1048576.0),
@@ -538,7 +563,7 @@ fn trigger_query(st: &mut GuiState) {
         offset: 0,
         sort: st.sort,
         ascending: st.ascending,
-        folders_first: true,
+        folders_first: if st.smoke_test { false } else { st.cfg.folders_first },
         match_case: st.match_case,
         whole_word: st.whole_word,
         match_path: st.match_path,
@@ -749,20 +774,25 @@ fn update_status_bar(st: &mut GuiState) {
     ];
 
     unsafe {
-        let empty = wide("");
-        for idx in 0..9usize {
-            SendMessageW(
-                st.hwnd_status,
-                SB_SETTEXTW,
-                idx | SBT_OWNERDRAW,
-                empty.as_ptr() as LPARAM,
-            );
+        if !st.hwnd_status_tip.is_null() {
+            for (i, tip) in tips.iter().enumerate() {
+                let mut wt = wide(tip);
+                let mut ti: TTTOOLINFOW = std::mem::zeroed();
+                ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+                ti.hwnd = st.hwnd_status;
+                ti.uId = i + 1;
+                ti.lpszText = wt.as_mut_ptr();
+                SendMessageW(
+                    st.hwnd_status_tip,
+                    TTM_UPDATETIPTEXTW,
+                    0,
+                    &ti as *const _ as LPARAM,
+                );
+            }
         }
-        for (i, tip) in tips.iter().enumerate() {
-            let wt = wide(tip);
-            SendMessageW(st.hwnd_status, SB_SETTIPTEXTW, i + 1, wt.as_ptr() as LPARAM);
+        if !st.hwnd_status.is_null() {
+            InvalidateRect(st.hwnd_status, null(), 0);
         }
-        InvalidateRect(st.hwnd_status, null(), 0);
     }
 }
 
@@ -771,13 +801,13 @@ fn update_status_bar_icon(st: &mut GuiState) {
         return;
     }
     unsafe {
-        let icon_sz = scale(16, window_dpi(st.hwnd_main));
+        let icon_sz = scale(15, window_dpi(st.hwnd_main));
         let new_icon = load_mono_icon(GetModuleHandleW(null()), st.dark, icon_sz);
-        SendMessageW(st.hwnd_status, SB_SETICON, 0, new_icon as LPARAM);
         if !st.status_icon.is_null() {
             let _ = DestroyIcon(st.status_icon);
         }
         st.status_icon = new_icon;
+        InvalidateRect(st.hwnd_status, null(), 0);
     }
 }
 
@@ -798,7 +828,7 @@ fn layout_children(st: &GuiState) {
 
         let pad = scale(5, dpi);
         let top_h = scale(23, dpi);
-        let status_h = if st.cfg.show_status_bar { scale(23, dpi) } else { 0 };
+        let status_h = if st.cfg.show_status_bar { status_bar_height(dpi) } else { 0 };
         let filter_w = if st.cfg.show_filter_bar {
             scale(134, dpi)
         } else {
@@ -850,30 +880,23 @@ fn layout_children(st: &GuiState) {
         if st.cfg.show_status_bar {
             ShowWindow(st.hwnd_status, SW_SHOW);
             MoveWindow(st.hwnd_status, 0, h - status_h, w, status_h, 1);
-
-            let p_icon = scale(28, dpi);
-            let p_filter = scale(104, dpi);
-            let p_mode = scale(74, dpi);
-            let p_ram = scale(102, dpi);
-            let right_sum = p_icon * 5 + p_filter + p_mode + p_ram;
-            let p0 = (w - right_sum).max(scale(120, dpi));
-            let rights = [
-                p0,
-                p0 + p_icon,
-                p0 + p_icon * 2,
-                p0 + p_icon * 3,
-                p0 + p_icon * 4,
-                p0 + p_icon * 5,
-                p0 + p_icon * 5 + p_filter,
-                p0 + p_icon * 5 + p_filter + p_mode,
-                -1,
-            ];
-            SendMessageW(
-                st.hwnd_status,
-                SB_SETPARTS,
-                rights.len(),
-                rights.as_ptr() as LPARAM,
-            );
+            if !st.hwnd_status_tip.is_null() {
+                let rects = status_part_rects(w, status_h, dpi);
+                for (i, rc_part) in rects.iter().enumerate().skip(1) {
+                    let mut ti: TTTOOLINFOW = std::mem::zeroed();
+                    ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+                    ti.hwnd = st.hwnd_status;
+                    ti.uId = i;
+                    ti.rect = *rc_part;
+                    SendMessageW(
+                        st.hwnd_status_tip,
+                        TTM_NEWTOOLRECTW,
+                        0,
+                        &ti as *const _ as LPARAM,
+                    );
+                }
+            }
+            InvalidateRect(st.hwnd_status, null(), 0);
         } else {
             ShowWindow(st.hwnd_status, SW_HIDE);
         }
@@ -939,6 +962,8 @@ fn build_main_menu(cfg: &AppConfig, i18n: &I18n) -> HMENU {
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_PATH, wide(&menu_label(t("menu.view.sort.path"), &sc.sort_path)).as_ptr());
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_SIZE, wide(&menu_label(t("menu.view.sort.size"), &sc.sort_size)).as_ptr());
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_MOD, wide(&menu_label(t("menu.view.sort.modified"), &sc.sort_modified)).as_ptr());
+        AppendMenuW(m_sort, MF_SEPARATOR, 0, null());
+        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_FOLDERS_FIRST, wide(t("menu.view.sort.folders_first")).as_ptr());
         AppendMenuW(m_view, MF_POPUP, m_sort as usize, wide(t("menu.view.sort_by")).as_ptr());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_REFRESH, wide(&menu_label(t("menu.view.refresh"), &sc.refresh)).as_ptr());
         AppendMenuW(m_view, MF_SEPARATOR, 0, null());
@@ -1146,6 +1171,7 @@ fn sync_menu_checks(st: &GuiState) {
             SortKey::Modified => CMD_VIEW_SORT_MOD,
         };
         CheckMenuRadioItem(m, CMD_VIEW_SORT_NAME as u32, CMD_VIEW_SORT_MOD as u32, sort_id as u32, MF_BYCOMMAND);
+        CheckMenuItem(m, CMD_VIEW_SORT_FOLDERS_FIRST as u32, MF_BYCOMMAND | check_flag(st.cfg.folders_first));
 
         CheckMenuItem(m, CMD_SEARCH_CASE as u32, MF_BYCOMMAND | check_flag(st.match_case));
         CheckMenuItem(m, CMD_SEARCH_WHOLE as u32, MF_BYCOMMAND | check_flag(st.whole_word));
@@ -1515,6 +1541,9 @@ fn set_filter_index(st: &mut GuiState, idx: usize) {
         st.last_active_filter = clamped;
     }
     st.filter_idx = clamped;
+    st.cfg.filter_index = st.filter_idx;
+    st.cfg.last_active_filter = st.last_active_filter;
+    st.save_config();
     unsafe {
         SendMessageW(st.hwnd_filter, CB_SETCURSEL, clamped, 0);
         if !st.hwnd_filter.is_null() {
@@ -1994,6 +2023,11 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         CMD_VIEW_SORT_PATH => set_sort_column(st, SortKey::Path),
         CMD_VIEW_SORT_SIZE => set_sort_column(st, SortKey::Size),
         CMD_VIEW_SORT_MOD => set_sort_column(st, SortKey::Modified),
+        CMD_VIEW_SORT_FOLDERS_FIRST => {
+            st.cfg.folders_first = !st.cfg.folders_first;
+            st.save_config();
+            trigger_query(st);
+        }
         CMD_VIEW_REFRESH => trigger_query(st),
         CMD_VIEW_SB_UNDERLINE => {
             st.cfg.status_bar_style = StatusBarStyle::Underline;
@@ -2050,21 +2084,29 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         }
         CMD_SEARCH_CASE => {
             st.match_case = !st.match_case;
+            st.cfg.match_case = st.match_case;
+            st.save_config();
             trigger_query(st);
             update_status_bar(st);
         }
         CMD_SEARCH_WHOLE => {
             st.whole_word = !st.whole_word;
+            st.cfg.whole_word = st.whole_word;
+            st.save_config();
             trigger_query(st);
             update_status_bar(st);
         }
         CMD_SEARCH_PATH => {
             st.match_path = !st.match_path;
+            st.cfg.match_path = st.match_path;
+            st.save_config();
             trigger_query(st);
             update_status_bar(st);
         }
         CMD_SEARCH_REGEX => {
             st.regex = !st.regex;
+            st.cfg.regex = st.regex;
+            st.save_config();
             trigger_query(st);
             update_status_bar(st);
         }
@@ -2476,6 +2518,173 @@ unsafe extern "system" fn list_subclass_proc(
     CallWindowProcW(ORIG_LIST_PROC, hwnd, msg, wparam, lparam)
 }
 
+unsafe fn status_part_at(hwnd: HWND, st: &GuiState, x: i32, y: i32) -> (Option<usize>, bool) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut cr);
+    if x < 0 || y < 0 || x >= cr.right || y >= cr.bottom {
+        return (None, false);
+    }
+    let dpi = window_dpi(st.hwnd_main);
+    if IsZoomed(st.hwnd_main) == 0 && x >= cr.right - status_grip_width(dpi) {
+        return (None, true);
+    }
+    let rects = status_part_rects(cr.right, cr.bottom, dpi);
+    for (idx, rc) in rects.iter().enumerate() {
+        if x >= rc.left && x < rc.right {
+            return (Some(idx), false);
+        }
+    }
+    (None, false)
+}
+
+unsafe extern "system" fn status_bar_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut GuiState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut cr);
+            let dpi = window_dpi(st.hwnd_main);
+            let ctx = StatusDrawContext {
+                dark: st.dark,
+                style: st.cfg.status_bar_style,
+                dpi,
+                font: st.font,
+                font_bold: st.font_bold,
+                font_micro_bold: st.font_micro_bold,
+                font_pinyin: st.font_pinyin,
+                app_icon: st.status_icon,
+                left_text: &st.status_left_text,
+                ram_text: &st.status_ram_text,
+                match_case: st.match_case,
+                whole_word: st.whole_word,
+                match_path: st.match_path,
+                regex: st.regex,
+                pinyin: st.pinyin,
+                filter_idx: st.filter_idx,
+                filter_name: st.i18n.filter_name(st.filter_idx),
+                mode: st.mode,
+                hot_part: st.status_hot_part,
+                show_grip: IsZoomed(st.hwnd_main) == 0,
+            };
+            paint_status_bar(hdc, cr.right - cr.left, cr.bottom - cr.top, &ctx);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if !st.status_tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme) != 0 {
+                    st.status_tracking_mouse = true;
+                }
+            }
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            let (part_opt, _) = status_part_at(hwnd, st, x, y);
+            let new_hot = part_opt.filter(|&p| p >= 1);
+            if st.status_hot_part != new_hot {
+                st.status_hot_part = new_hot;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            st.status_tracking_mouse = false;
+            if st.status_hot_part.take().is_some() {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let (part_opt, in_grip) = status_part_at(hwnd, st, pt.x, pt.y);
+                let cursor_id = if in_grip {
+                    IDC_SIZENWSE
+                } else if part_opt.is_some_and(|p| p >= 1) {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                SetCursor(LoadCursorW(null_mut(), cursor_id));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            let (_, in_grip) = status_part_at(hwnd, st, x, y);
+            if in_grip {
+                ReleaseCapture();
+                SendMessageW(st.hwnd_main, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT as WPARAM, 0);
+                return 0;
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            if let (Some(part), false) = status_part_at(hwnd, st, x, y) {
+                match part {
+                    1 => handle_command(st, CMD_SEARCH_CASE),
+                    2 => handle_command(st, CMD_SEARCH_WHOLE),
+                    3 => handle_command(st, CMD_SEARCH_PATH),
+                    4 => handle_command(st, CMD_SEARCH_REGEX),
+                    5 => handle_command(st, CMD_SEARCH_PINYIN),
+                    6 => {
+                        let next = if st.filter_idx != 0 {
+                            0
+                        } else {
+                            st.last_active_filter.max(1)
+                        };
+                        set_filter_index(st, next);
+                    }
+                    7 => {
+                        let next_cmd = if st.mode == StorageMode::SsdMmap {
+                            CMD_INDEX_MODE_MEM
+                        } else {
+                            CMD_INDEX_MODE_MMAP
+                        };
+                        handle_command(st, next_cmd);
+                    }
+                    8 => handle_command(st, CMD_INDEX_INFO),
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam as i16) as i32;
+            let y = ((lparam >> 16) as i16) as i32;
+            if let (Some(6), false) = status_part_at(hwnd, st, x, y) {
+                show_status_filter_menu(st);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2488,7 +2697,24 @@ unsafe extern "system" fn wnd_proc(
         return res;
     }
 
+    if !ptr.is_null() && matches!(msg, WM_UAHDRAWMENU | WM_UAHDRAWMENUITEM) {
+        let st = &*ptr;
+        if let Some(res) = handle_dark_menu_bar(hwnd, msg, lparam, st.dark, st.font) {
+            return res;
+        }
+    }
+
     match msg {
+        WM_NCPAINT | WM_NCACTIVATE => {
+            let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if !ptr.is_null() {
+                let st = &*ptr;
+                if st.dark && st.cfg.show_menu_bar {
+                    fix_dark_menu_bar_bottom_line(hwnd, true);
+                }
+            }
+            res
+        }
         WM_CREATE => {
             let cs = &*(lparam as *const CREATESTRUCTW);
             let st_ptr = cs.lpCreateParams as *mut GuiState;
@@ -2499,6 +2725,8 @@ unsafe extern "system" fn wnd_proc(
             let dpi = window_dpi(hwnd);
             st.font = create_ui_font(dpi);
             st.font_bold = create_ui_font_bold(dpi);
+            st.font_micro_bold = create_micro_font_bold(dpi);
+            st.font_pinyin = create_pinyin_font(dpi);
             st.brush_win_bg = CreateSolidBrush(st.pal.win_bg);
             st.brush_edit_bg = CreateSolidBrush(st.pal.edit_bg);
             st.brush_sel_bg = CreateSolidBrush(st.pal.sel_bg);
@@ -2673,20 +2901,51 @@ unsafe extern "system" fn wnd_proc(
 
             st.hwnd_status = CreateWindowExW(
                 0,
-                STATUSCLASSNAMEW,
-                wide(st.i18n.t("status.initializing")).as_ptr(),
-                WS_CHILD | WS_VISIBLE | SBARS_TOOLTIPS,
+                wide("LighthingStatusBar").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE,
                 0,
                 0,
                 100,
-                24,
+                status_bar_height(dpi),
                 hwnd,
                 ID_STATUS as _,
                 hinst,
                 null(),
             );
-            SendMessageW(st.hwnd_status, WM_SETFONT, st.font as WPARAM, 1);
-            apply_control_theme(st.hwnd_status, st.dark);
+            SetWindowLongPtrW(st.hwnd_status, GWLP_USERDATA, st_ptr as isize);
+            st.hwnd_status_tip = CreateWindowExW(
+                WS_EX_TOPMOST,
+                TOOLTIPS_CLASSW,
+                null(),
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            if !st.hwnd_status_tip.is_null() {
+                apply_control_theme(st.hwnd_status_tip, st.dark);
+                let mut empty = wide("");
+                for idx in 1usize..=8 {
+                    let mut ti: TTTOOLINFOW = std::mem::zeroed();
+                    ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+                    ti.uFlags = TTF_SUBCLASS;
+                    ti.hwnd = st.hwnd_status;
+                    ti.uId = idx;
+                    ti.lpszText = empty.as_mut_ptr();
+                    SendMessageW(
+                        st.hwnd_status_tip,
+                        TTM_ADDTOOLW,
+                        0,
+                        &ti as *const _ as LPARAM,
+                    );
+                }
+            }
             update_status_bar_icon(st);
             st.status_left_text = st.i18n.t("status.initializing").to_string();
 
@@ -2719,30 +2978,8 @@ unsafe extern "system" fn wnd_proc(
         WM_DRAWITEM => {
             if !ptr.is_null() {
                 let st = &*ptr;
-                let dis = &*(lparam as *const DRAWITEMSTRUCT);
+                let dis = &*(lparam as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
                 let dpi = window_dpi(hwnd);
-                if dis.CtlID == ID_STATUS as u32 {
-                    let ctx = StatusDrawContext {
-                        dark: st.dark,
-                        style: st.cfg.status_bar_style,
-                        dpi,
-                        font: st.font,
-                        font_bold: st.font_bold,
-                        app_icon: st.status_icon,
-                        left_text: &st.status_left_text,
-                        ram_text: &st.status_ram_text,
-                        match_case: st.match_case,
-                        whole_word: st.whole_word,
-                        match_path: st.match_path,
-                        regex: st.regex,
-                        pinyin: st.pinyin,
-                        filter_idx: st.filter_idx,
-                        filter_name: st.i18n.filter_name(st.filter_idx),
-                        mode: st.mode,
-                    };
-                    draw_status_part(dis.hDC, &dis.rcItem, dis.itemID as usize, &ctx);
-                    return 1;
-                }
                 if dis.CtlID == ID_FILTER as u32 {
                     let names: [&str; 10] = std::array::from_fn(|i| st.i18n.filter_name(i));
                     draw_filter_combo_item(
@@ -2875,44 +3112,6 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 let hdr = &*(lparam as *const NMHDR);
-                if hdr.idFrom == ID_STATUS {
-                    if hdr.code == NM_CLICK {
-                        let nm = &*(lparam as *const NMMOUSE);
-                        match nm.dwItemSpec {
-                            1 => handle_command(st, CMD_SEARCH_CASE),
-                            2 => handle_command(st, CMD_SEARCH_WHOLE),
-                            3 => handle_command(st, CMD_SEARCH_PATH),
-                            4 => handle_command(st, CMD_SEARCH_REGEX),
-                            5 => handle_command(st, CMD_SEARCH_PINYIN),
-                            6 => {
-                                let next = if st.filter_idx != 0 {
-                                    0
-                                } else {
-                                    st.last_active_filter.max(1)
-                                };
-                                set_filter_index(st, next);
-                            }
-                            7 => {
-                                let next_cmd = if st.mode == StorageMode::SsdMmap {
-                                    CMD_INDEX_MODE_MEM
-                                } else {
-                                    CMD_INDEX_MODE_MMAP
-                                };
-                                handle_command(st, next_cmd);
-                            }
-                            8 => handle_command(st, CMD_INDEX_INFO),
-                            _ => {}
-                        }
-                        return 0;
-                    }
-                    if hdr.code == NM_RCLICK {
-                        let nm = &*(lparam as *const NMMOUSE);
-                        if nm.dwItemSpec == 6 {
-                            show_status_filter_menu(st);
-                        }
-                        return 0;
-                    }
-                }
                 if hdr.idFrom == ID_LIST {
                     match hdr.code {
                         NM_CUSTOMDRAW => {
@@ -3147,13 +3346,19 @@ unsafe extern "system" fn wnd_proc(
                     let _ = DestroyIcon(st.status_icon);
                     st.status_icon = null_mut();
                 }
-                for f in [st.font, st.font_bold] {
+                if !st.hwnd_status_tip.is_null() {
+                    let _ = DestroyWindow(st.hwnd_status_tip);
+                    st.hwnd_status_tip = null_mut();
+                }
+                for f in [st.font, st.font_bold, st.font_micro_bold, st.font_pinyin] {
                     if !f.is_null() {
                         DeleteObject(f);
                     }
                 }
                 st.font = null_mut();
                 st.font_bold = null_mut();
+                st.font_micro_bold = null_mut();
+                st.font_pinyin = null_mut();
                 for b in [
                     st.brush_win_bg,
                     st.brush_edit_bg,
@@ -3539,6 +3744,22 @@ fn main() {
     let pal = ThemePalette::for_mode(dark, cfg.highlight_style);
     let run_history = Arc::new(Mutex::new(RunHistory::load_default()));
 
+    let init_filter_idx = if smoke_test {
+        0
+    } else {
+        cfg.filter_index.min(FILTERS.len() - 1)
+    };
+    let init_last_active = if smoke_test {
+        1
+    } else {
+        cfg.last_active_filter.clamp(1, FILTERS.len() - 1)
+    };
+    let init_prev_non_folder = if init_filter_idx == 1 { 0 } else { init_filter_idx };
+    let init_match_case = !smoke_test && cfg.match_case;
+    let init_whole_word = !smoke_test && cfg.whole_word;
+    let init_match_path = !smoke_test && cfg.match_path;
+    let init_regex = !smoke_test && cfg.regex;
+
     let init_left = i18n.t("status.initializing").to_string();
     let mut state = Box::new(GuiState {
         hwnd_main: null_mut(),
@@ -3548,10 +3769,13 @@ fn main() {
         hwnd_list: null_mut(),
         hwnd_header: null_mut(),
         hwnd_status: null_mut(),
+        hwnd_status_tip: null_mut(),
         status_icon: null_mut(),
         hmenu_main: null_mut(),
         font: null_mut(),
         font_bold: null_mut(),
+        font_micro_bold: null_mut(),
+        font_pinyin: null_mut(),
         dark,
         pal,
         brush_win_bg: null_mut(),
@@ -3574,13 +3798,13 @@ fn main() {
         mode,
         sort,
         ascending,
-        filter_idx: 0,
-        prev_non_folder_filter: 0,
-        last_active_filter: 1,
-        match_case: false,
-        whole_word: false,
-        match_path: false,
-        regex: false,
+        filter_idx: init_filter_idx,
+        prev_non_folder_filter: init_prev_non_folder,
+        last_active_filter: init_last_active,
+        match_case: init_match_case,
+        whole_word: init_whole_word,
+        match_path: init_match_path,
+        regex: init_regex,
         pinyin,
         debounce_pending: false,
         pending_select_on_done: false,
@@ -3590,6 +3814,8 @@ fn main() {
         manual_selection: false,
         status_left_text: init_left,
         status_ram_text: String::from("RAM 0.0M"),
+        status_hot_part: None,
+        status_tracking_mouse: false,
         smoke_test,
         tray: None,
         icons: None,
@@ -3598,6 +3824,23 @@ fn main() {
 
     unsafe {
         let hinst = GetModuleHandleW(null());
+        let sb_cls_name = wide("LighthingStatusBar");
+        let sb_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(status_bar_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: sb_cls_name.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&sb_wc);
+
         let app_icon_big = load_app_icon(hinst, 32);
         let app_icon_sm = load_app_icon(hinst, 16);
         let wc = WNDCLASSEXW {
