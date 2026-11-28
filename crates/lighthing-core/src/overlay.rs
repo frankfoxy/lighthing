@@ -1,18 +1,51 @@
+use std::path::Path;
+
+use hashbrown::HashMap;
+
+use crate::engine::HybridEngine;
+
 #[derive(Clone, Debug)]
 pub struct DeltaEntry {
     pub name: String,
-    pub parent_dir: u32,
+    pub parent_path: String,
+    pub full_path: String,
     pub is_dir: bool,
     pub size: Option<u64>,
     pub mtime_sec: u32,
     pub ext_id: u16,
+    pub deleted: bool,
+}
+
+pub fn normalize_win_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_verb = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let slashed = no_verb.replace('/', "\\");
+    let clean = if slashed.len() > 2 && slashed.ends_with('\\') {
+        slashed.trim_end_matches('\\')
+    } else {
+        slashed.as_str()
+    };
+    clean.to_string()
+}
+
+pub fn split_parent_and_name(clean_path: &str) -> (String, String) {
+    match clean_path.rfind('\\') {
+        Some(pos) => (
+            clean_path[..pos].to_string(),
+            clean_path[pos + 1..].to_string(),
+        ),
+        None => (String::new(), clean_path.to_string()),
+    }
 }
 
 /// Live in-memory overlay tracking incremental filesystem mutations
-/// (creations, renames, deletions) before periodic background compaction.
+/// (creations, renames, modifications, deletions) before periodic background compaction.
 pub struct DeltaOverlay {
     pub tombstones: Vec<u64>,
     pub added: Vec<DeltaEntry>,
+    added_by_path: HashMap<String, usize>,
+    live_added_count: usize,
+    mutation_seq: u64,
 }
 
 impl DeltaOverlay {
@@ -20,7 +53,18 @@ impl DeltaOverlay {
         Self {
             tombstones: vec![0u64; base_entries.div_ceil(64)],
             added: Vec::new(),
+            added_by_path: HashMap::new(),
+            live_added_count: 0,
+            mutation_seq: 0,
         }
+    }
+
+    pub fn reset_for_base(&mut self, base_entries: usize) {
+        self.tombstones = vec![0u64; base_entries.div_ceil(64)];
+        self.added.clear();
+        self.added_by_path.clear();
+        self.live_added_count = 0;
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
     }
 
     #[inline]
@@ -29,29 +73,164 @@ impl DeltaOverlay {
         w < self.tombstones.len() && ((self.tombstones[w] >> (base_id & 63)) & 1) != 0
     }
 
-    pub fn apply_delete(&mut self, base_id: usize) {
+    pub fn apply_delete(&mut self, base_id: usize) -> bool {
         let w = base_id >> 6;
         if w < self.tombstones.len() {
-            self.tombstones[w] |= 1u64 << (base_id & 63);
+            let bit = 1u64 << (base_id & 63);
+            if (self.tombstones[w] & bit) == 0 {
+                self.tombstones[w] |= bit;
+                self.mutation_seq = self.mutation_seq.wrapping_add(1);
+                return true;
+            }
         }
+        false
     }
 
-    pub fn apply_create(&mut self, entry: DeltaEntry) {
-        self.added.push(entry);
+    pub fn apply_upsert(
+        &mut self,
+        engine: &HybridEngine,
+        full_path: &str,
+        is_dir: bool,
+        size: Option<u64>,
+        mtime_sec: u32,
+    ) -> bool {
+        let clean = normalize_win_path(full_path);
+        if clean.is_empty() {
+            return false;
+        }
+        let key = clean.to_lowercase();
+        let (parent_path, name) = split_parent_and_name(&clean);
+        let ext_id = if is_dir { 0 } else { engine.find_ext_id(&name) };
+
+        if let Some(&idx) = self.added_by_path.get(&key) {
+            if let Some(ent) = self.added.get_mut(idx) {
+                let was_deleted = ent.deleted;
+                ent.name = name;
+                ent.parent_path = parent_path;
+                ent.full_path = clean;
+                ent.is_dir = is_dir;
+                ent.size = if is_dir { None } else { size };
+                ent.mtime_sec = mtime_sec;
+                ent.ext_id = ext_id;
+                ent.deleted = false;
+                if was_deleted {
+                    self.live_added_count += 1;
+                }
+                self.mutation_seq = self.mutation_seq.wrapping_add(1);
+                return true;
+            }
+        }
+
+        if let Some(base_id) = engine.find_entry_id_by_path(&clean) {
+            self.apply_delete(base_id as usize);
+        }
+
+        let idx = self.added.len();
+        self.added.push(DeltaEntry {
+            name,
+            parent_path,
+            full_path: clean,
+            is_dir,
+            size: if is_dir { None } else { size },
+            mtime_sec,
+            ext_id,
+            deleted: false,
+        });
+        self.added_by_path.insert(key, idx);
+        self.live_added_count += 1;
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        true
     }
 
-    pub fn apply_rename(&mut self, old_base_id: usize, new_entry: DeltaEntry) {
-        self.apply_delete(old_base_id);
-        self.added.push(new_entry);
+    pub fn apply_remove(&mut self, engine: &HybridEngine, full_path: &str) -> bool {
+        let clean = normalize_win_path(full_path);
+        if clean.is_empty() {
+            return false;
+        }
+        let key = clean.to_lowercase();
+        let mut changed = false;
+
+        if let Some(idx) = self.added_by_path.remove(&key) {
+            if let Some(ent) = self.added.get_mut(idx) {
+                if !ent.deleted {
+                    ent.deleted = true;
+                    self.live_added_count = self.live_added_count.saturating_sub(1);
+                    changed = true;
+                }
+            }
+        }
+
+        // Cascade deletion to any live added descendants under "<dir>\\"
+        let child_prefix = format!("{key}\\");
+        let child_keys: Vec<String> = self
+            .added_by_path
+            .keys()
+            .filter(|k| k.starts_with(&child_prefix))
+            .cloned()
+            .collect();
+        for ck in child_keys {
+            if let Some(cidx) = self.added_by_path.remove(&ck) {
+                if let Some(cent) = self.added.get_mut(cidx) {
+                    if !cent.deleted {
+                        cent.deleted = true;
+                        self.live_added_count = self.live_added_count.saturating_sub(1);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(base_id) = engine.find_entry_id_by_path(&clean) {
+            if self.apply_delete(base_id as usize) {
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        }
+        changed
+    }
+
+    #[inline]
+    pub fn has_live_added(&self) -> bool {
+        self.live_added_count > 0
+    }
+
+    #[inline]
+    pub fn live_added_count(&self) -> usize {
+        self.live_added_count
+    }
+
+    #[inline]
+    pub fn mutation_seq(&self) -> u64 {
+        self.mutation_seq
     }
 
     pub fn deleted_count(&self) -> usize {
         self.tombstones.iter().map(|w| w.count_ones() as usize).sum()
     }
 
+    pub fn contains_live_path(&self, engine: &HybridEngine, full_path: &Path) -> bool {
+        let s = full_path.to_string_lossy();
+        let clean = normalize_win_path(&s);
+        let key = clean.to_lowercase();
+        if let Some(&idx) = self.added_by_path.get(&key) {
+            return self.added.get(idx).is_some_and(|e| !e.deleted);
+        }
+        if let Some(base_id) = engine.find_entry_id_by_path(&clean) {
+            return !self.is_deleted(base_id as usize);
+        }
+        false
+    }
+
     pub fn memory_bytes(&self) -> usize {
         self.tombstones.len() * 8
             + self.added.len() * std::mem::size_of::<DeltaEntry>()
-            + self.added.iter().map(|e| e.name.capacity()).sum::<usize>()
+            + self
+                .added
+                .iter()
+                .map(|e| e.name.capacity() + e.parent_path.capacity() + e.full_path.capacity())
+                .sum::<usize>()
     }
 }

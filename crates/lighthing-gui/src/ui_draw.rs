@@ -1,6 +1,7 @@
 use std::ptr::null_mut;
 
 use lighthing_core::StorageMode;
+use lighthing_ntfs::SyncPhase;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
@@ -707,6 +708,8 @@ pub struct StatusDrawContext<'a> {
     pub font_pinyin: HFONT,
     pub app_icon: HICON,
     pub left_text: &'a str,
+    pub sync_phase: SyncPhase,
+    pub sync_label: &'a str,
     pub ram_text: &'a str,
     pub match_case: bool,
     pub whole_word: bool,
@@ -728,12 +731,13 @@ pub fn status_grip_width(dpi: u32) -> i32 {
     scale(14, dpi)
 }
 
-pub fn status_part_rects(w: i32, h: i32, dpi: u32) -> [RECT; 9] {
+pub fn status_part_rects(w: i32, h: i32, dpi: u32) -> [RECT; 10] {
     let p_icon = scale(30, dpi);
-    let p_filter = scale(108, dpi);
-    let p_mode = scale(80, dpi);
-    let p_ram = scale(108, dpi);
-    let right_sum = p_icon * 5 + p_filter + p_mode + p_ram;
+    let p_filter = scale(104, dpi);
+    let p_mode = scale(78, dpi);
+    let p_sync = scale(70, dpi);
+    let p_ram = scale(104, dpi);
+    let right_sum = p_icon * 5 + p_filter + p_mode + p_sync + p_ram;
     let p0 = (w - right_sum).max(scale(80, dpi)).min(w);
 
     let x1 = (p0 + p_icon).min(w);
@@ -743,7 +747,8 @@ pub fn status_part_rects(w: i32, h: i32, dpi: u32) -> [RECT; 9] {
     let x5 = (x4 + p_icon).min(w);
     let x6 = (x5 + p_filter).min(w);
     let x7 = (x6 + p_mode).min(w);
-    let edges = [0, p0, x1, x2, x3, x4, x5, x6, x7, w];
+    let x8 = (x7 + p_sync).min(w);
+    let edges = [0, p0, x1, x2, x3, x4, x5, x6, x7, x8, w];
 
     std::array::from_fn(|i| RECT {
         left: edges[i],
@@ -880,8 +885,8 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
     let ind_shift = scale(1, dpi);
 
     // Track colors & shifts so GDI ClearType text draws cleanly after all buffer writes.
-    let mut part_colors = [fg_muted; 9];
-    let mut part_y_shift = [0i32; 9];
+    let mut part_colors = [fg_muted; 10];
+    let mut part_y_shift = [0i32; 10];
 
     // Parts 1..=5: icon toggle pills (Aa, ab, Path, Regex, Pinyin)
     for (part, (active, kind)) in [
@@ -1025,10 +1030,75 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
         draw_status_vector_aa(&mut cv, cx, cy, isz, kind, icon_col);
     }
 
-    // Part 8: Live RAM Gauge + Memory readout + subtle resize grip
+    // Part 8: Live Auto-Refresh Status pill
     {
         let rc = rects[8];
-        if ctx.hot_part == Some(8) {
+        let px0 = (rc.left + scale(4, dpi)) as f32;
+        let py0 = pad_y as f32;
+        let px1 = (rc.right - scale(3, dpi)) as f32;
+        let py1 = (h - pad_y) as f32;
+        let hovered = ctx.hot_part == Some(8);
+
+        let (dot_col, highlight_pill) = match ctx.sync_phase {
+            SyncPhase::Live => (
+                if dark { rgb(52, 211, 153) } else { rgb(5, 150, 105) },
+                false,
+            ),
+            SyncPhase::BurstCooldown | SyncPhase::DiskBusyDefer => (
+                if dark { rgb(251, 146, 60) } else { rgb(234, 88, 12) },
+                true,
+            ),
+            SyncPhase::Throttled => (
+                if dark { rgb(250, 204, 21) } else { rgb(202, 138, 4) },
+                true,
+            ),
+            SyncPhase::Compacting | SyncPhase::Rebuilding => (
+                if dark { rgb(56, 189, 248) } else { rgb(2, 132, 199) },
+                true,
+            ),
+            SyncPhase::Paused | SyncPhase::Off => (icon_muted, false),
+        };
+
+        part_colors[8] = if highlight_pill {
+            let (fill, fa, border, ba, tc, _, ind) =
+                active_pill_colors(ctx.style, dark, Some(dot_col));
+            cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, fill, fa);
+            cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, border, ba);
+            if let Some(ind_col) = ind {
+                let inset = scale(5, dpi) as f32;
+                cv.fill_round_rect_aa(
+                    px0 + inset,
+                    py1 - ind_h,
+                    px1 - inset,
+                    py1,
+                    ind_h * 0.5,
+                    ind_col,
+                    1.0,
+                );
+                part_y_shift[8] = -ind_shift;
+            }
+            tc
+        } else if hovered {
+            cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, hover_bg, hover_alpha);
+            cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, hover_bg, hover_border_alpha);
+            fg_main
+        } else {
+            fg_muted
+        };
+
+        let r_dot = (3.1 * dpi as f32 / 96.0).max(2.5);
+        let cx = px0 + scale(9, dpi) as f32;
+        let cy = (py0 + py1) * 0.5 + part_y_shift[8] as f32;
+        if ctx.sync_phase == SyncPhase::Live || highlight_pill {
+            cv.fill_circle_aa(cx, cy, r_dot * 1.75, dot_col, 0.22);
+        }
+        cv.fill_circle_aa(cx, cy, r_dot, dot_col, 1.0);
+    }
+
+    // Part 9: Live RAM Gauge + Memory readout + subtle resize grip
+    {
+        let rc = rects[9];
+        if ctx.hot_part == Some(9) {
             let px0 = (rc.left + scale(4, dpi)) as f32;
             let py0 = pad_y as f32;
             let px1 = (rc.right - scale(if ctx.show_grip { 14 } else { 4 }, dpi)) as f32;
@@ -1043,7 +1113,7 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
         let isz = scale(13, dpi) as f32;
         let gauge_col = if dark { rgb(52, 211, 153) } else { rgb(5, 150, 105) };
         draw_status_vector_aa(&mut cv, cx, cy, isz, StatusIconKind::RamGauge, gauge_col);
-        part_colors[8] = if ctx.hot_part == Some(8) { fg_main } else { fg_muted };
+        part_colors[9] = if ctx.hot_part == Some(9) { fg_main } else { fg_muted };
 
         if ctx.show_grip {
             let grip_col = if dark { rgb(92, 102, 118) } else { rgb(148, 163, 184) };
@@ -1210,11 +1280,47 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
             );
         }
 
-        // Part 8: RAM readout
+        // Part 8: Live Sync label
         {
             let rc = rects[8];
-            SelectObject(hdc_mem, ctx.font as _);
+            SelectObject(
+                hdc_mem,
+                if matches!(
+                    ctx.sync_phase,
+                    SyncPhase::BurstCooldown
+                        | SyncPhase::Throttled
+                        | SyncPhase::DiskBusyDefer
+                        | SyncPhase::Compacting
+                        | SyncPhase::Rebuilding
+                ) {
+                    ctx.font_bold
+                } else {
+                    ctx.font
+                } as _,
+            );
             SetTextColor(hdc_mem, part_colors[8]);
+            let text_x = rc.left + scale(21, dpi);
+            let mut tr = RECT {
+                left: text_x,
+                top: pad_y + part_y_shift[8],
+                right: (rc.right - scale(4, dpi)).max(text_x),
+                bottom: h - pad_y + part_y_shift[8],
+            };
+            let ws = wide(ctx.sync_label);
+            DrawTextW(
+                hdc_mem,
+                ws.as_ptr(),
+                (ws.len() - 1) as i32,
+                &mut tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+
+        // Part 9: RAM readout
+        {
+            let rc = rects[9];
+            SelectObject(hdc_mem, ctx.font as _);
+            SetTextColor(hdc_mem, part_colors[9]);
             let text_x = rc.left + scale(23, dpi);
             let right_pad = scale(if ctx.show_grip { 14 } else { 6 }, dpi);
             let mut tr = RECT {

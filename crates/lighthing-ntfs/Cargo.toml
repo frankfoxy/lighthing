@@ -5,15 +5,17 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "NTFS MFT enumerator, USN change-journal watcher, and directory walker for Lighthing"
+description = "NTFS MFT enumerator, zero-admin live filesystem watchers, adaptive sync throttle, and parallel walker for Lighthing"
 
 [dependencies]
 lighthing-core = { path = "../lighthing-core" }
 hashbrown.workspace = true
+rayon.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Threading",
 ] }

@@ -1129,6 +1129,31 @@ where
     eval_expr_on_path_lazy(&expr, name, trimmed, &mut get_meta, opts)
 }
 
+#[derive(Clone, Debug)]
+pub struct CompiledPathMatcher {
+    expr: Expr,
+    opts: SearchOptions,
+}
+
+impl CompiledPathMatcher {
+    pub fn from_opts(opts: &SearchOptions) -> Self {
+        Self {
+            expr: parse_query_with_opts(&opts.query, opts),
+            opts: opts.clone(),
+        }
+    }
+
+    pub fn matches(&self, full_path: &str, is_dir: bool, size: Option<u64>, mtime_sec: u32) -> bool {
+        let trimmed = full_path.trim_end_matches('\\');
+        let name = match trimmed.rfind('\\') {
+            Some(pos) => &trimmed[pos + 1..],
+            None => trimmed,
+        };
+        let mut get_meta = || Some((is_dir, size, mtime_sec));
+        eval_expr_on_path_lazy(&self.expr, name, trimmed, &mut get_meta, &self.opts)
+    }
+}
+
 fn expr_needs_meta(expr: &Expr) -> bool {
     match expr {
         Expr::FileOnly

@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use lighthing_core::format::to_wide_null;
-use lighthing_core::{HybridEngine, ProcessMem, SearchHit, SearchOptions, StorageMode};
+use lighthing_core::{DeltaOverlay, HybridEngine, ProcessMem, SearchHit, SearchOptions, StorageMode};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
@@ -170,6 +170,15 @@ impl IpcServer {
         engine: Arc<RwLock<HybridEngine>>,
         index_path: String,
     ) -> io::Result<Self> {
+        Self::start_with_overlay(pipe_name, engine, None, index_path)
+    }
+
+    pub fn start_with_overlay(
+        pipe_name: &str,
+        engine: Arc<RwLock<HybridEngine>>,
+        overlay: Option<Arc<RwLock<DeltaOverlay>>>,
+        index_path: String,
+    ) -> io::Result<Self> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let pipe_bg = pipe_name.to_string();
@@ -205,11 +214,12 @@ impl IpcServer {
                     continue;
                 }
                 let eng_ref = Arc::clone(&engine);
+                let ov_ref = overlay.as_ref().map(Arc::clone);
                 let idx_path = index_path.clone();
                 let raw_pipe = pipe_handle as usize;
                 thread::spawn(move || {
                     let h = raw_pipe as HANDLE;
-                    handle_client(h, &eng_ref, &idx_path, started_at);
+                    handle_client(h, &eng_ref, ov_ref.as_deref(), &idx_path, started_at);
                     unsafe {
                         let _ = FlushFileBuffers(h);
                         DisconnectNamedPipe(h);
@@ -259,6 +269,7 @@ impl Drop for IpcServer {
 fn handle_client(
     pipe_handle: HANDLE,
     engine: &RwLock<HybridEngine>,
+    overlay: Option<&RwLock<DeltaOverlay>>,
     index_path: &str,
     started_at: Instant,
 ) {
@@ -269,9 +280,17 @@ fn handle_client(
         IpcRequest::Ping => IpcResponse::Pong,
         IpcRequest::Status => {
             let eng = engine.read().unwrap();
+            let live_entries = if let Some(ov_lock) = overlay {
+                let ov = ov_lock.read().unwrap();
+                eng.total_entries()
+                    .saturating_sub(ov.deleted_count())
+                    .saturating_add(ov.live_added_count())
+            } else {
+                eng.total_entries()
+            };
             let mem = ProcessMem::current();
             IpcResponse::Status(IpcStatus {
-                entries: eng.total_entries(),
+                entries: live_entries,
                 mode: eng.mode(),
                 private_ram_mib: mem.private_mib(),
                 working_set_mib: mem.working_set_mib(),
@@ -290,7 +309,8 @@ fn handle_client(
         }
         IpcRequest::Search(opts) => {
             let eng = engine.read().unwrap();
-            let st = eng.search(&opts, None);
+            let ov_guard = overlay.map(|o| o.read().unwrap());
+            let st = eng.search(&opts, ov_guard.as_deref());
             let returned = st.hits.len();
             IpcResponse::Search(IpcSearchResponse {
                 total: st.total_hits,

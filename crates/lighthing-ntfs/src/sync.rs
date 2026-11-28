@@ -1,0 +1,1061 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use hashbrown::HashMap;
+use lighthing_core::filter::CompiledExclude;
+use lighthing_core::overlay::{normalize_win_path, split_parent_and_name, DeltaOverlay};
+use lighthing_core::{HybridEngine, IndexWal};
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetSystemTimes, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    THREAD_MODE_BACKGROUND_END,
+};
+
+use crate::walk::WalkdirSource;
+use crate::watcher::{DirChangeWatcher, FsChangeEvent, FsChangeKind};
+
+const MAX_PENDING_PATHS: usize = 100_000;
+const RENAMED_DIR_CHILD_WALK_CAP: usize = 2_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncPhase {
+    Live,
+    BurstCooldown,
+    Throttled,
+    DiskBusyDefer,
+    Compacting,
+    Rebuilding,
+    Paused,
+    Off,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncThrottlePolicy {
+    pub enable_burst_cooldown: bool,
+    pub burst_ops_per_sec_threshold: u32,
+    pub burst_settle_secs: u32,
+    pub burst_max_wait_secs: u32,
+    pub track_size_updates: bool,
+    pub modify_debounce_ms: u32,
+    pub enable_frn_coalescing: bool,
+    pub cpu_throttle_pct: u8,
+    pub cpu_defer_pct: u8,
+    pub idle_compact_secs: u32,
+}
+
+impl Default for SyncThrottlePolicy {
+    fn default() -> Self {
+        Self {
+            enable_burst_cooldown: true,
+            burst_ops_per_sec_threshold: 200,
+            burst_settle_secs: 4,
+            burst_max_wait_secs: 30,
+            track_size_updates: true,
+            modify_debounce_ms: 2000,
+            enable_frn_coalescing: true,
+            cpu_throttle_pct: 40,
+            cpu_defer_pct: 75,
+            idle_compact_secs: 30,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncSnapshot {
+    pub phase: SyncPhase,
+    pub backend: String,
+    pub watched_roots: Vec<PathBuf>,
+    pub events_processed: u64,
+    pub coalesced_saved: u64,
+    pub overflow_count: u64,
+    pub ops_per_sec: u32,
+    pub modify_ops_per_sec: u32,
+    pub pending_struct: usize,
+    pub pending_modify: usize,
+    pub cpu_pct: u8,
+    pub overlay_added: usize,
+    pub overlay_deleted: usize,
+    pub wal_frames: u64,
+    pub wal_bytes: u64,
+    pub rebuild_scanned: u64,
+    pub last_error: Option<String>,
+}
+
+impl Default for SyncSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: SyncPhase::Off,
+            backend: String::from("Off"),
+            watched_roots: Vec::new(),
+            events_processed: 0,
+            coalesced_saved: 0,
+            overflow_count: 0,
+            ops_per_sec: 0,
+            modify_ops_per_sec: 0,
+            pending_struct: 0,
+            pending_modify: 0,
+            cpu_pct: 0,
+            overlay_added: 0,
+            overlay_deleted: 0,
+            wal_frames: 0,
+            wal_bytes: 0,
+            rebuild_scanned: 0,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructAction {
+    Upsert { is_renamed_new: bool, fresh_create: bool },
+    Remove,
+}
+
+struct PendingModify {
+    full_path: String,
+    first_seen: Instant,
+    last_seen: Instant,
+}
+
+/// Core batching, mutation-rate burst cooldown, and per-file modify-debounce state machine
+/// (separated cleanly from Win32 handles so unit tests verify every transition deterministically).
+struct SyncCoordinatorCore {
+    policy: SyncThrottlePolicy,
+    ignore_prefix: Option<String>,
+    struct_pending: HashMap<String, (String, StructAction)>,
+    modify_pending: HashMap<String, PendingModify>,
+    struct_rate_window: VecDeque<Instant>,
+    modify_rate_window: VecDeque<Instant>,
+    last_struct_flush: Instant,
+    burst_started: Option<Instant>,
+    calm_since: Option<Instant>,
+    defer_started: Option<Instant>,
+    events_processed: u64,
+    coalesced_saved: u64,
+    overflow_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FlushedOp {
+    full_path: String,
+    is_remove: bool,
+    is_renamed_new: bool,
+}
+
+impl SyncCoordinatorCore {
+    fn new(policy: SyncThrottlePolicy, ignore_dir: Option<&Path>, now: Instant) -> Self {
+        let ignore_prefix = ignore_dir.map(|p| {
+            normalize_win_path(&p.to_string_lossy()).to_lowercase()
+        });
+        Self {
+            policy,
+            ignore_prefix,
+            struct_pending: HashMap::new(),
+            modify_pending: HashMap::new(),
+            struct_rate_window: VecDeque::with_capacity(512),
+            modify_rate_window: VecDeque::with_capacity(512),
+            last_struct_flush: now,
+            burst_started: None,
+            calm_since: None,
+            defer_started: None,
+            events_processed: 0,
+            coalesced_saved: 0,
+            overflow_count: 0,
+        }
+    }
+
+    fn is_ignored_path(&self, key_lower: &str) -> bool {
+        let Some(pref) = &self.ignore_prefix else {
+            return false;
+        };
+        key_lower == pref.as_str()
+            || (key_lower.len() > pref.len()
+                && key_lower.starts_with(pref.as_str())
+                && key_lower.as_bytes()[pref.len()] == b'\\')
+    }
+
+    fn trim_rate_windows(&mut self, now: Instant) {
+        let cutoff = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        while let Some(&t) = self.struct_rate_window.front() {
+            if t < cutoff {
+                self.struct_rate_window.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(&t) = self.modify_rate_window.front() {
+            if t < cutoff {
+                self.modify_rate_window.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn ingest(&mut self, ev: FsChangeEvent, now: Instant) {
+        self.trim_rate_windows(now);
+        let clean = normalize_win_path(&ev.full_path);
+        if clean.is_empty() {
+            return;
+        }
+        let key = clean.to_lowercase();
+        if self.is_ignored_path(&key) {
+            return;
+        }
+
+        self.events_processed += 1;
+        match ev.kind {
+            FsChangeKind::Overflow => {
+                self.overflow_count += 1;
+            }
+            FsChangeKind::Modified => {
+                self.modify_rate_window.push_back(now);
+                if !self.policy.track_size_updates {
+                    return;
+                }
+                if self.struct_pending.contains_key(&key) {
+                    // Structural Upsert/Remove already captures final state when flushed.
+                    self.coalesced_saved += 1;
+                    return;
+                }
+                if let Some(m) = self.modify_pending.get_mut(&key) {
+                    m.full_path = clean;
+                    m.last_seen = now;
+                    self.coalesced_saved += 1;
+                } else if self.modify_pending.len() < MAX_PENDING_PATHS {
+                    self.modify_pending.insert(
+                        key,
+                        PendingModify {
+                            full_path: clean,
+                            first_seen: now,
+                            last_seen: now,
+                        },
+                    );
+                }
+            }
+            FsChangeKind::Added | FsChangeKind::RenamedNew => {
+                self.struct_rate_window.push_back(now);
+                self.modify_pending.remove(&key);
+                let is_ren = ev.kind == FsChangeKind::RenamedNew;
+                if let Some((_, prev)) = self.struct_pending.get_mut(&key) {
+                    let was_fresh = matches!(prev, StructAction::Upsert { fresh_create: true, .. });
+                    *prev = StructAction::Upsert {
+                        is_renamed_new: is_ren,
+                        fresh_create: was_fresh || ev.kind == FsChangeKind::Added,
+                    };
+                    self.coalesced_saved += 1;
+                } else if self.struct_pending.len() < MAX_PENDING_PATHS {
+                    self.struct_pending.insert(
+                        key,
+                        (
+                            clean,
+                            StructAction::Upsert {
+                                is_renamed_new: is_ren,
+                                fresh_create: ev.kind == FsChangeKind::Added,
+                            },
+                        ),
+                    );
+                }
+            }
+            FsChangeKind::Removed | FsChangeKind::RenamedOld => {
+                self.struct_rate_window.push_back(now);
+                self.modify_pending.remove(&key);
+                if self.policy.enable_frn_coalescing {
+                    if let Some((_, StructAction::Upsert { fresh_create: true, .. })) =
+                        self.struct_pending.get(&key)
+                    {
+                        self.struct_pending.remove(&key);
+                        self.coalesced_saved += 1;
+                        return;
+                    }
+                }
+                if self.struct_pending.len() < MAX_PENDING_PATHS || self.struct_pending.contains_key(&key) {
+                    self.struct_pending.insert(key, (clean, StructAction::Remove));
+                }
+            }
+        }
+    }
+
+    fn evaluate_phase_and_flush(
+        &mut self,
+        now: Instant,
+        cpu_pct: u8,
+        paused: bool,
+    ) -> (SyncPhase, Vec<FlushedOp>) {
+        self.trim_rate_windows(now);
+        if paused {
+            return (SyncPhase::Paused, Vec::new());
+        }
+
+        let ops_per_sec = self.struct_rate_window.len() as u32;
+        let max_wait = Duration::from_secs(self.policy.burst_max_wait_secs.max(1) as u64);
+
+        // 1. Structural mutation burst cooldown
+        if self.policy.enable_burst_cooldown {
+            let thresh = self.policy.burst_ops_per_sec_threshold.max(10);
+            let calm_thresh = (thresh / 4).max(20).min(thresh);
+            if ops_per_sec >= thresh {
+                if self.burst_started.is_none() {
+                    self.burst_started = Some(now);
+                }
+                self.calm_since = Some(now);
+                let waited = now.duration_since(self.burst_started.unwrap());
+                if waited < max_wait {
+                    return (SyncPhase::BurstCooldown, Vec::new());
+                }
+            } else if let Some(bstart) = self.burst_started {
+                let waited = now.duration_since(bstart);
+                if waited < max_wait {
+                    if ops_per_sec <= calm_thresh {
+                        let cstart = *self.calm_since.get_or_insert(now);
+                        if now.duration_since(cstart)
+                            < Duration::from_secs(self.policy.burst_settle_secs as u64)
+                        {
+                            return (SyncPhase::BurstCooldown, Vec::new());
+                        }
+                    } else {
+                        self.calm_since = Some(now);
+                        return (SyncPhase::BurstCooldown, Vec::new());
+                    }
+                }
+                self.burst_started = None;
+                self.calm_since = None;
+            }
+        }
+
+        // 2. High-CPU defer (bounded by max_wait)
+        if cpu_pct >= self.policy.cpu_defer_pct && self.policy.cpu_defer_pct > 0 {
+            let dstart = *self.defer_started.get_or_insert(now);
+            if now.duration_since(dstart) < max_wait {
+                return (SyncPhase::DiskBusyDefer, Vec::new());
+            }
+        } else {
+            self.defer_started = None;
+        }
+
+        // 3. Throttled vs Live flush interval
+        let throttled = cpu_pct >= self.policy.cpu_throttle_pct && self.policy.cpu_throttle_pct > 0;
+        let phase = if throttled {
+            SyncPhase::Throttled
+        } else {
+            SyncPhase::Live
+        };
+        let struct_interval = if throttled {
+            Duration::from_millis(2000)
+        } else {
+            Duration::from_millis(250)
+        };
+
+        let mut flushed = Vec::new();
+        if !self.struct_pending.is_empty()
+            && now.duration_since(self.last_struct_flush) >= struct_interval
+        {
+            for (_, (path, act)) in self.struct_pending.drain() {
+                match act {
+                    StructAction::Upsert { is_renamed_new, .. } => flushed.push(FlushedOp {
+                        full_path: path,
+                        is_remove: false,
+                        is_renamed_new,
+                    }),
+                    StructAction::Remove => flushed.push(FlushedOp {
+                        full_path: path,
+                        is_remove: true,
+                        is_renamed_new: false,
+                    }),
+                }
+            }
+            self.last_struct_flush = now;
+        }
+
+        let mod_deb = Duration::from_millis(self.policy.modify_debounce_ms as u64);
+        let ready_keys: Vec<String> = self
+            .modify_pending
+            .iter()
+            .filter_map(|(k, pm)| {
+                let quiet = now.duration_since(pm.last_seen) >= mod_deb;
+                let max_aged = now.duration_since(pm.first_seen) >= max_wait;
+                if quiet || max_aged {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for k in ready_keys {
+            if let Some(pm) = self.modify_pending.remove(&k) {
+                flushed.push(FlushedOp {
+                    full_path: pm.full_path,
+                    is_remove: false,
+                    is_renamed_new: false,
+                });
+            }
+        }
+
+        (phase, flushed)
+    }
+}
+
+pub struct LiveSyncHandle {
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    busy_override: Arc<RwLock<Option<SyncPhase>>>,
+    rebuild_scanned: Arc<AtomicU64>,
+    snapshot: Arc<RwLock<SyncSnapshot>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LiveSyncHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        roots: Vec<PathBuf>,
+        ignore_dir: Option<PathBuf>,
+        engine: Arc<RwLock<HybridEngine>>,
+        overlay: Arc<RwLock<DeltaOverlay>>,
+        wal: Arc<Mutex<IndexWal>>,
+        filter: CompiledExclude,
+        policy: SyncThrottlePolicy,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<FsChangeEvent>();
+        let watcher = DirChangeWatcher::start(&roots, tx)?;
+        let active_roots = watcher.active_roots().to_vec();
+        let err_opt = if watcher.errors().is_empty() {
+            None
+        } else {
+            Some(watcher.errors().join("; "))
+        };
+        let backend_str = if active_roots.is_empty() {
+            String::from("ReadDirectoryChangesW (none)")
+        } else {
+            format!("ReadDirectoryChangesW ({} roots)", active_roots.len())
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let busy_override = Arc::new(RwLock::new(None));
+        let rebuild_scanned = Arc::new(AtomicU64::new(0));
+        let init_snap = SyncSnapshot {
+            phase: SyncPhase::Live,
+            backend: backend_str.clone(),
+            watched_roots: active_roots.clone(),
+            last_error: err_opt.clone(),
+            ..Default::default()
+        };
+        let snapshot = Arc::new(RwLock::new(init_snap));
+
+        let stop_bg = Arc::clone(&stop_flag);
+        let pause_bg = Arc::clone(&paused_flag);
+        let busy_bg = Arc::clone(&busy_override);
+        let scanned_bg = Arc::clone(&rebuild_scanned);
+        let snap_bg = Arc::clone(&snapshot);
+
+        let jh = thread::spawn(move || {
+            run_coordinator_loop(
+                watcher_box(watcher),
+                rx,
+                stop_bg,
+                pause_bg,
+                busy_bg,
+                scanned_bg,
+                snap_bg,
+                ignore_dir,
+                engine,
+                overlay,
+                wal,
+                filter,
+                policy,
+                active_roots,
+                backend_str,
+                err_opt,
+                on_change,
+            );
+        });
+
+        Ok(Self {
+            stop_flag,
+            paused_flag,
+            busy_override,
+            rebuild_scanned,
+            snapshot,
+            thread: Some(jh),
+        })
+    }
+
+    pub fn pause(&self) {
+        self.paused_flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        self.paused_flag.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_busy_phase(&self, phase: Option<SyncPhase>) {
+        if phase.is_none() {
+            self.rebuild_scanned.store(0, Ordering::Relaxed);
+        }
+        *self.busy_override.write().unwrap() = phase;
+    }
+
+    pub fn rebuild_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.rebuild_scanned)
+    }
+
+    pub fn snapshot(&self) -> SyncSnapshot {
+        self.snapshot.read().unwrap().clone()
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(j) = self.thread.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for LiveSyncHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn watcher_box(w: DirChangeWatcher) -> DirChangeWatcher {
+    w
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_coordinator_loop(
+    mut watcher: DirChangeWatcher,
+    rx: Receiver<FsChangeEvent>,
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    busy_override: Arc<RwLock<Option<SyncPhase>>>,
+    rebuild_scanned: Arc<AtomicU64>,
+    snapshot: Arc<RwLock<SyncSnapshot>>,
+    ignore_dir: Option<PathBuf>,
+    engine: Arc<RwLock<HybridEngine>>,
+    overlay: Arc<RwLock<DeltaOverlay>>,
+    wal: Arc<Mutex<IndexWal>>,
+    filter: CompiledExclude,
+    policy: SyncThrottlePolicy,
+    active_roots: Vec<PathBuf>,
+    backend_str: String,
+    init_err: Option<String>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+) {
+    let start_now = Instant::now();
+    let mut core = SyncCoordinatorCore::new(policy, ignore_dir.as_deref(), start_now);
+    let mut cpu_sampler = CpuSampler::new();
+    let mut last_cpu_tick = start_now;
+    let mut cpu_pct = 0u8;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(first) => {
+                let now = Instant::now();
+                core.ingest(first, now);
+                while let Ok(more) = rx.try_recv() {
+                    core.ingest(more, now);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        let now = Instant::now();
+        if now.duration_since(last_cpu_tick) >= Duration::from_secs(1) {
+            cpu_pct = cpu_sampler.sample_pct();
+            last_cpu_tick = now;
+        }
+
+        let paused = paused_flag.load(Ordering::Relaxed);
+        let override_phase = *busy_override.read().unwrap();
+        let effective_pause = paused || override_phase.is_some();
+        let (calc_phase, ops) = core.evaluate_phase_and_flush(now, cpu_pct, effective_pause);
+        let display_phase = override_phase.unwrap_or(calc_phase);
+
+        let mut any_overlay_mut = false;
+        if !ops.is_empty() {
+            let use_bg_prio = calc_phase == SyncPhase::Throttled;
+            if use_bg_prio {
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                }
+            }
+            any_overlay_mut = apply_flushed_ops(&ops, &engine, &overlay, &wal, &filter);
+            if use_bg_prio {
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                }
+            }
+        }
+
+        let (ov_added, ov_deleted) = {
+            let ov = overlay.read().unwrap();
+            (ov.live_added_count(), ov.deleted_count())
+        };
+        let (wal_frames, wal_bytes) = {
+            let w = wal.lock().unwrap();
+            (w.frames_written(), w.file_bytes())
+        };
+
+        {
+            let mut sn = snapshot.write().unwrap();
+            sn.phase = display_phase;
+            sn.backend = backend_str.clone();
+            sn.watched_roots = active_roots.clone();
+            sn.events_processed = core.events_processed;
+            sn.coalesced_saved = core.coalesced_saved;
+            sn.overflow_count = core.overflow_count;
+            sn.ops_per_sec = core.struct_rate_window.len() as u32;
+            sn.modify_ops_per_sec = core.modify_rate_window.len() as u32;
+            sn.pending_struct = core.struct_pending.len();
+            sn.pending_modify = core.modify_pending.len();
+            sn.cpu_pct = cpu_pct;
+            sn.overlay_added = ov_added;
+            sn.overlay_deleted = ov_deleted;
+            sn.wal_frames = wal_frames;
+            sn.wal_bytes = wal_bytes;
+            sn.rebuild_scanned = rebuild_scanned.load(Ordering::Relaxed);
+            sn.last_error = init_err.clone();
+        }
+
+        if any_overlay_mut {
+            on_change();
+        }
+    }
+
+    watcher.stop();
+}
+
+fn apply_flushed_ops(
+    ops: &[FlushedOp],
+    engine: &RwLock<HybridEngine>,
+    overlay: &RwLock<DeltaOverlay>,
+    wal: &Mutex<IndexWal>,
+    filter: &CompiledExclude,
+) -> bool {
+    let eng = engine.read().unwrap();
+    let mut ov = overlay.write().unwrap();
+    let mut w = wal.lock().unwrap();
+    let mut any_changed = false;
+    let mut wal_dirty = false;
+
+    for op in ops {
+        if op.is_remove {
+            if ov.apply_remove(&eng, &op.full_path) {
+                any_changed = true;
+            }
+            if w.append_delete(&op.full_path).is_ok() {
+                wal_dirty = true;
+            }
+            continue;
+        }
+
+        let path = Path::new(&op.full_path);
+        match fs::metadata(path) {
+            Ok(meta) => {
+                let is_dir = meta.is_dir();
+                let (_, name) = split_parent_and_name(&op.full_path);
+                let hidden_sys = win_hidden_or_system(&meta);
+                if !filter.allows_entry(&op.full_path, &name, is_dir, hidden_sys) {
+                    continue;
+                }
+                let size = if is_dir { None } else { Some(meta.len()) };
+                let mtime_sec = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+
+                if ov.apply_upsert(&eng, &op.full_path, is_dir, size, mtime_sec) {
+                    any_changed = true;
+                }
+                if w.append_upsert(&op.full_path, is_dir, size, mtime_sec).is_ok() {
+                    wal_dirty = true;
+                }
+
+                // When a folder is moved/renamed in, capture immediate subtree items up to cap.
+                if is_dir && op.is_renamed_new {
+                    if let Ok(mut children) = WalkdirSource::new(path).enumerate_with_filter(filter, None, None) {
+                        for child in children.drain(..).take(RENAMED_DIR_CHILD_WALK_CAP) {
+                            if ov.apply_upsert(
+                                &eng,
+                                &child.full_path,
+                                child.is_dir,
+                                child.size,
+                                child.mtime_sec,
+                            ) {
+                                any_changed = true;
+                            }
+                            if w.append_upsert(
+                                &child.full_path,
+                                child.is_dir,
+                                child.size,
+                                child.mtime_sec,
+                            )
+                            .is_ok()
+                            {
+                                wal_dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                if ov.apply_remove(&eng, &op.full_path) {
+                    any_changed = true;
+                }
+                if w.append_delete(&op.full_path).is_ok() {
+                    wal_dirty = true;
+                }
+            }
+        }
+    }
+
+    if wal_dirty {
+        let _ = w.flush();
+    }
+    any_changed
+}
+
+pub fn rescan_folder_into_overlay(
+    root: &Path,
+    engine: &HybridEngine,
+    overlay: &RwLock<DeltaOverlay>,
+    wal: &Mutex<IndexWal>,
+    filter: &CompiledExclude,
+) -> io::Result<usize> {
+    let entries = WalkdirSource::new(root).enumerate_with_filter(filter, None, None)?;
+    let mut ov = overlay.write().unwrap();
+    let mut w = wal.lock().unwrap();
+    let mut count = 0usize;
+    for ent in &entries {
+        ov.apply_upsert(engine, &ent.full_path, ent.is_dir, ent.size, ent.mtime_sec);
+        let _ = w.append_upsert(&ent.full_path, ent.is_dir, ent.size, ent.mtime_sec);
+        count += 1;
+    }
+    let _ = w.flush();
+    Ok(count)
+}
+
+fn win_hidden_or_system(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    (meta.file_attributes() & (0x0000_0002 | 0x0000_0004)) != 0
+}
+
+struct CpuSampler {
+    prev_idle: u64,
+    prev_kernel: u64,
+    prev_user: u64,
+    initialized: bool,
+}
+
+impl CpuSampler {
+    fn new() -> Self {
+        let mut s = Self {
+            prev_idle: 0,
+            prev_kernel: 0,
+            prev_user: 0,
+            initialized: false,
+        };
+        let _ = s.sample_pct();
+        s
+    }
+
+    fn sample_pct(&mut self) -> u8 {
+        let mut idle: FILETIME = unsafe { std::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        let mut user: FILETIME = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        if ok == 0 {
+            return 0;
+        }
+        let ft_u64 = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | (f.dwLowDateTime as u64);
+        let i = ft_u64(idle);
+        let k = ft_u64(kernel);
+        let u = ft_u64(user);
+        if !self.initialized {
+            self.prev_idle = i;
+            self.prev_kernel = k;
+            self.prev_user = u;
+            self.initialized = true;
+            return 0;
+        }
+        let di = i.saturating_sub(self.prev_idle);
+        let dk = k.saturating_sub(self.prev_kernel);
+        let du = u.saturating_sub(self.prev_user);
+        self.prev_idle = i;
+        self.prev_kernel = k;
+        self.prev_user = u;
+        let total = dk.saturating_add(du);
+        if total == 0 {
+            return 0;
+        }
+        let busy = total.saturating_sub(di);
+        ((busy * 100) / total).min(100) as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lighthing_core::{ExcludeConfig, IndexBuilder, SearchOptions, StorageMode};
+
+    #[test]
+    fn burst_cooldown_coalescing_and_modify_debounce() {
+        let t0 = Instant::now();
+        let policy = SyncThrottlePolicy {
+            enable_burst_cooldown: true,
+            burst_ops_per_sec_threshold: 50,
+            burst_settle_secs: 4,
+            burst_max_wait_secs: 30,
+            track_size_updates: true,
+            modify_debounce_ms: 2000,
+            enable_frn_coalescing: true,
+            cpu_throttle_pct: 40,
+            cpu_defer_pct: 75,
+            idle_compact_secs: 30,
+        };
+        let mut core = SyncCoordinatorCore::new(policy, None, t0);
+
+        // 1. Storm of 60 temp files: Added -> Modified -> Removed coalesced cleanly in RAM!
+        for i in 0..60 {
+            let p = format!(r"D:\build\tmp_{i}.o");
+            core.ingest(
+                FsChangeEvent {
+                    full_path: p.clone(),
+                    kind: FsChangeKind::Added,
+                },
+                t0,
+            );
+            core.ingest(
+                FsChangeEvent {
+                    full_path: p.clone(),
+                    kind: FsChangeKind::Modified,
+                },
+                t0,
+            );
+            core.ingest(
+                FsChangeEvent {
+                    full_path: p,
+                    kind: FsChangeKind::Removed,
+                },
+                t0,
+            );
+        }
+        let (phase, ops) = core.evaluate_phase_and_flush(t0 + Duration::from_millis(500), 10, false);
+        assert_eq!(phase, SyncPhase::BurstCooldown);
+        assert!(ops.is_empty());
+        assert_eq!(core.struct_pending.len(), 0);
+        assert!(core.coalesced_saved >= 120);
+
+        // 2. While in cooldown, wait past burst_settle_secs (4s) after rate drops -> back to Live
+        core.ingest(
+            FsChangeEvent {
+                full_path: r"D:\build\final.bin".into(),
+                kind: FsChangeKind::Added,
+            },
+            t0 + Duration::from_secs(2),
+        );
+        let (p2, ops2) = core.evaluate_phase_and_flush(t0 + Duration::from_secs(7), 10, false);
+        assert_eq!(p2, SyncPhase::Live);
+        assert_eq!(ops2.len(), 1);
+        assert_eq!(ops2[0].full_path, r"D:\build\final.bin");
+
+        // 3. Modify debounce waits 2000ms after last write event before flushing
+        let t_mod = t0 + Duration::from_secs(10);
+        core.ingest(
+            FsChangeEvent {
+                full_path: r"D:\build\huge.iso".into(),
+                kind: FsChangeKind::Modified,
+            },
+            t_mod,
+        );
+        core.ingest(
+            FsChangeEvent {
+                full_path: r"D:\build\huge.iso".into(),
+                kind: FsChangeKind::Modified,
+            },
+            t_mod + Duration::from_millis(1200),
+        );
+        let (_, early) = core.evaluate_phase_and_flush(t_mod + Duration::from_millis(2500), 10, false);
+        assert!(early.is_empty(), "must wait 2000ms after last write");
+        let (_, settled) = core.evaluate_phase_and_flush(t_mod + Duration::from_millis(3300), 10, false);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].full_path, r"D:\build\huge.iso");
+    }
+
+    #[test]
+    fn live_watcher_pinyin_rename_delete_and_wal_replay() {
+        let dir = std::env::temp_dir().join(format!("lighthing_live_sync_test_{}", std::process::id()));
+        let watch_root = dir.join("watched");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&watch_root).unwrap();
+
+        let init_file = watch_root.join("baseline.txt");
+        fs::write(&init_file, b"base").unwrap();
+
+        let filter = CompiledExclude::from_config(&ExcludeConfig::default());
+        let entries = WalkdirSource::new(&watch_root)
+            .enumerate_with_filter(&filter, None, None)
+            .unwrap();
+        let idx_path = dir.join("index.lthg");
+        IndexBuilder::build_with_filter(entries, &idx_path, Some(&filter)).unwrap();
+
+        let eng = Arc::new(RwLock::new(
+            HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap(),
+        ));
+        let ov = Arc::new(RwLock::new(DeltaOverlay::new(
+            eng.read().unwrap().total_entries(),
+        )));
+        let wal_path = IndexWal::default_wal_path_for(&idx_path);
+        let (wal_inst, _) = {
+            let e = eng.read().unwrap();
+            let mut o = ov.write().unwrap();
+            IndexWal::open_and_replay(&wal_path, &e, &mut o, &filter).unwrap()
+        };
+        let wal = Arc::new(Mutex::new(wal_inst));
+
+        let notify_cnt = Arc::new(AtomicU64::new(0));
+        let nc = Arc::clone(&notify_cnt);
+        let mut sync = LiveSyncHandle::start(
+            vec![watch_root.clone()],
+            None,
+            Arc::clone(&eng),
+            Arc::clone(&ov),
+            Arc::clone(&wal),
+            filter.clone(),
+            SyncThrottlePolicy::default(),
+            Arc::new(move || {
+                nc.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .unwrap();
+
+        // Create Chinese folder + file + excluded *.lnk
+        let cn_dir = watch_root.join("小县城223");
+        fs::create_dir_all(&cn_dir).unwrap();
+        let probe_file = cn_dir.join("测试文档_probe.txt");
+        fs::write(&probe_file, b"hello").unwrap();
+        fs::write(watch_root.join("ignore_me.lnk"), b"lnk").unwrap();
+
+        let mut found_cn = false;
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(100));
+            let e = eng.read().unwrap();
+            let o = ov.read().unwrap();
+            let st = e.search(
+                &SearchOptions {
+                    query: "folder: xiaoxiancheng223".into(),
+                    pinyin: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&o),
+            );
+            if st.total_hits == 1 && st.hits[0].name == "小县城223" {
+                found_cn = true;
+                break;
+            }
+        }
+        assert!(
+            found_cn,
+            "newly created Chinese folder should be found via Pinyin; snap={:?}",
+            sync.snapshot()
+        );
+
+        // Excluded *.lnk must NOT be indexed
+        {
+            let e = eng.read().unwrap();
+            let o = ov.read().unwrap();
+            let st_lnk = e.search(
+                &SearchOptions {
+                    query: "ignore_me.lnk".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&o),
+            );
+            assert_eq!(st_lnk.total_hits, 0);
+        }
+
+        // Rename file inside new Chinese folder
+        let renamed_file = cn_dir.join("改名文档_probe2.txt");
+        fs::rename(&probe_file, &renamed_file).unwrap();
+        let mut found_renamed = false;
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(100));
+            let e = eng.read().unwrap();
+            let o = ov.read().unwrap();
+            let old_s = e.search(
+                &SearchOptions {
+                    query: "测试文档_probe".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&o),
+            );
+            let new_s = e.search(
+                &SearchOptions {
+                    query: "改名文档_probe2".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&o),
+            );
+            if old_s.total_hits == 0 && new_s.total_hits == 1 {
+                found_renamed = true;
+                break;
+            }
+        }
+        assert!(found_renamed, "renamed file should update in live index");
+
+        // Delete Chinese folder recursively -> must disappear completely
+        fs::remove_dir_all(&cn_dir).unwrap();
+        let mut disappeared = false;
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(100));
+            let e = eng.read().unwrap();
+            let o = ov.read().unwrap();
+            let dir_s = e.search(
+                &SearchOptions {
+                    query: "xiaoxiancheng223".into(),
+                    pinyin: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&o),
+            );
+            let file_s = e.search(
+                &SearchOptions {
+                    query: "probe2".into(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                Some(&o),
+            );
+            if dir_s.total_hits == 0 && file_s.total_hits == 0 {
+                disappeared = true;
+                break;
+            }
+        }
+        assert!(disappeared, "deleted folder & nested file must disappear from search");
+
+        sync.stop();
+        drop(wal);
+        drop(ov);
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

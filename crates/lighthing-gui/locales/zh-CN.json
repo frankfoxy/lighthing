@@ -67,6 +67,12 @@
   "menu.search.focus_filter": "展开筛选器(&I)",
 
   "menu.index.info": "索引统计与健康度(&I)...",
+  "menu.index.pause_sync": "暂停实时自动刷新(&P)",
+  "menu.index.resume_sync": "恢复实时自动刷新(&R)",
+  "menu.index.rescan_folder": "重扫指定目录并合并实时索引(&S)...",
+  "menu.index.compact": "立即合并增量变更到主索引(&C)",
+  "menu.index.rebuild_ntfs": "强制重建索引（NTFS MFT 极速，需管理员）(&M)...",
+  "menu.index.rebuild_scan": "强制重建索引（全盘扫描含文件大小）(&F)...",
   "menu.index.mode.hybrid": "模式：Hybrid 内存+磁盘混合 (~12 MiB)(&H)",
   "menu.index.mode.inram": "模式：In-RAM 全内存极速 (~345 MiB)(&R)",
 
@@ -83,6 +89,7 @@
   "menu.tools.ctx.full": "完整资源管理器菜单（推荐）(&F)",
   "menu.tools.ctx.fast": "极速菜单 (<2ms，Shift+右键开完整) (&S)",
   "menu.tools.ctx.warmup": "启动后后台静默预热右键扩展(&W)",
+  "menu.tools.global_hotkey": "全局呼出快捷键(&H)...",
   "menu.tools.edit_config": "编辑配置文件 (lighthing.ini)(&E)",
   "menu.tools.open_cfg_dir": "打开配置目录(&O)",
 
@@ -122,6 +129,14 @@
   "status.tip.mode_hybrid": "存储模式：Hybrid（内存+磁盘 mmap 混合，~12 MiB）— 点击切换",
   "status.tip.mode_inram": "存储模式：In-RAM（全量文件名常驻内存，~345 MiB）— 点击切换",
   "status.tip.ram": "进程私有内存：{mib} MiB（点击查看索引健康状态）",
+  "status.sync.live": "实时",
+  "status.sync.cool": "冷却",
+  "status.sync.slow": "节流",
+  "status.sync.io": "避让",
+  "status.sync.sync": "同步",
+  "status.sync.pause": "暂停",
+  "status.sync.off": "关闭",
+  "status.tip.sync": "实时同步：{phase} | 变更速率：{ops}/s | 待落盘：{pending} | 实时增量：+{added}/-{deleted}（点击暂停/恢复）",
 
   "tray.tip": "Lighthing — 极速混合索引检索 (Alt+Shift+Space)",
   "tray.show": "显示 / 隐藏主窗口",
@@ -163,13 +178,31 @@
   "dlg.history.import_msg_title": "导入运行历史",
 
   "dlg.shortcuts.title": "Lighthing — 快捷键一览",
-  "dlg.shortcuts.body": "列表导航与两段回车：\n  Up / Down           上下移动高亮项\n  Enter               未选中：定位 Run Count 最高项；已选中：直接打开\n  Alt+1..9 / Alt+0    快选并打开前 1..10 项\n  {open_path} 在资源管理器中打开所在目录\n  {properties} 打开系统属性页\n  {open_terminal} 在所在目录打开终端\n\n剪贴板复制（左手快捷键）：\n  {copy_file} 复制文件实体 (CF_HDROP)\n  {copy_path} 复制完整 Windows 路径\n  {copy_name} 仅复制文件名\n  {copy_wsl_path} 复制 WSL 路径 (/mnt/...)\n\n筛选与检索模式：\n  {toggle_pinyin} 切换中文拼音混搜\n  {focus_filter} 聚焦并展开筛选下拉框\n  {toggle_folder_only} 切换仅搜索文件夹\n  {toggle_match_path} 切换匹配完整路径\n  {toggle_whole_word} 切换全词匹配\n  {toggle_match_case} 切换区分大小写\n  {toggle_regex} 切换正则表达式\n\n窗口、导出与工具：\n  {new_window} / {export_results}  新建窗口 / 导出结果\n  {close_window} / {exit_app}  关闭窗口 / 彻底退出\n  {sort_keys}  按名称 / 路径 / 大小 / 修改日期排序\n  {run_history} (Ctrl+J)       运行历史管理器\n  {index_info} (Ctrl+Shift+I)  索引统计与健康度\n  {open_index} / {focus_search} / {refresh}  打开索引 / 搜框 / 刷新\n  Alt+Shift+Space     全局呼出/隐藏热键\n\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+  "dlg.shortcuts.body": "列表导航与两段回车：\n  Up / Down           上下移动高亮项\n  Enter               未选中：定位 Run Count 最高项；已选中：直接打开\n  Alt+1..9 / Alt+0    快选并打开前 1..10 项\n  {open_path} 在资源管理器中打开所在目录\n  {properties} 打开系统属性页\n  {open_terminal} 在所在目录打开终端\n\n剪贴板复制（左手快捷键）：\n  {copy_file} 复制文件实体 (CF_HDROP)\n  {copy_path} 复制完整 Windows 路径\n  {copy_name} 仅复制文件名\n  {copy_wsl_path} 复制 WSL 路径 (/mnt/...)\n\n筛选与检索模式：\n  {toggle_pinyin} 切换中文拼音混搜\n  {focus_filter} 聚焦并展开筛选下拉框\n  {toggle_folder_only} 切换仅搜索文件夹\n  {toggle_match_path} 切换匹配完整路径\n  {toggle_whole_word} 切换全词匹配\n  {toggle_match_case} 切换区分大小写\n  {toggle_regex} 切换正则表达式\n\n窗口、导出与工具：\n  {new_window} / {export_results}  新建窗口 / 导出结果\n  {close_window} / {exit_app}  关闭窗口 / 彻底退出\n  {sort_keys}  按名称 / 路径 / 大小 / 修改日期排序\n  {run_history} (Ctrl+J)       运行历史管理器\n  {index_info} (Ctrl+Shift+I)  索引统计与健康度\n  {open_index} / {focus_search} / {refresh}  打开索引 / 搜框 / 刷新\n  {global_hotkey} 全局呼出/隐藏热键（工具 -> 全局呼出快捷键）\n\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+
+  "dlg.hotkey.title": "全局呼出快捷键 — Lighthing",
+  "dlg.hotkey.prompt": "请直接按下想要绑定的快捷键组合（或勾选 Ctrl / Alt / Shift / Win）：",
+  "dlg.hotkey.btn.clear": "禁用",
+  "dlg.hotkey.btn.reset": "恢复默认",
+  "dlg.hotkey.btn.ok": "确定",
+  "dlg.hotkey.btn.cancel": "取消",
+  "dlg.hotkey.conflict_title": "全局热键注册失败",
+  "dlg.hotkey.conflict_msg": "无法注册全局热键 “{hotkey}”（Win32 错误码 {err}）。\n该组合可能已被其它软件（如 Everything / PowerToys）占用。",
+
+  "dlg.rebuild.confirm_title": "重建索引 — Lighthing",
+  "dlg.rebuild.confirm_scan": "确定要使用并行全盘扫描（含完整文件大小）强制重建主索引吗？\n\n重建在后台运行，期间搜索不受影响，完成后自动原子热替换。",
+  "dlg.rebuild.done_title": "索引操作完成",
+  "dlg.rebuild.done_msg": "{kind} 完成：\n总条目：{entries}\n索引文件：{path}",
+  "dlg.rebuild.fail_msg": "索引重建/合并失败：\n{err}",
+  "dlg.rebuild.busy": "后台已有索引合并或重建任务正在运行。",
+  "dlg.rescan.title": "选择要重扫并并入实时索引的目录",
+  "dlg.rescan.done_msg": "已扫描并同步 {count} 条记录：\n{path}",
 
   "dlg.index_info.title": "Lighthing — 索引与同步状态",
   "dlg.index_info.py_active": "已激活（{count} 条非 ASCII，约 {mib} MiB）",
   "dlg.index_info.py_lazy": "惰性按需加载（首次开启拼音前 0 B）",
-  "dlg.index_info.body": "索引文件：{path}\n文件大小：{file_mib} MiB (.lthg v1，拼音零膨胀)\n存储模式：{mode}\n总条目：{entries}（含目录 {dirs}）\n分块数量：{blocks} 块（512 条/块）\n扩展名数：{exts}  |  Trigram 数：{trigrams}\n原始文件名：{raw_mib} MiB -> Zstd-3：{comp_mib} MiB（压缩率 {ratio}x）\n拼音索引：{pinyin}\n\n进程私有内存：{priv_mib} MiB\n工作集内存：{ws_mib} MiB\n\n同步与高载保护默认策略：\n  高频增删冷却：{burst_on}（>{burst_ops} ops/s -> 冷却 {burst_sec}s）\n  磁盘高载避让：{disk_on}（>{disk_pct}% 占用 -> 延迟 {disk_sec}s）",
+  "dlg.index_info.body": "索引文件：{path}\n文件大小：{file_mib} MiB (.lthg v1，CRC32C {crc_ok}，.bak {bak_ok}{recovered})\n存储模式：{mode}\n总条目：{entries}（含目录 {dirs}）  |  实时增量：+{ov_add} / -{ov_del}\n分块数量：{blocks} 块（512 条/块）  |  扩展名：{exts}  |  Trigram：{trigrams}\n原始文件名：{raw_mib} MiB -> Zstd-3：{comp_mib} MiB（压缩率 {ratio}x）\n拼音索引：{pinyin}\n\n进程私有内存：{priv_mib} MiB  |  工作集：{ws_mib} MiB\n\n实时自动索引监控：\n  运行档位：{sync_phase}（{sync_backend}）\n  监听根目录：{watched_roots}\n  已处理事件：{events} 条  |  折叠去重：{coalesced} 条  |  结构变更：{ops_sec}/s  |  修改频率：{mod_ops}/s  |  CPU：{cpu_pct}%\n  WAL 日志：{wal_frames} 帧（{wal_kb} KiB）\n\n同步与高变更保护策略（lighthing.ini [SyncThrottle]）：\n  高频增删改名冷却：{burst_on}（>{burst_ops} ops/s -> 回落稳定 {burst_sec}s，上限 {burst_max}s）\n  文件大小更新防抖：{track_sz}（写入停顿 {mod_ms} ms 后更新大小）  |  生命周期折叠：{coal_on}\n  排除规则：{excl_on}（{excl_files}）",
 
   "dlg.about.title": "关于 Lighthing",
-  "dlg.about.body": "Lighthing v0.2.6\n\n纯 Win32 + Rust 打造的高并发极速检索工具。\n• Zstd-3 压缩 512 条目块 + Delta-Varint Trigram / 扩展名剪枝\n• 支持 Hybrid（内存+磁盘混合）与 In-RAM（全内存）双模式 + 惰性拼音混搜\n• 提速版资源管理器右键 + BCP-47 多语言国际化 + lighthing.ini 配置\n\n项目主页：https://github.com/frankfoxy/lighthing\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini"
+  "dlg.about.body": "Lighthing v0.3.0\n\n纯 Win32 + Rust 打造的高并发实时混合索引工具。\n• 零管理员实时自动更新（高频增删冷却 + Size 写入防抖 + CRC32C WAL）\n• 原子压缩热替换与 .bak 自动回滚 + 规则排除（*.lnk;~$*）\n• Hybrid / In-RAM 双存储模式 + 可定制全局呼出快捷键\n\n项目主页：https://github.com/frankfoxy/lighthing\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini"
 }

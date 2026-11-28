@@ -1,10 +1,15 @@
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
-use lighthing_core::{HybridEngine, ProcessMem};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect, HFONT, COLOR_WINDOW};
+use lighthing_core::{DeltaOverlay, HybridEngine, ProcessMem};
+use lighthing_ntfs::{SyncPhase, SyncSnapshot};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, FillRect, InvalidateRect, SetBkColor, SetTextColor,
+    COLOR_WINDOW, HBRUSH, HDC, HFONT,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -15,25 +20,32 @@ use windows_sys::Win32::UI::Controls::{
     LVM_SETITEMTEXTW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
     WC_LISTVIEWW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, IDC_ARROW, MB_ICONINFORMATION, MB_OK,
-    MSG, SW_SHOW, WNDCLASSEXW, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-    WM_NOTIFY, WM_SETFONT, WM_SIZE, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, LoadCursorW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_CENTER, ES_READONLY,
+    GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MSG, SWP_NOSIZE,
+    SWP_NOZORDER, SW_SHOW, WNDCLASSEXW, WNDPROC, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, KeyChord};
 use crate::history::{RunHistory, RunRecord};
 use crate::i18n::I18n;
 use crate::shell::{open_in_explorer, open_item};
 use crate::theme::{
-    apply_control_theme, apply_window_dark_mode, create_ui_font, load_app_icon, scale, wide,
-    window_dpi,
+    apply_control_theme, apply_window_dark_mode, create_ui_font, create_ui_font_bold,
+    load_app_icon, rgb, scale, wide, window_dpi,
 };
 
 const ID_DLG_EDIT: usize = 201;
@@ -45,12 +57,35 @@ const ID_BTN_CLEAR: usize = 206;
 const ID_BTN_CLOSE: usize = 207;
 const ID_BTN_IMPORT: usize = 208;
 
+const ID_HK_EDIT: usize = 301;
+const ID_HK_CTRL: usize = 302;
+const ID_HK_ALT: usize = 303;
+const ID_HK_SHIFT: usize = 304;
+const ID_HK_WIN: usize = 305;
+const ID_HK_DISABLE: usize = 306;
+const ID_HK_DEFAULT: usize = 307;
+const ID_HK_OK: usize = 308;
+const ID_HK_CANCEL: usize = 309;
+
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_UNCHECKED: WPARAM = 0;
+const BST_CHECKED: WPARAM = 1;
+const WM_CTLCOLORBTN: u32 = 0x0135;
+const WM_CTLCOLORDLG: u32 = 0x0136;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_GETDLGCODE: u32 = 0x0087;
+const DLGC_WANTALLKEYS: LRESULT = 0x0004;
+
 const LVM_GETNEXTITEM: u32 = 0x100C;
 const LVNI_SELECTED: usize = 0x0002;
 const NM_DBLCLK: u32 = (-3i32) as u32;
 const WM_SETREDRAW: u32 = 0x000B;
 
 static REG_HISTORY_CLS: Once = Once::new();
+static REG_HOTKEY_CLS: Once = Once::new();
+static ORIG_HK_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
 
 struct HistoryDlgStrings {
     col_name: String,
@@ -562,6 +597,7 @@ pub fn show_shortcuts_dialog(hwnd: HWND, cfg: &AppConfig, i18n: &I18n) {
             ("open_index", &sc.open_index),
             ("focus_search", &sc.focus_search),
             ("refresh", &sc.refresh),
+            ("global_hotkey", &pad(&cfg.global_hotkey)),
         ],
     );
     unsafe {
@@ -574,9 +610,463 @@ pub fn show_shortcuts_dialog(hwnd: HWND, cfg: &AppConfig, i18n: &I18n) {
     }
 }
 
+struct HotkeyDlgState {
+    result: Option<String>,
+    closed: bool,
+    chord: Option<KeyChord>,
+    hwnd: HWND,
+    hwnd_edit: HWND,
+    hwnd_ctrl: HWND,
+    hwnd_alt: HWND,
+    hwnd_shift: HWND,
+    hwnd_win: HWND,
+    font: HFONT,
+    font_bold: HFONT,
+    bg_color: u32,
+    fg_color: u32,
+    edit_bg: u32,
+    edit_fg: u32,
+    brush_bg: HBRUSH,
+    brush_edit: HBRUSH,
+    prompt_text: String,
+    btn_disable: String,
+    btn_default: String,
+    btn_ok: String,
+    btn_cancel: String,
+    dark: bool,
+}
+
+fn sync_hotkey_dlg_controls(st: &HotkeyDlgState) {
+    let text = st
+        .chord
+        .map_or_else(|| String::from("None (Disabled)"), |c| c.format());
+    let (c, a, s, w) = st
+        .chord
+        .map_or((false, false, false, false), |k| (k.ctrl, k.alt, k.shift, k.win));
+    unsafe {
+        SetWindowTextW(st.hwnd_edit, wide(&text).as_ptr());
+        SendMessageW(st.hwnd_ctrl, BM_SETCHECK, if c { BST_CHECKED } else { BST_UNCHECKED }, 0);
+        SendMessageW(st.hwnd_alt, BM_SETCHECK, if a { BST_CHECKED } else { BST_UNCHECKED }, 0);
+        SendMessageW(st.hwnd_shift, BM_SETCHECK, if s { BST_CHECKED } else { BST_UNCHECKED }, 0);
+        SendMessageW(st.hwnd_win, BM_SETCHECK, if w { BST_CHECKED } else { BST_UNCHECKED }, 0);
+    }
+}
+
+unsafe extern "system" fn hotkey_edit_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_GETDLGCODE => return DLGC_WANTALLKEYS,
+        WM_CHAR | WM_SYSCHAR => return 0,
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam as u16;
+            // Pure modifier key press: let the user combine with a primary key without mutating chord yet.
+            if matches!(
+                vk,
+                0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5
+            ) {
+                return 0;
+            }
+            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            let alt = GetKeyState(VK_MENU as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT as i32) < 0;
+            let win = GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0;
+            let dlg_hwnd = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+            if !dlg_hwnd.is_null() {
+                let st_ptr = GetWindowLongPtrW(dlg_hwnd, GWLP_USERDATA) as *mut HotkeyDlgState;
+                if !st_ptr.is_null() {
+                    let st = &mut *st_ptr;
+                    if vk == VK_ESCAPE && !ctrl && !alt && !shift && !win {
+                        st.closed = true;
+                        DestroyWindow(dlg_hwnd);
+                        return 0;
+                    }
+                    st.chord = Some(KeyChord {
+                        ctrl,
+                        alt,
+                        shift,
+                        win,
+                        vk,
+                    });
+                    sync_hotkey_dlg_controls(st);
+                }
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    let orig_ptr = ORIG_HK_EDIT_PROC.load(Ordering::Acquire);
+    if orig_ptr != 0 {
+        let orig = std::mem::transmute::<isize, WNDPROC>(orig_ptr);
+        CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn hotkey_dlg_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        let st_ptr = cs.lpCreateParams as *mut HotkeyDlgState;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+        let st = &mut *st_ptr;
+        st.hwnd = hwnd;
+
+        let dpi = window_dpi(hwnd);
+        let hinst = GetModuleHandleW(null());
+        apply_window_dark_mode(hwnd, st.dark);
+        st.font = create_ui_font(dpi);
+        st.font_bold = create_ui_font_bold(dpi);
+
+        let pad = scale(14, dpi);
+        let cw = scale(400, dpi);
+        let lbl = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            wide(&st.prompt_text).as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            pad,
+            pad,
+            cw,
+            scale(36, dpi),
+            hwnd,
+            null_mut(),
+            hinst,
+            null(),
+        );
+        SendMessageW(lbl, WM_SETFONT, st.font as WPARAM, 1);
+
+        st.hwnd_edit = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            wide("EDIT").as_ptr(),
+            wide("").as_ptr(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | ES_AUTOHSCROLL as u32
+                | ES_CENTER as u32
+                | ES_READONLY as u32,
+            pad,
+            scale(56, dpi),
+            cw,
+            scale(30, dpi),
+            hwnd,
+            ID_HK_EDIT as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_edit, WM_SETFONT, st.font_bold as WPARAM, 1);
+        apply_control_theme(st.hwnd_edit, st.dark);
+        SetWindowLongPtrW(st.hwnd_edit, GWLP_USERDATA, hwnd as isize);
+        let orig = SetWindowLongPtrW(
+            st.hwnd_edit,
+            GWLP_WNDPROC,
+            hotkey_edit_wnd_proc as *const () as isize,
+        );
+        if orig != 0 {
+            let _ = ORIG_HK_EDIT_PROC.compare_exchange(
+                0,
+                orig,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+
+        let cy = scale(96, dpi);
+        let chk_w = scale(74, dpi);
+        let make_chk = |id: usize, title: &str, x: i32| -> HWND {
+            let h = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(title).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                x,
+                cy,
+                chk_w,
+                scale(22, dpi),
+                hwnd,
+                id as _,
+                hinst,
+                null(),
+            );
+            SendMessageW(h, WM_SETFONT, st.font as WPARAM, 1);
+            apply_control_theme(h, st.dark);
+            h
+        };
+        st.hwnd_ctrl = make_chk(ID_HK_CTRL, "Ctrl", pad);
+        st.hwnd_alt = make_chk(ID_HK_ALT, "Alt", pad + chk_w + scale(10, dpi));
+        st.hwnd_shift = make_chk(ID_HK_SHIFT, "Shift", pad + (chk_w + scale(10, dpi)) * 2);
+        st.hwnd_win = make_chk(ID_HK_WIN, "Win", pad + (chk_w + scale(10, dpi)) * 3);
+
+        let by = scale(134, dpi);
+        let bw = scale(88, dpi);
+        let bh = scale(28, dpi);
+        let make_btn = |id: usize, title: &str, x: i32, is_default: bool| -> HWND {
+            let style = WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | if is_default {
+                    BS_DEFPUSHBUTTON as u32
+                } else {
+                    BS_PUSHBUTTON as u32
+                };
+            let h = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(title).as_ptr(),
+                style,
+                x,
+                by,
+                bw,
+                bh,
+                hwnd,
+                id as _,
+                hinst,
+                null(),
+            );
+            SendMessageW(h, WM_SETFONT, st.font as WPARAM, 1);
+            apply_control_theme(h, st.dark);
+            h
+        };
+        let _ = make_btn(ID_HK_DISABLE, &st.btn_disable, pad, false);
+        let _ = make_btn(ID_HK_DEFAULT, &st.btn_default, pad + bw + scale(8, dpi), false);
+        let _ = make_btn(ID_HK_CANCEL, &st.btn_cancel, pad + cw - bw, false);
+        let _ = make_btn(ID_HK_OK, &st.btn_ok, pad + cw - bw * 2 - scale(8, dpi), true);
+
+        sync_hotkey_dlg_controls(st);
+        SetFocus(st.hwnd_edit);
+        return 0;
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HotkeyDlgState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            FillRect(wparam as HDC, &rc, st.brush_bg);
+            1
+        }
+        WM_CTLCOLORDLG => st.brush_bg as LRESULT,
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = wparam as HDC;
+            SetTextColor(hdc, st.fg_color);
+            SetBkColor(hdc, st.bg_color);
+            st.brush_bg as LRESULT
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            SetTextColor(hdc, st.edit_fg);
+            SetBkColor(hdc, st.edit_bg);
+            st.brush_edit as LRESULT
+        }
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            match id {
+                ID_HK_CTRL | ID_HK_ALT | ID_HK_SHIFT | ID_HK_WIN => {
+                    let c = SendMessageW(st.hwnd_ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    let a = SendMessageW(st.hwnd_alt, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    let s = SendMessageW(st.hwnd_shift, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    let w = SendMessageW(st.hwnd_win, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    let vk = st.chord.map_or(0x20, |k| k.vk);
+                    st.chord = Some(KeyChord {
+                        ctrl: c,
+                        alt: a,
+                        shift: s,
+                        win: w,
+                        vk,
+                    });
+                    sync_hotkey_dlg_controls(st);
+                    SetFocus(st.hwnd_edit);
+                }
+                ID_HK_DISABLE => {
+                    st.chord = None;
+                    sync_hotkey_dlg_controls(st);
+                    SetFocus(st.hwnd_edit);
+                }
+                ID_HK_DEFAULT => {
+                    st.chord = KeyChord::parse("Alt+Shift+Space");
+                    sync_hotkey_dlg_controls(st);
+                    SetFocus(st.hwnd_edit);
+                }
+                ID_HK_OK => {
+                    st.result = Some(
+                        st.chord
+                            .map_or_else(|| String::from("none"), |c| c.format()),
+                    );
+                    st.closed = true;
+                    DestroyWindow(hwnd);
+                }
+                ID_HK_CANCEL => {
+                    st.closed = true;
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            st.closed = true;
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            if !st.font.is_null() {
+                DeleteObject(st.font);
+            }
+            if !st.font_bold.is_null() {
+                DeleteObject(st.font_bold);
+            }
+            if !st.brush_bg.is_null() {
+                DeleteObject(st.brush_bg);
+            }
+            if !st.brush_edit.is_null() {
+                DeleteObject(st.brush_edit);
+            }
+            st.closed = true;
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn show_global_hotkey_dialog(
+    parent: HWND,
+    current: &str,
+    dark: bool,
+    i18n: &I18n,
+) -> Option<String> {
+    let cls_name = wide("LighthingHotkeyDlg");
+    let hinst = unsafe { GetModuleHandleW(null()) };
+    REG_HOTKEY_CLS.call_once(|| unsafe {
+        let icon = load_app_icon(hinst, 16);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(hotkey_dlg_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: icon,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: COLOR_WINDOW as _,
+            lpszMenuName: null(),
+            lpszClassName: cls_name.as_ptr(),
+            hIconSm: icon,
+        };
+        RegisterClassExW(&wc);
+    });
+
+    let (bg_color, fg_color, edit_bg, edit_fg) = if dark {
+        (
+            rgb(30, 34, 42),
+            rgb(232, 236, 242),
+            rgb(20, 23, 29),
+            rgb(245, 247, 250),
+        )
+    } else {
+        (
+            rgb(245, 246, 248),
+            rgb(24, 30, 41),
+            rgb(255, 255, 255),
+            rgb(15, 23, 42),
+        )
+    };
+
+    let mut state = Box::new(HotkeyDlgState {
+        result: None,
+        closed: false,
+        chord: KeyChord::parse(current),
+        hwnd: null_mut(),
+        hwnd_edit: null_mut(),
+        hwnd_ctrl: null_mut(),
+        hwnd_alt: null_mut(),
+        hwnd_shift: null_mut(),
+        hwnd_win: null_mut(),
+        font: null_mut(),
+        font_bold: null_mut(),
+        bg_color,
+        fg_color,
+        edit_bg,
+        edit_fg,
+        brush_bg: unsafe { CreateSolidBrush(bg_color) },
+        brush_edit: unsafe { CreateSolidBrush(edit_bg) },
+        prompt_text: i18n.t("dlg.hotkey.prompt").to_string(),
+        btn_disable: i18n.t("dlg.hotkey.btn.clear").to_string(),
+        btn_default: i18n.t("dlg.hotkey.btn.reset").to_string(),
+        btn_ok: i18n.t("dlg.hotkey.btn.ok").to_string(),
+        btn_cancel: i18n.t("dlg.hotkey.btn.cancel").to_string(),
+        dark,
+    });
+
+    unsafe {
+        let dpi = window_dpi(parent);
+        let win_w = scale(446, dpi);
+        let win_h = scale(214, dpi);
+        let hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            cls_name.as_ptr(),
+            wide(i18n.t("dlg.hotkey.title")).as_ptr(),
+            WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            0,
+            0,
+            win_w,
+            win_h,
+            parent,
+            null_mut(),
+            hinst,
+            &mut *state as *mut HotkeyDlgState as *const _,
+        );
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut prc: RECT = std::mem::zeroed();
+        GetWindowRect(parent, &mut prc);
+        let x = prc.left + ((prc.right - prc.left - win_w) / 2);
+        let y = prc.top + ((prc.bottom - prc.top - win_h) / 2);
+        SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+
+        EnableWindow(parent, 0);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        InvalidateRect(hwnd, null(), 1);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while !state.closed && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        EnableWindow(parent, 1);
+        SetForegroundWindow(parent);
+    }
+
+    state.result
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn show_index_info_dialog(
     hwnd: HWND,
     engine: &HybridEngine,
+    overlay: &DeltaOverlay,
+    sync_snap: Option<&SyncSnapshot>,
+    wal_frames: u64,
+    wal_bytes: u64,
+    has_bak: bool,
+    recovered_from_bak: bool,
     index_path: &Path,
     cfg: &AppConfig,
     i18n: &I18n,
@@ -594,14 +1084,55 @@ pub fn show_index_info_dialog(
         None => i18n.t("dlg.index_info.py_lazy").to_string(),
     };
     let ratio = h.raw_names_bytes() as f64 / h.names_blob_len().max(1) as f64;
+    let crc_ok = if HybridEngine::validate_file(index_path).is_ok() {
+        "OK"
+    } else {
+        "LEGACY/WARN"
+    };
+    let bak_ok = if has_bak { "OK" } else { "None" };
+    let recovered = if recovered_from_bak {
+        " (recovered from .bak)"
+    } else {
+        ""
+    };
+    let phase_str = match sync_snap.map_or(
+        if cfg.auto_refresh { SyncPhase::Live } else { SyncPhase::Off },
+        |s| s.phase,
+    ) {
+        SyncPhase::Live => "Live",
+        SyncPhase::BurstCooldown => "Burst Cooldown",
+        SyncPhase::Throttled => "Throttled",
+        SyncPhase::DiskBusyDefer => "Deferred",
+        SyncPhase::Compacting => "Compacting",
+        SyncPhase::Rebuilding => "Rebuilding",
+        SyncPhase::Paused => "Paused",
+        SyncPhase::Off => "Off",
+    };
+    let backend_str = sync_snap.map_or("ReadDirectoryChangesW", |s| s.backend.as_str());
+    let roots_str = sync_snap
+        .map(|s| {
+            s.watched_roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("-"));
+
     let msg = i18n.tf(
         "dlg.index_info.body",
         &[
             ("path", &index_path.display().to_string()),
             ("file_mib", &format!("{:.2}", engine.file_len() as f64 / 1048576.0)),
+            ("crc_ok", crc_ok),
+            ("bak_ok", bak_ok),
+            ("recovered", recovered),
             ("mode", engine.mode().label()),
             ("entries", &h.num_entries().to_string()),
             ("dirs", &h.num_dirs().to_string()),
+            ("ov_add", &overlay.live_added_count().to_string()),
+            ("ov_del", &overlay.deleted_count().to_string()),
             ("blocks", &h.num_blocks().to_string()),
             ("exts", &h.num_exts().to_string()),
             ("trigrams", &h.num_trigrams().to_string()),
@@ -611,12 +1142,25 @@ pub fn show_index_info_dialog(
             ("pinyin", &py_status),
             ("priv_mib", &format!("{:.2}", mem.private_mib())),
             ("ws_mib", &format!("{:.2}", mem.working_set_mib())),
+            ("sync_phase", phase_str),
+            ("sync_backend", backend_str),
+            ("watched_roots", &roots_str),
+            ("events", &sync_snap.map_or(0, |s| s.events_processed).to_string()),
+            ("coalesced", &sync_snap.map_or(0, |s| s.coalesced_saved).to_string()),
+            ("ops_sec", &sync_snap.map_or(0, |s| s.ops_per_sec).to_string()),
+            ("mod_ops", &sync_snap.map_or(0, |s| s.modify_ops_per_sec).to_string()),
+            ("cpu_pct", &sync_snap.map_or(0, |s| s.cpu_pct).to_string()),
+            ("wal_frames", &wal_frames.to_string()),
+            ("wal_kb", &format!("{:.1}", wal_bytes as f64 / 1024.0)),
             ("burst_on", if cfg.sync_throttle.enable_burst_cooldown { "ON" } else { "OFF" }),
             ("burst_ops", &cfg.sync_throttle.burst_ops_per_sec_threshold.to_string()),
             ("burst_sec", &cfg.sync_throttle.burst_settle_secs.to_string()),
-            ("disk_on", if cfg.sync_throttle.enable_disk_busy_defer { "ON" } else { "OFF" }),
-            ("disk_pct", &cfg.sync_throttle.disk_busy_pct_threshold.to_string()),
-            ("disk_sec", &cfg.sync_throttle.disk_settle_secs.to_string()),
+            ("burst_max", &cfg.sync_throttle.burst_max_wait_secs.to_string()),
+            ("track_sz", if cfg.sync_throttle.track_size_updates { "ON" } else { "OFF" }),
+            ("mod_ms", &cfg.sync_throttle.modify_debounce_ms.to_string()),
+            ("coal_on", if cfg.sync_throttle.enable_frn_coalescing { "ON" } else { "OFF" }),
+            ("excl_on", if cfg.exclude.enable_exclude { "ON" } else { "OFF" }),
+            ("excl_files", &cfg.exclude.exclude_files),
         ],
     );
     unsafe {

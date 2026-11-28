@@ -10,6 +10,7 @@ description = "Native Win32 virtual ListView desktop GUI for Lighthing"
 [dependencies]
 lighthing-core = { path = "../lighthing-core" }
 lighthing-ipc = { path = "../lighthing-ipc" }
+lighthing-ntfs = { path = "../lighthing-ntfs" }
 hashbrown.workspace = true
 regex.workspace = true
 serde.workspace = true

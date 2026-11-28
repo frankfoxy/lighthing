@@ -160,6 +160,7 @@ dependencies = [
  "hashbrown",
  "lighthing-core",
  "lighthing-ipc",
+ "lighthing-ntfs",
  "regex",
  "serde",
  "serde_json",
@@ -182,6 +183,7 @@ version = "0.1.0"
 dependencies = [
  "hashbrown",
  "lighthing-core",
+ "rayon",
  "windows-sys",
 ]
 

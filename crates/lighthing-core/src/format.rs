@@ -8,8 +8,8 @@ use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileSizeEx, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
-    FILE_FLAG_NO_BUFFERING, FILE_FLAG_RANDOM_ACCESS, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    FILE_FLAG_NO_BUFFERING, FILE_FLAG_RANDOM_ACCESS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
@@ -32,6 +32,18 @@ pub const FLAG_IS_DIR: u32 = 1 << 24;
 pub const FLAG_SIZE_OVERFLOW: u32 = 1 << 25;
 pub const FLAG_NON_ASCII: u32 = 1 << 26;
 pub const FLAG_SIZE_UNKNOWN: u32 = 1 << 27;
+
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78u32 & mask);
+        }
+    }
+    !crc
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FileHeader {
@@ -86,6 +98,47 @@ impl FileHeader {
     pub fn ext_post_spans_off(&self) -> u64 { self.raw[30] }
     pub fn ext_post_blob_off(&self) -> u64 { self.raw[31] }
     pub fn ext_post_blob_len(&self) -> u64 { self.raw[32] }
+    pub fn build_unix_sec(&self) -> u64 { self.raw[33] }
+    pub fn expected_file_len(&self) -> u64 { self.raw[34] }
+    pub fn header_crc32c(&self) -> u32 { self.raw[35] as u32 }
+
+    pub fn compute_header_crc32c(&self) -> u32 {
+        let mut buf = [0u8; 35 * 8];
+        for i in 0..35 {
+            buf[i * 8..(i + 1) * 8].copy_from_slice(&self.raw[i].to_le_bytes());
+        }
+        crc32c(&buf)
+    }
+
+    pub fn validate(&self, actual_file_len: usize) -> io::Result<()> {
+        if self.magic() != LTHG_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid .lthg magic header",
+            ));
+        }
+        if self.version() != FORMAT_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported .lthg format version",
+            ));
+        }
+        if self.raw[35] != 0 {
+            if self.header_crc32c() != self.compute_header_crc32c() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    ".lthg header CRC32C mismatch",
+                ));
+            }
+            if self.expected_file_len() != actual_file_len as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    ".lthg file length mismatch",
+                ));
+            }
+        }
+        Ok(())
+    }
 
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() < HEADER_U64_COUNT * 8 {
@@ -162,15 +215,24 @@ impl AlignedWriter {
     pub fn finish(mut self, header: &FileHeader) -> io::Result<u64> {
         self.align()?;
         let final_len = self.pos;
+        let mut stamped = *header;
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        stamped.raw[33] = now_sec;
+        stamped.raw[34] = final_len;
+        stamped.raw[35] = stamped.compute_header_crc32c() as u64;
+
         self.w.flush()?;
         let mut f = self.w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         let mut hbytes = [0u8; HEADER_U64_COUNT * 8];
         for i in 0..HEADER_U64_COUNT {
-            hbytes[i * 8..(i + 1) * 8].copy_from_slice(&header.raw[i].to_le_bytes());
+            hbytes[i * 8..(i + 1) * 8].copy_from_slice(&stamped.raw[i].to_le_bytes());
         }
         f.write_all(&hbytes)?;
         f.flush()?;
+        f.sync_all()?;
         Ok(final_len)
     }
 }
@@ -311,7 +373,7 @@ impl ExtTable {
         for id in 1..self.len() {
             let s = self.offsets[id] as usize;
             let e = self.offsets[id + 1] as usize;
-            if &self.bytes[s..e] == b {
+            if s <= e && e <= self.bytes.len() && &self.bytes[s..e] == b {
                 return Some(id as u16);
             }
         }
@@ -484,7 +546,7 @@ impl MmapFile {
             let file_handle = CreateFileW(
                 wide.as_ptr(),
                 0x8000_0000,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 null_mut(),
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
@@ -568,6 +630,24 @@ impl MmapFile {
             std::slice::from_raw_parts((self.view.Value as *const u8).add(start) as *const u64, count)
         }
     }
+
+    pub(crate) fn close_handles(&mut self) {
+        unsafe {
+            if !self.view.Value.is_null() {
+                UnmapViewOfFile(self.view);
+                self.view.Value = null_mut();
+            }
+            if !self.map_handle.is_null() {
+                CloseHandle(self.map_handle);
+                self.map_handle = null_mut();
+            }
+            if self.file_handle != INVALID_HANDLE_VALUE && !self.file_handle.is_null() {
+                CloseHandle(self.file_handle);
+                self.file_handle = INVALID_HANDLE_VALUE;
+            }
+        }
+        self.len = 0;
+    }
 }
 
 impl Drop for MmapFile {
@@ -650,7 +730,7 @@ impl DirectHandle {
             let handle = CreateFileW(
                 wide.as_ptr(),
                 0x8000_0000,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 null_mut(),
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS,

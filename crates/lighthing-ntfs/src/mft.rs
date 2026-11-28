@@ -1,11 +1,15 @@
 use std::io;
 use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hashbrown::HashMap;
+use lighthing_core::filter::CompiledExclude;
 use lighthing_core::format::to_wide_null;
 use lighthing_core::RawInputEntry;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_HANDLE_EOF, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_HANDLE_EOF, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -16,16 +20,19 @@ use windows_sys::Win32::System::Ioctl::{
     USN_RECORD_V2,
 };
 
+use crate::usn::UsnJournalState;
 use crate::VolumeSource;
 
 const FILETIME_UNIX_DIFF_SEC: i64 = 11_644_473_600;
 const ROOT_FRN: u64 = 5;
+const FILE_ATTR_HIDDEN_SYS: u32 = 0x0000_0002 | 0x0000_0004;
 
 struct RawUsnItem {
     frn: u64,
     parent_frn: u64,
     name: String,
     is_dir: bool,
+    hidden_or_sys: bool,
     mtime_sec: u32,
 }
 
@@ -44,6 +51,19 @@ impl NtfsVolumeEnumerator {
 
     pub fn drive(&self) -> char {
         self.drive
+    }
+
+    pub fn enumerate_with_filter(
+        &self,
+        filter: &CompiledExclude,
+        progress: Option<&AtomicU64>,
+    ) -> io::Result<(Vec<RawInputEntry>, UsnJournalState)> {
+        let handle = open_volume_handle(self.drive)?;
+        let res = enumerate_handle(self.drive, handle, filter, progress);
+        unsafe {
+            CloseHandle(handle);
+        }
+        res
     }
 }
 
@@ -69,16 +89,17 @@ pub(crate) fn open_volume_handle(drive: char) -> io::Result<HANDLE> {
 
 impl VolumeSource for NtfsVolumeEnumerator {
     fn enumerate(&self) -> io::Result<Vec<RawInputEntry>> {
-        let handle = open_volume_handle(self.drive)?;
-        let res = enumerate_handle(self.drive, handle);
-        unsafe {
-            CloseHandle(handle);
-        }
-        res
+        let (entries, _) = self.enumerate_with_filter(&CompiledExclude::default(), None)?;
+        Ok(entries)
     }
 }
 
-fn enumerate_handle(drive: char, handle: HANDLE) -> io::Result<Vec<RawInputEntry>> {
+fn enumerate_handle(
+    drive: char,
+    handle: HANDLE,
+    filter: &CompiledExclude,
+    progress: Option<&AtomicU64>,
+) -> io::Result<(Vec<RawInputEntry>, UsnJournalState)> {
     let mut journal: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
     let mut bytes_returned: u32 = 0;
     let ok = unsafe {
@@ -96,6 +117,11 @@ fn enumerate_handle(drive: char, handle: HANDLE) -> io::Result<Vec<RawInputEntry
     if ok == 0 {
         return Err(io::Error::from_raw_os_error(unsafe { GetLastError() as i32 }));
     }
+
+    let jstate = UsnJournalState {
+        journal_id: journal.UsnJournalID,
+        next_usn: journal.NextUsn,
+    };
 
     let mut med = MFT_ENUM_DATA_V0 {
         StartFileReferenceNumber: 0,
@@ -146,6 +172,7 @@ fn enumerate_handle(drive: char, handle: HANDLE) -> io::Result<Vec<RawInputEntry
                     };
                     let name = String::from_utf16_lossy(utf16);
                     let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    let hidden_or_sys = (rec.FileAttributes & FILE_ATTR_HIDDEN_SYS) != 0;
                     let secs = (rec.TimeStamp / 10_000_000) - FILETIME_UNIX_DIFF_SEC;
                     let mtime_sec = if secs > 0 { secs.min(u32::MAX as i64) as u32 } else { 0 };
                     raw_items.push(RawUsnItem {
@@ -153,6 +180,7 @@ fn enumerate_handle(drive: char, handle: HANDLE) -> io::Result<Vec<RawInputEntry
                         parent_frn: rec.ParentFileReferenceNumber & 0x0000_FFFF_FFFF_FFFF,
                         name,
                         is_dir,
+                        hidden_or_sys,
                         mtime_sec,
                     });
                 }
@@ -186,14 +214,20 @@ fn enumerate_handle(drive: char, handle: HANDLE) -> io::Result<Vec<RawInputEntry
             continue;
         };
         let full_path = format!("{parent_path}\\{}", item.name);
+        if !filter.allows_entry(&full_path, &item.name, item.is_dir, item.hidden_or_sys) {
+            continue;
+        }
         entries.push(RawInputEntry {
             full_path,
             is_dir: item.is_dir,
             size: None,
             mtime_sec: item.mtime_sec,
         });
+        if let Some(p) = progress {
+            p.fetch_add(1, Ordering::Relaxed);
+        }
     }
-    Ok(entries)
+    Ok((entries, jstate))
 }
 
 fn resolve_dir_path(

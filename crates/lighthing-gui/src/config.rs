@@ -2,7 +2,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lighthing_core::StorageMode;
+use lighthing_core::{ExcludeConfig, StorageMode};
+use lighthing_ntfs::SyncThrottlePolicy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,10 +64,8 @@ pub struct SyncThrottleConfig {
     pub burst_ops_per_sec_threshold: u32,
     pub burst_settle_secs: u32,
     pub burst_max_wait_secs: u32,
-    pub enable_disk_busy_defer: bool,
-    pub disk_busy_pct_threshold: u8,
-    pub disk_queue_threshold: u32,
-    pub disk_settle_secs: u32,
+    pub track_size_updates: bool,
+    pub modify_debounce_ms: u32,
     pub enable_frn_coalescing: bool,
     pub cpu_throttle_pct: u8,
     pub cpu_defer_pct: u8,
@@ -77,17 +76,32 @@ impl Default for SyncThrottleConfig {
     fn default() -> Self {
         Self {
             enable_burst_cooldown: true,
-            burst_ops_per_sec_threshold: 500,
+            burst_ops_per_sec_threshold: 200,
             burst_settle_secs: 4,
             burst_max_wait_secs: 30,
-            enable_disk_busy_defer: true,
-            disk_busy_pct_threshold: 70,
-            disk_queue_threshold: 4,
-            disk_settle_secs: 5,
+            track_size_updates: true,
+            modify_debounce_ms: 2000,
             enable_frn_coalescing: true,
             cpu_throttle_pct: 40,
             cpu_defer_pct: 75,
             idle_compact_secs: 30,
+        }
+    }
+}
+
+impl SyncThrottleConfig {
+    pub fn to_policy(&self) -> SyncThrottlePolicy {
+        SyncThrottlePolicy {
+            enable_burst_cooldown: self.enable_burst_cooldown,
+            burst_ops_per_sec_threshold: self.burst_ops_per_sec_threshold,
+            burst_settle_secs: self.burst_settle_secs,
+            burst_max_wait_secs: self.burst_max_wait_secs,
+            track_size_updates: self.track_size_updates,
+            modify_debounce_ms: self.modify_debounce_ms,
+            enable_frn_coalescing: self.enable_frn_coalescing,
+            cpu_throttle_pct: self.cpu_throttle_pct,
+            cpu_defer_pct: self.cpu_defer_pct,
+            idle_compact_secs: self.idle_compact_secs,
         }
     }
 }
@@ -123,9 +137,14 @@ pub struct AppConfig {
     pub filter_indicator: FilterIndicatorStyle,
     pub context_menu_mode: ContextMenuMode,
     pub shell_menu_warmup: bool,
+    pub global_hotkey: String,
+    pub auto_refresh: bool,
+    pub watched_drives: String,
+    pub custom_folders: Vec<String>,
     pub recent_indexes: Vec<String>,
     pub shortcuts: ShortcutConfig,
     pub sync_throttle: SyncThrottleConfig,
+    pub exclude: ExcludeConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +152,7 @@ pub struct KeyChord {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    pub win: bool,
     pub vk: u16,
 }
 
@@ -148,6 +168,7 @@ impl KeyChord {
         let mut ctrl = false;
         let mut alt = false;
         let mut shift = false;
+        let mut win = false;
         let mut vk: Option<u16> = None;
 
         for raw_tok in trimmed.split('+') {
@@ -161,6 +182,13 @@ impl KeyChord {
                 alt = true;
             } else if tok.eq_ignore_ascii_case("shift") {
                 shift = true;
+            } else if tok.eq_ignore_ascii_case("win")
+                || tok.eq_ignore_ascii_case("lwin")
+                || tok.eq_ignore_ascii_case("rwin")
+                || tok.eq_ignore_ascii_case("super")
+                || tok.eq_ignore_ascii_case("meta")
+            {
+                win = true;
             } else {
                 if vk.is_some() {
                     return None;
@@ -174,6 +202,7 @@ impl KeyChord {
             ctrl,
             alt,
             shift,
+            win,
             vk: vk?,
         })
     }
@@ -188,27 +217,140 @@ impl KeyChord {
             if b.is_ascii_digit() {
                 return Some(b as u16);
             }
+            match b {
+                b'`' | b'~' => return Some(0xC0),
+                b'-' | b'_' => return Some(0xBD),
+                b'=' => return Some(0xBB),
+                b'[' | b'{' => return Some(0xDB),
+                b']' | b'}' => return Some(0xDD),
+                b'\\' | b'|' => return Some(0xDC),
+                b';' | b':' => return Some(0xBA),
+                b'\'' | b'"' => return Some(0xDE),
+                b',' | b'<' => return Some(0xBC),
+                b'.' | b'>' => return Some(0xBE),
+                b'/' | b'?' => return Some(0xBF),
+                _ => {}
+            }
         }
         let upper = tok.to_ascii_uppercase();
         if let Some(rest) = upper.strip_prefix('F') {
             if let Ok(n) = rest.parse::<u16>() {
-                if (1..=12).contains(&n) {
+                if (1..=24).contains(&n) {
                     return Some(0x70 + (n - 1));
+                }
+            }
+        }
+        if let Some(hex) = upper.strip_prefix("VK_").or_else(|| upper.strip_prefix("0X")) {
+            if let Ok(code) = u16::from_str_radix(hex, 16) {
+                if (1..=254).contains(&code) {
+                    return Some(code);
                 }
             }
         }
         match upper.as_str() {
             "ENTER" | "RETURN" => Some(0x0D),
-            "SPACE" => Some(0x20),
+            "SPACE" | "SPACEBAR" => Some(0x20),
             "ESC" | "ESCAPE" => Some(0x1B),
             "TAB" => Some(0x09),
+            "BACKSPACE" | "BACK" => Some(0x08),
+            "INS" | "INSERT" => Some(0x2D),
             "DEL" | "DELETE" => Some(0x2E),
+            "HOME" => Some(0x24),
+            "END" => Some(0x23),
+            "PGUP" | "PAGEUP" => Some(0x21),
+            "PGDN" | "PAGEDOWN" => Some(0x22),
+            "LEFT" => Some(0x25),
+            "UP" => Some(0x26),
+            "RIGHT" => Some(0x27),
+            "DOWN" => Some(0x28),
+            "PAUSE" => Some(0x13),
+            "CAPSLOCK" | "CAPS" => Some(0x14),
+            "PRINTSCREEN" | "PRTSC" | "SNAPSHOT" => Some(0x2C),
+            "TILDE" | "GRAVE" | "OEM_3" => Some(0xC0),
+            "MINUS" | "OEM_MINUS" => Some(0xBD),
+            "EQUALS" | "PLUS" | "OEM_PLUS" => Some(0xBB),
+            "OEM_4" => Some(0xDB),
+            "OEM_6" => Some(0xDD),
+            "OEM_5" => Some(0xDC),
+            "OEM_1" => Some(0xBA),
+            "OEM_7" => Some(0xDE),
+            "OEM_COMMA" => Some(0xBC),
+            "OEM_PERIOD" => Some(0xBE),
+            "OEM_2" => Some(0xBF),
             _ => None,
         }
     }
 
+    pub fn vk_name(vk: u16) -> String {
+        if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
+            return char::from(vk as u8).to_string();
+        }
+        if (0x70..=0x87).contains(&vk) {
+            return format!("F{}", vk - 0x70 + 1);
+        }
+        match vk {
+            0x20 => String::from("Space"),
+            0x0D => String::from("Enter"),
+            0x1B => String::from("Esc"),
+            0x09 => String::from("Tab"),
+            0x08 => String::from("Backspace"),
+            0x2D => String::from("Insert"),
+            0x2E => String::from("Delete"),
+            0x24 => String::from("Home"),
+            0x23 => String::from("End"),
+            0x21 => String::from("PageUp"),
+            0x22 => String::from("PageDown"),
+            0x25 => String::from("Left"),
+            0x26 => String::from("Up"),
+            0x27 => String::from("Right"),
+            0x28 => String::from("Down"),
+            0x13 => String::from("Pause"),
+            0x14 => String::from("CapsLock"),
+            0x2C => String::from("PrintScreen"),
+            0xC0 => String::from("`"),
+            0xBD => String::from("-"),
+            0xBB => String::from("="),
+            0xDB => String::from("["),
+            0xDD => String::from("]"),
+            0xDC => String::from("\\"),
+            0xBA => String::from(";"),
+            0xDE => String::from("'"),
+            0xBC => String::from(","),
+            0xBE => String::from("."),
+            0xBF => String::from("/"),
+            _ => format!("VK_{vk:02X}"),
+        }
+    }
+
+    pub fn format(self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        if self.ctrl {
+            parts.push(String::from("Ctrl"));
+        }
+        if self.alt {
+            parts.push(String::from("Alt"));
+        }
+        if self.shift {
+            parts.push(String::from("Shift"));
+        }
+        if self.win {
+            parts.push(String::from("Win"));
+        }
+        parts.push(Self::vk_name(self.vk));
+        parts.join("+")
+    }
+
     pub fn matches(&self, ctrl: bool, alt: bool, shift: bool, vk: u16) -> bool {
-        self.ctrl == ctrl && self.alt == alt && self.shift == shift && self.vk == vk
+        self.ctrl == ctrl && self.alt == alt && self.shift == shift && !self.win && self.vk == vk
+    }
+
+    #[allow(dead_code)]
+    pub fn matches_full(&self, ctrl: bool, alt: bool, shift: bool, win: bool, vk: u16) -> bool {
+        self.ctrl == ctrl
+            && self.alt == alt
+            && self.shift == shift
+            && self.win == win
+            && self.vk == vk
     }
 }
 
@@ -313,9 +455,14 @@ impl Default for AppConfig {
             filter_indicator: FilterIndicatorStyle::Compact,
             context_menu_mode: ContextMenuMode::Full,
             shell_menu_warmup: true,
+            global_hotkey: String::from("Alt+Shift+Space"),
+            auto_refresh: true,
+            watched_drives: String::from("auto"),
+            custom_folders: Vec::new(),
             recent_indexes: Vec::new(),
             shortcuts: ShortcutConfig::default(),
             sync_throttle: SyncThrottleConfig::default(),
+            exclude: ExcludeConfig::default(),
         }
     }
 }
@@ -403,6 +550,7 @@ impl AppConfig {
                 "general" => cfg.apply_general_kv(&key, val),
                 "shortcuts" => cfg.apply_shortcut_kv(&key, val),
                 "syncthrottle" | "sync_throttle" => cfg.apply_throttle_kv(&key, val),
+                "exclude" => cfg.apply_exclude_kv(&key, val),
                 _ => {}
             }
         }
@@ -566,6 +714,28 @@ impl AppConfig {
                     self.shell_menu_warmup = b;
                 }
             }
+            "global_hotkey" => {
+                self.global_hotkey = val.trim().to_string();
+            }
+            "auto_refresh" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.auto_refresh = b;
+                }
+            }
+            "watched_drives" => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    self.watched_drives = trimmed.to_string();
+                }
+            }
+            "custom_folders" => {
+                self.custom_folders = val
+                    .split(['|', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
             "recent_indexes" => {
                 self.recent_indexes = val
                     .split('|')
@@ -590,6 +760,10 @@ impl AppConfig {
     }
 
     fn apply_shortcut_kv(&mut self, key: &str, val: &str) {
+        if key == "global_hotkey" {
+            self.global_hotkey = val.trim().to_string();
+            return;
+        }
         let s = &mut self.shortcuts;
         let dst = match key {
             "toggle_folder_only" => &mut s.toggle_folder_only,
@@ -647,26 +821,20 @@ impl AppConfig {
                     t.burst_max_wait_secs = n;
                 }
             }
-            "enable_disk_busy_defer" => {
+            "track_size_updates" => {
                 if let Some(b) = parse_ini_bool(val) {
-                    t.enable_disk_busy_defer = b;
+                    t.track_size_updates = b;
                 }
             }
-            "disk_busy_pct_threshold" => {
-                if let Ok(n) = val.parse::<u8>() {
-                    t.disk_busy_pct_threshold = n;
-                }
-            }
-            "disk_queue_threshold" => {
+            "modify_debounce_ms" => {
                 if let Ok(n) = val.parse::<u32>() {
-                    t.disk_queue_threshold = n;
+                    t.modify_debounce_ms = n;
                 }
             }
-            "disk_settle_secs" => {
-                if let Ok(n) = val.parse::<u32>() {
-                    t.disk_settle_secs = n;
-                }
-            }
+            "enable_disk_busy_defer"
+            | "disk_busy_pct_threshold"
+            | "disk_queue_threshold"
+            | "disk_settle_secs" => {}
             "enable_frn_coalescing" => {
                 if let Some(b) = parse_ini_bool(val) {
                     t.enable_frn_coalescing = b;
@@ -687,6 +855,33 @@ impl AppConfig {
                     t.idle_compact_secs = n;
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn apply_exclude_kv(&mut self, key: &str, val: &str) {
+        let e = &mut self.exclude;
+        match key {
+            "enable_exclude" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    e.enable_exclude = b;
+                }
+            }
+            "exclude_hidden_and_system" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    e.exclude_hidden_and_system = b;
+                }
+            }
+            "exclude_files" => e.exclude_files = val.trim().to_string(),
+            "exclude_folders" => {
+                e.exclude_folders = val
+                    .split(['|', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "include_only_files" => e.include_only_files = val.trim().to_string(),
             _ => {}
         }
     }
@@ -724,9 +919,12 @@ impl AppConfig {
             ContextMenuMode::Full => "full",
             ContextMenuMode::Fast => "fast",
         };
+        let custom_folders_joined = self.custom_folders.join("|");
         let recent_joined = self.recent_indexes.join("|");
+        let exclude_folders_joined = self.exclude.exclude_folders.join("|");
         let sc = &self.shortcuts;
         let st = &self.sync_throttle;
+        let ex = &self.exclude;
 
         format!(
             "\
@@ -771,9 +969,14 @@ always_on_top = {ontop}
 ; full | fast
 context_menu_mode = {ctx_mode}
 shell_menu_warmup = {}
+auto_refresh = {}
+; auto (all fixed local NTFS/non-removable drives) or comma-separated letters e.g. C,D,E
+watched_drives = {}
+custom_folders = {custom_folders_joined}
 recent_indexes = {recent_joined}
 
 [Shortcuts]
+global_hotkey = {}
 toggle_folder_only = {}
 toggle_match_path = {}
 toggle_whole_word = {}
@@ -807,14 +1010,19 @@ enable_burst_cooldown = {}
 burst_ops_per_sec_threshold = {}
 burst_settle_secs = {}
 burst_max_wait_secs = {}
-enable_disk_busy_defer = {}
-disk_busy_pct_threshold = {}
-disk_queue_threshold = {}
-disk_settle_secs = {}
+track_size_updates = {}
+modify_debounce_ms = {}
 enable_frn_coalescing = {}
 cpu_throttle_pct = {}
 cpu_defer_pct = {}
 idle_compact_secs = {}
+
+[Exclude]
+enable_exclude = {}
+exclude_hidden_and_system = {}
+exclude_files = {}
+exclude_folders = {exclude_folders_joined}
+include_only_files = {}
 ",
             self.language,
             self.show_menu_bar,
@@ -837,6 +1045,9 @@ idle_compact_secs = {}
             self.quick_select_alt_mode,
             self.terminal_cmd,
             self.shell_menu_warmup,
+            self.auto_refresh,
+            self.watched_drives,
+            self.global_hotkey,
             sc.toggle_folder_only,
             sc.toggle_match_path,
             sc.toggle_whole_word,
@@ -868,14 +1079,16 @@ idle_compact_secs = {}
             st.burst_ops_per_sec_threshold,
             st.burst_settle_secs,
             st.burst_max_wait_secs,
-            st.enable_disk_busy_defer,
-            st.disk_busy_pct_threshold,
-            st.disk_queue_threshold,
-            st.disk_settle_secs,
+            st.track_size_updates,
+            st.modify_debounce_ms,
             st.enable_frn_coalescing,
             st.cpu_throttle_pct,
             st.cpu_defer_pct,
             st.idle_compact_secs,
+            ex.enable_exclude,
+            ex.exclude_hidden_and_system,
+            ex.exclude_files,
+            ex.include_only_files,
         )
     }
 
@@ -911,6 +1124,10 @@ mod tests {
             filter_indicator: FilterIndicatorStyle::Chip,
             context_menu_mode: ContextMenuMode::Fast,
             shell_menu_warmup: false,
+            global_hotkey: "Ctrl+Alt+Space".into(),
+            auto_refresh: false,
+            watched_drives: "C,D".into(),
+            custom_folders: vec![r"E:\Work".into(), r"F:\Media".into()],
             language: "zh-CN".into(),
             match_case: true,
             whole_word: true,
@@ -922,6 +1139,19 @@ mod tests {
             storage_mode: StorageMode::InMemory,
             quick_select_alt_mode: 36,
             terminal_cmd: "cmd.exe /K cd /d \"{dir}\"".into(),
+            sync_throttle: SyncThrottleConfig {
+                burst_ops_per_sec_threshold: 350,
+                modify_debounce_ms: 1500,
+                track_size_updates: false,
+                ..Default::default()
+            },
+            exclude: ExcludeConfig {
+                enable_exclude: true,
+                exclude_hidden_and_system: true,
+                exclude_files: "*.lnk;*.tmp".into(),
+                exclude_folders: vec![r"C:\Windows\Temp".into(), "node_modules".into()],
+                include_only_files: String::new(),
+            },
             ..Default::default()
         };
         cfg.push_recent_index(Path::new(r"C:\test\a.lthg"));
@@ -934,7 +1164,7 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         // Legacy storage_mode spelling still parses cleanly
-        let legacy_ini = "[General]\nstorage_mode = ssd-mmap\n";
+        let legacy_ini = "[General]\nstorage_mode = ssd-mmap\n[SyncThrottle]\ndisk_busy_pct_threshold = 70\n";
         assert_eq!(AppConfig::from_ini(legacy_ini).storage_mode, StorageMode::SsdMmap);
 
         // Legacy JSON still parses seamlessly when loaded explicitly
@@ -958,5 +1188,10 @@ mod tests {
         assert!(chord_matches("F5", false, false, false, 0x74));
         assert!(chord_matches("Ctrl+Enter", true, false, false, 0x0D));
         assert!(!chord_matches("none", false, true, false, b'R' as u16));
+
+        let win_chord = KeyChord::parse("Ctrl+Win+F12").unwrap();
+        assert!(win_chord.matches_full(true, false, false, true, 0x7B));
+        assert_eq!(win_chord.format(), "Ctrl+Win+F12");
+        assert_eq!(KeyChord::parse("Alt+`").unwrap().format(), "Alt+`");
     }
 }

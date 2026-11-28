@@ -1,9 +1,12 @@
+use std::fs;
 use std::io;
 use std::path::Path;
 
 use hashbrown::HashMap;
 use rayon::prelude::*;
 
+use crate::engine::HybridEngine;
+use crate::filter::CompiledExclude;
 use crate::format::{
     cmp_ascii_ci, encode_delta_u16, pack_trigram, AlignedWriter, FileHeader, BLOCK_SIZE,
     FLAG_IS_DIR, FLAG_NON_ASCII, FLAG_SIZE_OVERFLOW, FLAG_SIZE_UNKNOWN, FORMAT_VERSION,
@@ -135,6 +138,56 @@ pub struct IndexBuilder;
 
 impl IndexBuilder {
     pub fn build(inputs: Vec<RawInputEntry>, out_path: &Path) -> io::Result<BuildSummary> {
+        Self::build_with_filter(inputs, out_path, None)
+    }
+
+    pub fn build_atomic(
+        inputs: Vec<RawInputEntry>,
+        out_path: &Path,
+        filter: Option<&CompiledExclude>,
+    ) -> io::Result<BuildSummary> {
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = out_path.with_extension("lthg.tmp");
+        let bak_path = out_path.with_extension("lthg.bak");
+        let summary = Self::build_with_filter(inputs, &tmp_path, filter)?;
+        HybridEngine::validate_file(&tmp_path)?;
+
+        let had_orig = out_path.exists();
+        if had_orig {
+            let _ = fs::remove_file(&bak_path);
+            fs::rename(out_path, &bak_path)?;
+        }
+        if let Err(e) = fs::rename(&tmp_path, out_path) {
+            if had_orig && bak_path.exists() {
+                let _ = fs::rename(&bak_path, out_path);
+            }
+            return Err(e);
+        }
+        Ok(summary)
+    }
+
+    pub fn build_with_filter(
+        inputs: Vec<RawInputEntry>,
+        out_path: &Path,
+        filter: Option<&CompiledExclude>,
+    ) -> io::Result<BuildSummary> {
+        let filtered: Vec<RawInputEntry> = match filter {
+            Some(flt) if flt.is_active() => inputs
+                .into_iter()
+                .filter(|item| {
+                    let p = item.full_path.trim_end_matches('\\');
+                    let name = p.rsplit('\\').next().unwrap_or(p);
+                    flt.allows_entry(p, name, item.is_dir, false)
+                })
+                .collect(),
+            _ => inputs,
+        };
+        Self::build_inner(filtered, out_path)
+    }
+
+    fn build_inner(inputs: Vec<RawInputEntry>, out_path: &Path) -> io::Result<BuildSummary> {
         let est_dirs = inputs.iter().filter(|e| e.is_dir).count().max(64);
         let mut dirs = DirBuilder::new(est_dirs);
         let mut packed: Vec<PackedMeta> = Vec::with_capacity(inputs.len());

@@ -67,6 +67,12 @@
   "menu.search.focus_filter": "Select F&ilter",
 
   "menu.index.info": "&Index Statistics & Health...",
+  "menu.index.pause_sync": "&Pause Live Auto-Refresh",
+  "menu.index.resume_sync": "&Resume Live Auto-Refresh",
+  "menu.index.rescan_folder": "Re&scan Custom Folder into Live Index...",
+  "menu.index.compact": "&Compact Live Changes Now",
+  "menu.index.rebuild_ntfs": "Force &Rebuild (Fast NTFS MFT - Admin)...",
+  "menu.index.rebuild_scan": "Force Rebuild (&Full Scan with Sizes)...",
   "menu.index.mode.hybrid": "Mode: &Hybrid (RAM+Disk ~12 MiB)",
   "menu.index.mode.inram": "Mode: &In-RAM (Full Memory ~345 MiB)",
 
@@ -83,6 +89,7 @@
   "menu.tools.ctx.full": "&Full Explorer Menu (Recommended)",
   "menu.tools.ctx.fast": "F&ast Menu (<2 ms, Shift=Full)",
   "menu.tools.ctx.warmup": "Background Shell &Warmup on Startup",
+  "menu.tools.global_hotkey": "Global Show/Hide &Hotkey...",
   "menu.tools.edit_config": "&Edit Config (lighthing.ini)",
   "menu.tools.open_cfg_dir": "Open Config &Folder",
 
@@ -122,6 +129,14 @@
   "status.tip.mode_hybrid": "Storage Mode: Hybrid (RAM + Disk mmap, ~12 MiB) — click to switch",
   "status.tip.mode_inram": "Storage Mode: In-RAM (All Names in RAM, ~345 MiB) — click to switch",
   "status.tip.ram": "Process Private RAM: {mib} MiB (click for Index Stats)",
+  "status.sync.live": "Live",
+  "status.sync.cool": "Cool",
+  "status.sync.slow": "Slow",
+  "status.sync.io": "Defer",
+  "status.sync.sync": "Sync",
+  "status.sync.pause": "Pause",
+  "status.sync.off": "Off",
+  "status.tip.sync": "Auto-Refresh: {phase} | {ops} ops/s | Pending: {pending} | Delta: +{added}/-{deleted} (click to Pause/Resume)",
 
   "tray.tip": "Lighthing — Hybrid File Search (Alt+Shift+Space)",
   "tray.show": "Show / Hide Window",
@@ -163,13 +178,31 @@
   "dlg.history.import_msg_title": "Import Run History",
 
   "dlg.shortcuts.title": "Lighthing — Keyboard Shortcuts",
-  "dlg.shortcuts.body": "Navigation & Two-Step Enter:\n  Up / Down           Move highlighted selection\n  Enter               Unselected: select highest Run Count item; Selected: open it\n  Alt+1..9 / Alt+0    Quick-select & open top 1..10 items\n  {open_path} Open folder in Explorer\n  {properties} Properties\n  {open_terminal} Open terminal in directory\n\nClipboard Copy:\n  {copy_file} Copy file(s) (CF_HDROP)\n  {copy_path} Copy full Windows path(s)\n  {copy_name} Copy file name(s)\n  {copy_wsl_path} Copy WSL path(s) (/mnt/...)\n\nFilters & Search Modifiers:\n  {toggle_pinyin} Toggle Chinese Pinyin search\n  {focus_filter} Focus Filter dropdown\n  {toggle_folder_only} Toggle Folder-only search\n  {toggle_match_path} Toggle Match Path\n  {toggle_whole_word} Toggle Match Whole Words\n  {toggle_match_case} Toggle Match Case\n  {toggle_regex} Toggle Regular Expressions\n\nFile, Window & Tools:\n  {new_window} / {export_results}  New Window / Export Results\n  {close_window} / {exit_app}  Close Window / Exit\n  {sort_keys}  Sort Name / Path / Size / Date\n  {run_history} (Ctrl+J)       Run History manager\n  {index_info} (Ctrl+Shift+I)  Index Statistics & Health\n  {open_index} / {focus_search} / {refresh}  Open Index / Search / Refresh\n  Alt+Shift+Space     Global show/hide hotkey\n\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+  "dlg.shortcuts.body": "Navigation & Two-Step Enter:\n  Up / Down           Move highlighted selection\n  Enter               Unselected: select highest Run Count item; Selected: open it\n  Alt+1..9 / Alt+0    Quick-select & open top 1..10 items\n  {open_path} Open folder in Explorer\n  {properties} Properties\n  {open_terminal} Open terminal in directory\n\nClipboard Copy:\n  {copy_file} Copy file(s) (CF_HDROP)\n  {copy_path} Copy full Windows path(s)\n  {copy_name} Copy file name(s)\n  {copy_wsl_path} Copy WSL path(s) (/mnt/...)\n\nFilters & Search Modifiers:\n  {toggle_pinyin} Toggle Chinese Pinyin search\n  {focus_filter} Focus Filter dropdown\n  {toggle_folder_only} Toggle Folder-only search\n  {toggle_match_path} Toggle Match Path\n  {toggle_whole_word} Toggle Match Whole Words\n  {toggle_match_case} Toggle Match Case\n  {toggle_regex} Toggle Regular Expressions\n\nFile, Window & Tools:\n  {new_window} / {export_results}  New Window / Export Results\n  {close_window} / {exit_app}  Close Window / Exit\n  {sort_keys}  Sort Name / Path / Size / Date\n  {run_history} (Ctrl+J)       Run History manager\n  {index_info} (Ctrl+Shift+I)  Index Statistics & Health\n  {open_index} / {focus_search} / {refresh}  Open Index / Search / Refresh\n  {global_hotkey} Global show/hide hotkey (Tools -> Global Hotkey...)\n\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+
+  "dlg.hotkey.title": "Global Show/Hide Hotkey — Lighthing",
+  "dlg.hotkey.prompt": "Press any key combination below (or toggle Ctrl / Alt / Shift / Win checkboxes):",
+  "dlg.hotkey.btn.clear": "Disable",
+  "dlg.hotkey.btn.reset": "Default",
+  "dlg.hotkey.btn.ok": "OK",
+  "dlg.hotkey.btn.cancel": "Cancel",
+  "dlg.hotkey.conflict_title": "Global Hotkey Registration Failed",
+  "dlg.hotkey.conflict_msg": "Could not register global hotkey '{hotkey}' (Win32 error {err}).\nAnother program (e.g. Everything or PowerToys) may already own this hotkey.",
+
+  "dlg.rebuild.confirm_title": "Rebuild Index — Lighthing",
+  "dlg.rebuild.confirm_scan": "Rebuild the index across local drives using parallel Win32 scan (includes exact file sizes)?\n\nThis runs in the background so you can keep searching, then atomically swaps the index.",
+  "dlg.rebuild.done_title": "Index Operation Complete",
+  "dlg.rebuild.done_msg": "{kind} completed:\nEntries: {entries}\nOutput: {path}",
+  "dlg.rebuild.fail_msg": "Index rebuild/compact failed:\n{err}",
+  "dlg.rebuild.busy": "An index compaction or rebuild is already running in the background.",
+  "dlg.rescan.title": "Select Folder to Rescan into Live Index",
+  "dlg.rescan.done_msg": "Rescanned {count} entries from:\n{path}",
 
   "dlg.index_info.title": "Lighthing — Index & Sync Status",
   "dlg.index_info.py_active": "Active ({count} non-ASCII entries, {mib} MiB)",
   "dlg.index_info.py_lazy": "Lazy (0 B until first Pinyin query)",
-  "dlg.index_info.body": "Index File: {path}\nFile Size: {file_mib} MiB (.lthg v1, +0 B for Pinyin)\nStorage Mode: {mode}\nEntries: {entries} ({dirs} folders)\nBlocks: {blocks} (512 entries/block)\nExtensions: {exts}  |  Trigrams: {trigrams}\nRaw Names: {raw_mib} MiB -> Zstd-3: {comp_mib} MiB ({ratio}x)\nPinyin Index: {pinyin}\n\nProcess Private RAM: {priv_mib} MiB\nWorking Set: {ws_mib} MiB\n\nSync & I/O Policy Defaults:\n  Burst Storm Cooldown: {burst_on} (>{burst_ops} ops/s -> wait {burst_sec}s)\n  Disk-Busy Defer: {disk_on} (>{disk_pct}% busy -> wait {disk_sec}s)",
+  "dlg.index_info.body": "Index File: {path}\nFile Size: {file_mib} MiB (.lthg v1, CRC32C {crc_ok}, .bak {bak_ok}{recovered})\nStorage Mode: {mode}\nEntries: {entries} ({dirs} folders)  |  Live Delta: +{ov_add} / -{ov_del}\nBlocks: {blocks} (512 entries/block)  |  Extensions: {exts}  |  Trigrams: {trigrams}\nRaw Names: {raw_mib} MiB -> Zstd-3: {comp_mib} MiB ({ratio}x)\nPinyin Index: {pinyin}\n\nProcess Private RAM: {priv_mib} MiB  |  Working Set: {ws_mib} MiB\n\nLive Auto-Refresh & Telemetry:\n  Status: {sync_phase} ({sync_backend})\n  Watched Roots: {watched_roots}\n  Events: {events} total  |  Coalesced Saved: {coalesced}  |  Struct Rate: {ops_sec}/s  |  Modify Rate: {mod_ops}/s  |  CPU: {cpu_pct}%\n  WAL: {wal_frames} frames ({wal_kb} KiB)\n\nSync & I/O Policy ([SyncThrottle] in lighthing.ini):\n  Burst Cooldown: {burst_on} (>{burst_ops} ops/s -> settle {burst_sec}s, max {burst_max}s)\n  Size/Modify Debounce: {track_sz} ({mod_ms} ms settle)  |  FRN/Path Coalescing: {coal_on}\n  Exclude Rules: {excl_on} ({excl_files})",
 
   "dlg.about.title": "About Lighthing",
-  "dlg.about.body": "Lighthing v0.2.6\n\nUltra-lightweight hybrid NTFS/file search engine in pure Win32 + Rust.\n• Zstd-compressed 512-entry blocks + delta-varint trigram & ext pruning\n• Hybrid (RAM + Disk mmap) & In-RAM modes + lazy non-ASCII Pinyin search\n• Accelerated Explorer IContextMenu + BCP-47 I18N + lighthing.ini config\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini"
+  "dlg.about.body": "Lighthing v0.3.0\n\nUltra-lightweight live NTFS/file search engine in pure Win32 + Rust.\n• Live zero-admin auto-refresh with mutation-rate cooldown & CRC32C WAL\n• Atomic snapshot rebuild & .bak rollback + Exclude rules (*.lnk;~$*)\n• Hybrid (RAM+Disk mmap) & In-RAM modes + configurable Global Hotkey\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini"
 }

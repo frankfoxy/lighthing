@@ -7,9 +7,12 @@ use std::process;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use lighthing_core::{HybridEngine, IndexBuilder, ProcessMem, SearchHit, SearchOptions, SortKey, StorageMode};
+use lighthing_core::{
+    CompiledExclude, ExcludeConfig, HybridEngine, IndexBuilder, ProcessMem, SearchHit,
+    SearchOptions, SortKey, StorageMode,
+};
 use lighthing_ipc::{IpcClient, IpcRequest, IpcResponse, IpcServer, DEFAULT_PIPE_NAME};
-use lighthing_ntfs::{NtfsVolumeEnumerator, VolumeSource, WalkdirSource};
+use lighthing_ntfs::{list_local_volumes, NtfsVolumeEnumerator, WalkdirSource};
 use serde_json::json;
 
 fn usage() {
@@ -17,8 +20,8 @@ fn usage() {
         "lighthing-cli — Hybrid NTFS/File Search CLI, IPC Daemon & MCP Server
 
 Usage:
-  lighthing-cli index --dir <path> --out <file.lthg>
-  lighthing-cli index-ntfs --drives <C,D,...> --out <file.lthg>
+  lighthing-cli index --dir <path> --out <file.lthg> [--exclude <globs>] [--exclude-dirs <dirs>] [--exclude-hidden-system] [--atomic]
+  lighthing-cli index-ntfs --drives <C,D,...|auto> --out <file.lthg> [--exclude <globs>] [--exclude-dirs <dirs>] [--exclude-hidden-system] [--atomic]
   lighthing-cli info --index <file.lthg>
   lighthing-cli serve --index <file.lthg> [--mode mmap|memory]
   lighthing-cli status [--index <file.lthg>] [--json]
@@ -129,6 +132,10 @@ fn main() {
     let mut dirs_only = false;
     let mut min_size: Option<String> = None;
     let mut max_size: Option<String> = None;
+    let mut exclude_globs: Option<String> = None;
+    let mut exclude_dirs: Vec<String> = Vec::new();
+    let mut exclude_hidden_sys = false;
+    let mut atomic_build = false;
     let mut query_parts = Vec::new();
 
     let mut i = 2usize;
@@ -136,6 +143,19 @@ fn main() {
         match args[i].as_str() {
             "--dir" => { i += 1; if i < args.len() { dir = PathBuf::from(&args[i]); } }
             "--drives" => { i += 1; if i < args.len() { drives = args[i].clone(); } }
+            "--exclude" => { i += 1; if i < args.len() { exclude_globs = Some(args[i].clone()); } }
+            "--exclude-dirs" => {
+                i += 1;
+                if i < args.len() {
+                    exclude_dirs = args[i]
+                        .split([';', '|'])
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
+            "--exclude-hidden-system" => exclude_hidden_sys = true,
+            "--atomic" => atomic_build = true,
             "--index" => { i += 1; if i < args.len() { index_path = PathBuf::from(&args[i]); } }
             "--out" => { i += 1; if i < args.len() { out_path = PathBuf::from(&args[i]); } }
             "--mode" => { i += 1; if i < args.len() { mode = parse_mode(&args[i]); mode_explicit = true; } }
@@ -171,14 +191,29 @@ fn main() {
         i += 1;
     }
 
+    let build_exclude = CompiledExclude::from_config(&ExcludeConfig {
+        enable_exclude: exclude_globs.is_some() || !exclude_dirs.is_empty() || exclude_hidden_sys,
+        exclude_hidden_and_system: exclude_hidden_sys,
+        exclude_files: exclude_globs.unwrap_or_default(),
+        exclude_folders: exclude_dirs,
+        include_only_files: String::new(),
+    });
+
     match cmd {
         "index" => {
             let t0 = Instant::now();
-            let entries = WalkdirSource::new(&dir).enumerate().unwrap_or_else(|e| {
-                eprintln!("Enumeration error: {e}");
-                process::exit(1);
-            });
-            let summary = IndexBuilder::build(entries, &out_path).unwrap_or_else(|e| {
+            let entries = WalkdirSource::new(&dir)
+                .enumerate_with_filter(&build_exclude, None, None)
+                .unwrap_or_else(|e| {
+                    eprintln!("Enumeration error: {e}");
+                    process::exit(1);
+                });
+            let summary = if atomic_build {
+                IndexBuilder::build_atomic(entries, &out_path, Some(&build_exclude))
+            } else {
+                IndexBuilder::build_with_filter(entries, &out_path, Some(&build_exclude))
+            }
+            .unwrap_or_else(|e| {
                 eprintln!("Build error: {e}");
                 process::exit(1);
             });
@@ -198,12 +233,23 @@ fn main() {
         }
         "index-ntfs" => {
             let t0 = Instant::now();
+            let drive_list: Vec<char> = if drives.trim().eq_ignore_ascii_case("auto") {
+                list_local_volumes()
+                    .into_iter()
+                    .filter(|v| v.is_fixed && v.is_ntfs)
+                    .map(|v| v.drive)
+                    .collect()
+            } else {
+                drives
+                    .split(',')
+                    .filter_map(|p| p.trim().chars().next())
+                    .collect()
+            };
             let mut all_entries = Vec::new();
-            for part in drives.split(',') {
-                let Some(ch) = part.trim().chars().next() else { continue };
+            for ch in drive_list {
                 let enumerator = NtfsVolumeEnumerator::new(ch);
-                match enumerator.enumerate() {
-                    Ok(mut v) => {
+                match enumerator.enumerate_with_filter(&build_exclude, None) {
+                    Ok((mut v, _)) => {
                         println!("Enumerated {} entries from {}:", v.len(), enumerator.drive());
                         all_entries.append(&mut v);
                     }
@@ -213,7 +259,12 @@ fn main() {
                     }
                 }
             }
-            let summary = IndexBuilder::build(all_entries, &out_path).unwrap_or_else(|e| {
+            let summary = if atomic_build {
+                IndexBuilder::build_atomic(all_entries, &out_path, Some(&build_exclude))
+            } else {
+                IndexBuilder::build_with_filter(all_entries, &out_path, Some(&build_exclude))
+            }
+            .unwrap_or_else(|e| {
                 eprintln!("Build error: {e}");
                 process::exit(1);
             });

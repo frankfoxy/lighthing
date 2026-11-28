@@ -11,19 +11,23 @@ mod theme;
 mod tray;
 mod ui_draw;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use lighthing_core::{
-    HybridEngine, ProcessMem, SearchHit, SearchOptions, SortKey, StorageMode, VirtualBacking,
-    VirtualSearchResult,
+    CompiledExclude, DeltaOverlay, HybridEngine, IndexBuilder, IndexWal, ProcessMem, SearchHit,
+    SearchOptions, SortKey, StorageMode, VirtualBacking, VirtualSearchResult,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
+use lighthing_ntfs::{
+    is_ntfs_admin_available, list_local_volumes, rescan_folder_into_overlay, LiveSyncHandle,
+    NtfsVolumeEnumerator, SyncPhase, WalkdirSource,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SIZE,
     WPARAM,
@@ -35,12 +39,15 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT,
     TRANSPARENT,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetExitCodeProcess, WaitForSingleObject, INFINITE,
+};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
@@ -65,23 +72,26 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
+use windows_sys::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteExW, BROWSEINFOW, SHELLEXECUTEINFOW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallWindowProcW, CheckMenuItem, CheckMenuRadioItem, CreateMenu, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    DrawMenuBar, FindWindowW, GetAncestor, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetMenu, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
-    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA,
-    GWLP_WNDPROC, HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDYES,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
+    AppendMenuW, BringWindowToTop, CallWindowProcW, CheckMenuItem, CheckMenuRadioItem, CreateMenu,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW, DrawMenuBar, FindWindowW, GetAncestor, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
+    ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT,
+    IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO,
+    MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
     WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER,
     WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
@@ -181,6 +191,11 @@ const CMD_SEARCH_FILTER_BASE: usize = 2310; // 2310..2319
 const CMD_INDEX_INFO: usize = 2401;
 const CMD_INDEX_MODE_MMAP: usize = 2402;
 const CMD_INDEX_MODE_MEM: usize = 2403;
+const CMD_INDEX_PAUSE_SYNC: usize = 2404;
+const CMD_INDEX_RESCAN_FOLDER: usize = 2405;
+const CMD_INDEX_COMPACT: usize = 2406;
+const CMD_INDEX_REBUILD_NTFS: usize = 2407;
+const CMD_INDEX_REBUILD_SCAN: usize = 2408;
 
 const CMD_TOOLS_RUN_HISTORY: usize = 2501;
 const CMD_TOOLS_IME_OFF: usize = 2502;
@@ -194,6 +209,7 @@ const CMD_TOOLS_EDIT_CONFIG: usize = 2509;
 const CMD_TOOLS_CTX_FULL: usize = 2510;
 const CMD_TOOLS_CTX_FAST: usize = 2511;
 const CMD_TOOLS_CTX_WARMUP: usize = 2512;
+const CMD_TOOLS_GLOBAL_HOTKEY: usize = 2513;
 
 const CMD_HELP_SHORTCUTS: usize = 2601;
 const CMD_HELP_ABOUT: usize = 2602;
@@ -214,10 +230,17 @@ const CBS_HASSTRINGS: u32 = 0x0200;
 const CB_SETITEMHEIGHT: u32 = 0x0153;
 const BS_OWNERDRAW: u32 = 0x000B;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
 
 const TIMER_DEBOUNCE: usize = 1;
 const TIMER_WARMUP: usize = 2;
+const TIMER_SYNC_REFRESH: usize = 3;
+const TIMER_SYNC_PROGRESS: usize = 4;
 const WM_QUERY_DONE: u32 = WM_APP + 1;
+const WM_INDEX_UPDATED: u32 = WM_APP + 3;
+const WM_REBUILD_DONE: u32 = WM_APP + 4;
 const FAST_PREVIEW_CAP: usize = 128;
 const VIRTUAL_ID_CAP: usize = 250_000;
 
@@ -261,6 +284,7 @@ struct QueryReq {
 
 struct VirtualSnapshot {
     engine: Arc<RwLock<HybridEngine>>,
+    overlay: Arc<RwLock<DeltaOverlay>>,
     result: VirtualSearchResult,
     cache: Vec<Option<(usize, SearchHit)>>,
     disp_buf: Vec<u16>,
@@ -272,9 +296,10 @@ struct VirtualSnapshot {
 }
 
 impl VirtualSnapshot {
-    fn new(engine: Arc<RwLock<HybridEngine>>) -> Self {
+    fn new(engine: Arc<RwLock<HybridEngine>>, overlay: Arc<RwLock<DeltaOverlay>>) -> Self {
         Self {
             engine,
+            overlay,
             result: VirtualSearchResult {
                 backing: VirtualBacking::HitIds(Vec::new()),
                 total_hits: 0,
@@ -300,7 +325,8 @@ impl VirtualSnapshot {
             let eid = self.result.entry_id_at(row)?;
             let hit = {
                 let eng = self.engine.read().unwrap();
-                eng.materialize_entry(eid, None)
+                let ov = self.overlay.read().unwrap();
+                eng.materialize_entry(eid, Some(&ov))
             };
             self.cache[slot] = Some((row, hit));
         }
@@ -312,6 +338,12 @@ impl VirtualSnapshot {
             *slot = None;
         }
     }
+}
+
+struct RebuildOutcome {
+    kind: String,
+    ok: Result<usize, String>,
+    target_path: PathBuf,
 }
 
 struct GuiState {
@@ -343,6 +375,13 @@ struct GuiState {
     i18n: I18n,
     run_history: Arc<Mutex<RunHistory>>,
     engine: Arc<RwLock<HybridEngine>>,
+    overlay: Arc<RwLock<DeltaOverlay>>,
+    wal: Arc<Mutex<IndexWal>>,
+    live_sync: Option<LiveSyncHandle>,
+    rebuild_busy: Arc<AtomicBool>,
+    recovered_from_bak: bool,
+    has_bak: bool,
+    hwnd_slot: Arc<Mutex<isize>>,
     index_path: PathBuf,
     req_tx: Sender<QueryReq>,
     req_gen: Arc<AtomicU64>,
@@ -366,6 +405,8 @@ struct GuiState {
     best_run_hit: Option<RunRecord>,
     manual_selection: bool,
     status_left_text: String,
+    status_sync_phase: SyncPhase,
+    status_sync_label: String,
     status_ram_text: String,
     status_hot_part: Option<usize>,
     status_tracking_mouse: bool,
@@ -462,6 +503,426 @@ impl GuiState {
         };
         set_window_topmost(self.hwnd_main, on_top);
     }
+}
+
+fn sync_phase_label_key(phase: SyncPhase) -> &'static str {
+    match phase {
+        SyncPhase::Live => "status.sync.live",
+        SyncPhase::BurstCooldown => "status.sync.cool",
+        SyncPhase::Throttled => "status.sync.slow",
+        SyncPhase::DiskBusyDefer => "status.sync.io",
+        SyncPhase::Compacting | SyncPhase::Rebuilding => "status.sync.sync",
+        SyncPhase::Paused => "status.sync.pause",
+        SyncPhase::Off => "status.sync.off",
+    }
+}
+
+fn resolve_watch_roots(cfg: &AppConfig) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let spec = cfg.watched_drives.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
+        for v in list_local_volumes() {
+            if v.is_fixed {
+                roots.push(v.root_path);
+            }
+        }
+    } else {
+        for tok in spec.split([',', ';', '|']) {
+            let trimmed = tok.trim();
+            if let Some(ch) = trimmed.chars().next() {
+                if ch.is_ascii_alphabetic() {
+                    let root = PathBuf::from(format!("{}:\\", ch.to_ascii_uppercase()));
+                    if root.is_dir()
+                        && !roots.iter().any(|r| {
+                            r.to_string_lossy()
+                                .eq_ignore_ascii_case(&root.to_string_lossy())
+                        })
+                    {
+                        roots.push(root);
+                    }
+                }
+            }
+        }
+    }
+    for folder in &cfg.custom_folders {
+        let trimmed = folder.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_dir()
+            && !roots.iter().any(|r| {
+                r.to_string_lossy()
+                    .eq_ignore_ascii_case(&p.to_string_lossy())
+            })
+        {
+            roots.push(p);
+        }
+    }
+    roots
+}
+
+fn start_live_sync(
+    cfg: &AppConfig,
+    engine: &Arc<RwLock<HybridEngine>>,
+    overlay: &Arc<RwLock<DeltaOverlay>>,
+    wal: &Arc<Mutex<IndexWal>>,
+    index_path: &Path,
+    hwnd_slot: &Arc<Mutex<isize>>,
+) -> Option<LiveSyncHandle> {
+    if !cfg.auto_refresh {
+        return None;
+    }
+    let roots = resolve_watch_roots(cfg);
+    if roots.is_empty() {
+        return None;
+    }
+    let ignore_dir = index_path.parent().map(Path::to_path_buf);
+    let filter = CompiledExclude::from_config(&cfg.exclude);
+    let policy = cfg.sync_throttle.to_policy();
+    let hwnd_notify = Arc::clone(hwnd_slot);
+    let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let hv = *hwnd_notify.lock().unwrap();
+        if hv != 0 {
+            unsafe {
+                PostMessageW(hv as HWND, WM_INDEX_UPDATED, 0, 0);
+            }
+        }
+    });
+    LiveSyncHandle::start(
+        roots,
+        ignore_dir,
+        Arc::clone(engine),
+        Arc::clone(overlay),
+        Arc::clone(wal),
+        filter,
+        policy,
+        on_change,
+    )
+    .ok()
+}
+
+fn restart_live_sync(st: &mut GuiState) {
+    st.live_sync = None;
+    if !st.smoke_test && st.cfg.auto_refresh {
+        st.live_sync = start_live_sync(
+            &st.cfg,
+            &st.engine,
+            &st.overlay,
+            &st.wal,
+            &st.index_path,
+            &st.hwnd_slot,
+        );
+    }
+}
+
+fn pick_folder_dialog(hwnd: HWND, title: &str) -> Option<PathBuf> {
+    let wt = wide(title);
+    let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
+    bi.hwndOwner = hwnd;
+    bi.lpszTitle = wt.as_ptr();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    unsafe {
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 4096];
+        let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+        CoTaskMemFree(pidl as *const _);
+        if ok == 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let path_str = String::from_utf16_lossy(&buf[..nul]);
+        if path_str.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path_str))
+        }
+    }
+}
+
+fn finish_swap_after_build(
+    engine: &Arc<RwLock<HybridEngine>>,
+    overlay: &Arc<RwLock<DeltaOverlay>>,
+    wal: &Arc<Mutex<IndexWal>>,
+    tmp_path: &Path,
+    target_path: &Path,
+) -> Result<usize, String> {
+    HybridEngine::hot_swap_from_tmp(engine, tmp_path, target_path).map_err(|e| e.to_string())?;
+    let (sig, total) = {
+        let eng = engine.read().unwrap();
+        (eng.snapshot_signature(), eng.total_entries())
+    };
+    overlay.write().unwrap().reset_for_base(total);
+    if let Ok(mut w) = wal.lock() {
+        let _ = w.reset_for_base(sig);
+    }
+    Ok(total)
+}
+
+fn post_rebuild_outcome(
+    hwnd_slot: &Arc<Mutex<isize>>,
+    kind: &str,
+    ok: Result<usize, String>,
+    target_path: PathBuf,
+) {
+    let hv = *hwnd_slot.lock().unwrap();
+    if hv != 0 {
+        let boxed = Box::new(RebuildOutcome {
+            kind: kind.to_string(),
+            ok,
+            target_path,
+        });
+        unsafe {
+            PostMessageW(
+                hv as HWND,
+                WM_REBUILD_DONE,
+                0,
+                Box::into_raw(boxed) as LPARAM,
+            );
+        }
+    }
+}
+
+fn start_compact_job(st: &mut GuiState) {
+    if st.rebuild_busy.swap(true, Ordering::SeqCst) {
+        unsafe {
+            MessageBoxW(
+                st.hwnd_main,
+                wide(st.i18n.t("dlg.rebuild.busy")).as_ptr(),
+                wide(st.i18n.t("dlg.rebuild.confirm_title")).as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        return;
+    }
+    if let Some(live) = &st.live_sync {
+        live.set_busy_phase(Some(SyncPhase::Compacting));
+    }
+    update_status_bar(st);
+
+    let engine = Arc::clone(&st.engine);
+    let overlay = Arc::clone(&st.overlay);
+    let wal = Arc::clone(&st.wal);
+    let target_path = st.index_path.clone();
+    let busy = Arc::clone(&st.rebuild_busy);
+    let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    let kind = st.i18n.t("menu.index.compact").replace('&', "");
+
+    thread::spawn(move || {
+        let res = (|| -> Result<usize, String> {
+            let entries = {
+                let eng = engine.read().unwrap();
+                let ov = overlay.read().unwrap();
+                eng.export_merged_entries(Some(&ov))
+            };
+            let tmp = target_path.with_extension("lthg.tmp");
+            IndexBuilder::build(entries, &tmp).map_err(|e| e.to_string())?;
+            finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
+        })();
+        busy.store(false, Ordering::SeqCst);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path);
+    });
+}
+
+fn start_scan_rebuild_job(st: &mut GuiState) {
+    let ans = unsafe {
+        MessageBoxW(
+            st.hwnd_main,
+            wide(st.i18n.t("dlg.rebuild.confirm_scan")).as_ptr(),
+            wide(st.i18n.t("dlg.rebuild.confirm_title")).as_ptr(),
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    };
+    if ans != IDYES {
+        return;
+    }
+    if st.rebuild_busy.swap(true, Ordering::SeqCst) {
+        unsafe {
+            MessageBoxW(
+                st.hwnd_main,
+                wide(st.i18n.t("dlg.rebuild.busy")).as_ptr(),
+                wide(st.i18n.t("dlg.rebuild.confirm_title")).as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        return;
+    }
+    let counter = if let Some(live) = &st.live_sync {
+        live.set_busy_phase(Some(SyncPhase::Rebuilding));
+        Some(live.rebuild_counter())
+    } else {
+        None
+    };
+    update_status_bar(st);
+
+    let roots = resolve_watch_roots(&st.cfg);
+    let filter = CompiledExclude::from_config(&st.cfg.exclude);
+    let engine = Arc::clone(&st.engine);
+    let overlay = Arc::clone(&st.overlay);
+    let wal = Arc::clone(&st.wal);
+    let target_path = st.index_path.clone();
+    let busy = Arc::clone(&st.rebuild_busy);
+    let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    let kind = st.i18n.t("menu.index.rebuild_scan").replace('&', "");
+
+    thread::spawn(move || {
+        let res = (|| -> Result<usize, String> {
+            let entries = WalkdirSource::enumerate_roots_with_filter(
+                &roots,
+                &filter,
+                counter.as_deref(),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let tmp = target_path.with_extension("lthg.tmp");
+            IndexBuilder::build(entries, &tmp).map_err(|e| e.to_string())?;
+            finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
+        })();
+        busy.store(false, Ordering::SeqCst);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path);
+    });
+}
+
+fn start_ntfs_rebuild_job(st: &mut GuiState) {
+    if st.rebuild_busy.swap(true, Ordering::SeqCst) {
+        unsafe {
+            MessageBoxW(
+                st.hwnd_main,
+                wide(st.i18n.t("dlg.rebuild.busy")).as_ptr(),
+                wide(st.i18n.t("dlg.rebuild.confirm_title")).as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        return;
+    }
+    let counter = if let Some(live) = &st.live_sync {
+        live.set_busy_phase(Some(SyncPhase::Rebuilding));
+        Some(live.rebuild_counter())
+    } else {
+        None
+    };
+    update_status_bar(st);
+
+    let drives_spec = st.cfg.watched_drives.clone();
+    let exclude_cfg = st.cfg.exclude.clone();
+    let filter = CompiledExclude::from_config(&exclude_cfg);
+    let engine = Arc::clone(&st.engine);
+    let overlay = Arc::clone(&st.overlay);
+    let wal = Arc::clone(&st.wal);
+    let target_path = st.index_path.clone();
+    let busy = Arc::clone(&st.rebuild_busy);
+    let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    let hwnd_owner = st.hwnd_main as isize;
+    let kind = st.i18n.t("menu.index.rebuild_ntfs").replace('&', "");
+
+    thread::spawn(move || {
+        let res = (|| -> Result<usize, String> {
+            let tmp = target_path.with_extension("lthg.tmp");
+            if is_ntfs_admin_available() {
+                let mut drive_letters: Vec<char> = Vec::new();
+                if drives_spec.trim().is_empty() || drives_spec.trim().eq_ignore_ascii_case("auto")
+                {
+                    for v in list_local_volumes() {
+                        if v.is_fixed && v.is_ntfs {
+                            drive_letters.push(v.drive);
+                        }
+                    }
+                } else {
+                    for tok in drives_spec.split([',', ';', '|']) {
+                        if let Some(ch) = tok.trim().chars().next() {
+                            if ch.is_ascii_alphabetic() {
+                                drive_letters.push(ch.to_ascii_uppercase());
+                            }
+                        }
+                    }
+                }
+                if drive_letters.is_empty() {
+                    return Err(String::from("No local NTFS drives available."));
+                }
+                let mut all_entries = Vec::new();
+                for ch in drive_letters {
+                    let en = NtfsVolumeEnumerator::new(ch);
+                    let (mut list, _) = en
+                        .enumerate_with_filter(&filter, counter.as_deref())
+                        .map_err(|e| format!("{ch}: {e}"))?;
+                    all_entries.append(&mut list);
+                }
+                IndexBuilder::build(all_entries, &tmp).map_err(|e| e.to_string())?;
+                finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
+            } else {
+                let cli_exe = std::env::current_exe()
+                    .ok()
+                    .map(|p| p.with_file_name("lighthing-cli.exe"))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| PathBuf::from("lighthing-cli.exe"));
+                let drives_arg = if drives_spec.trim().is_empty() {
+                    "auto"
+                } else {
+                    drives_spec.trim()
+                };
+                let mut args = format!(
+                    "index-ntfs --drives \"{}\" --out \"{}\"",
+                    drives_arg,
+                    tmp.display()
+                );
+                if exclude_cfg.enable_exclude && !exclude_cfg.exclude_files.trim().is_empty() {
+                    args.push_str(&format!(
+                        " --exclude \"{}\"",
+                        exclude_cfg.exclude_files.replace('"', "")
+                    ));
+                }
+                if exclude_cfg.enable_exclude && exclude_cfg.exclude_hidden_and_system {
+                    args.push_str(" --exclude-hidden-system");
+                }
+                if exclude_cfg.enable_exclude {
+                    for dir in &exclude_cfg.exclude_folders {
+                        let clean = dir.trim().replace('"', "");
+                        if !clean.is_empty() {
+                            args.push_str(&format!(" --exclude-dirs \"{clean}\""));
+                        }
+                    }
+                }
+
+                let verb_w = wide("runas");
+                let file_w = wide(&cli_exe.to_string_lossy());
+                let params_w = wide(&args);
+                let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+                sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+                sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+                sei.hwnd = hwnd_owner as HWND;
+                sei.lpVerb = verb_w.as_ptr();
+                sei.lpFile = file_w.as_ptr();
+                sei.lpParameters = params_w.as_ptr();
+                sei.nShow = SW_HIDE;
+
+                let launched = unsafe { ShellExecuteExW(&mut sei) != 0 };
+                if !launched {
+                    return Err(format!(
+                        "UAC elevation cancelled or failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if sei.hProcess.is_null() {
+                    return Err(String::from("Elevated process handle was null."));
+                }
+                let mut exit_code = 1u32;
+                unsafe {
+                    WaitForSingleObject(sei.hProcess, INFINITE);
+                    let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+                    CloseHandle(sei.hProcess);
+                }
+                if exit_code != 0 || !tmp.is_file() {
+                    return Err(format!("lighthing-cli index-ntfs exited with code {exit_code}"));
+                }
+                finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
+            }
+        })();
+        busy.store(false, Ordering::SeqCst);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path);
+    });
 }
 
 fn format_size(sz: Option<u64>, is_dir: bool) -> String {
@@ -753,6 +1214,34 @@ fn update_status_bar(st: &mut GuiState) {
         (format!("{timing}{sel_info}"), ram, mib)
     };
 
+    let (sync_phase, sync_ops, sync_pending, ov_added, ov_deleted) = {
+        let ov = st.overlay.read().unwrap();
+        let added = ov.live_added_count();
+        let deleted = ov.deleted_count();
+        drop(ov);
+        if st.rebuild_busy.load(Ordering::Relaxed) {
+            let phase = st
+                .live_sync
+                .as_ref()
+                .map_or(SyncPhase::Rebuilding, |s| s.snapshot().phase);
+            (phase, 0, 0, added, deleted)
+        } else if !st.cfg.auto_refresh {
+            (SyncPhase::Off, 0, 0, added, deleted)
+        } else if let Some(live) = &st.live_sync {
+            let snap = live.snapshot();
+            (
+                snap.phase,
+                snap.ops_per_sec,
+                snap.pending_struct + snap.pending_modify,
+                added,
+                deleted,
+            )
+        } else {
+            (SyncPhase::Off, 0, 0, added, deleted)
+        }
+    };
+    st.status_sync_phase = sync_phase;
+    st.status_sync_label = st.i18n.t(sync_phase_label_key(sync_phase)).to_string();
     st.status_left_text = left_text;
     st.status_ram_text = ram_text;
 
@@ -770,6 +1259,16 @@ fn update_status_bar(st: &mut GuiState) {
         } else {
             st.i18n.t("status.tip.mode_hybrid").to_string()
         },
+        st.i18n.tf(
+            "status.tip.sync",
+            &[
+                ("phase", &st.status_sync_label),
+                ("ops", &sync_ops.to_string()),
+                ("pending", &sync_pending.to_string()),
+                ("added", &ov_added.to_string()),
+                ("deleted", &ov_deleted.to_string()),
+            ],
+        ),
         st.i18n.tf("status.tip.ram", &[("mib", &priv_mib_str)]),
     ];
 
@@ -912,7 +1411,7 @@ fn menu_label(base: &str, key: &str) -> String {
     }
 }
 
-fn build_main_menu(cfg: &AppConfig, i18n: &I18n) -> HMENU {
+fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
     let sc = &cfg.shortcuts;
     let t = |k: &'static str| i18n.t(k);
     unsafe {
@@ -1024,6 +1523,18 @@ fn build_main_menu(cfg: &AppConfig, i18n: &I18n) -> HMENU {
         let m_index = CreatePopupMenu();
         AppendMenuW(m_index, MF_STRING, CMD_INDEX_INFO, wide(&menu_label(t("menu.index.info"), &sc.index_info)).as_ptr());
         AppendMenuW(m_index, MF_SEPARATOR, 0, null());
+        let pause_lbl = if sync_paused {
+            t("menu.index.resume_sync")
+        } else {
+            t("menu.index.pause_sync")
+        };
+        AppendMenuW(m_index, MF_STRING, CMD_INDEX_PAUSE_SYNC, wide(pause_lbl).as_ptr());
+        AppendMenuW(m_index, MF_STRING, CMD_INDEX_RESCAN_FOLDER, wide(t("menu.index.rescan_folder")).as_ptr());
+        AppendMenuW(m_index, MF_STRING, CMD_INDEX_COMPACT, wide(t("menu.index.compact")).as_ptr());
+        AppendMenuW(m_index, MF_SEPARATOR, 0, null());
+        AppendMenuW(m_index, MF_STRING, CMD_INDEX_REBUILD_NTFS, wide(t("menu.index.rebuild_ntfs")).as_ptr());
+        AppendMenuW(m_index, MF_STRING, CMD_INDEX_REBUILD_SCAN, wide(t("menu.index.rebuild_scan")).as_ptr());
+        AppendMenuW(m_index, MF_SEPARATOR, 0, null());
         AppendMenuW(m_index, MF_STRING, CMD_INDEX_MODE_MMAP, wide(t("menu.index.mode.hybrid")).as_ptr());
         AppendMenuW(m_index, MF_STRING, CMD_INDEX_MODE_MEM, wide(t("menu.index.mode.inram")).as_ptr());
         AppendMenuW(menu, MF_POPUP, m_index as usize, wide(t("menu.index")).as_ptr());
@@ -1050,6 +1561,12 @@ fn build_main_menu(cfg: &AppConfig, i18n: &I18n) -> HMENU {
         AppendMenuW(m_ctx, MF_STRING, CMD_TOOLS_CTX_WARMUP, wide(t("menu.tools.ctx.warmup")).as_ptr());
         AppendMenuW(m_tools, MF_POPUP, m_ctx as usize, wide(t("menu.tools.ctx_mode")).as_ptr());
         AppendMenuW(m_tools, MF_SEPARATOR, 0, null());
+        AppendMenuW(
+            m_tools,
+            MF_STRING,
+            CMD_TOOLS_GLOBAL_HOTKEY,
+            wide(&menu_label(t("menu.tools.global_hotkey"), &cfg.global_hotkey)).as_ptr(),
+        );
         AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_EDIT_CONFIG, wide(t("menu.tools.edit_config")).as_ptr());
         AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_OPEN_CFG_DIR, wide(t("menu.tools.open_cfg_dir")).as_ptr());
         AppendMenuW(menu, MF_POPUP, m_tools as usize, wide(t("menu.tools")).as_ptr());
@@ -1065,7 +1582,12 @@ fn build_main_menu(cfg: &AppConfig, i18n: &I18n) -> HMENU {
 
 fn rebuild_and_apply_menu(st: &mut GuiState) {
     let old = st.hmenu_main;
-    st.hmenu_main = build_main_menu(&st.cfg, &st.i18n);
+    let paused = st
+        .live_sync
+        .as_ref()
+        .is_some_and(|l| l.is_paused())
+        || !st.cfg.auto_refresh;
+    st.hmenu_main = build_main_menu(&st.cfg, paused, &st.i18n);
     unsafe {
         if st.cfg.show_menu_bar {
             SetMenu(st.hwnd_main, st.hmenu_main);
@@ -1685,12 +2207,25 @@ fn select_list_row_relative(st: &mut GuiState, delta: isize) {
 }
 
 fn open_index_at_path(st: &mut GuiState, p: PathBuf) {
-    match HybridEngine::open(&p, st.mode) {
-        Ok(new_eng) => {
+    match HybridEngine::open_with_fallback(&p, st.mode) {
+        Ok((new_eng, recovered)) => {
+            let wal_path = IndexWal::default_wal_path_for(&p);
+            let total = new_eng.total_entries();
+            let filter = CompiledExclude::from_config(&st.cfg.exclude);
+            let mut new_ov = DeltaOverlay::new(total);
+            if let Ok((new_wal, _)) =
+                IndexWal::open_and_replay(&wal_path, &new_eng, &mut new_ov, &filter)
+            {
+                *st.wal.lock().unwrap() = new_wal;
+            }
             *st.engine.write().unwrap() = new_eng;
+            *st.overlay.write().unwrap() = new_ov;
+            st.recovered_from_bak = recovered;
+            st.has_bak = p.with_extension("lthg.bak").is_file();
             st.cfg.push_recent_index(&p);
             st.index_path = p;
             st.save_config();
+            restart_live_sync(st);
             rebuild_and_apply_menu(st);
             trigger_query(st);
             update_status_bar(st);
@@ -2124,9 +2659,89 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             }
         },
         CMD_INDEX_INFO => {
+            let sync_snap = st.live_sync.as_ref().map(|l| l.snapshot());
+            let (wal_frames, wal_bytes) = {
+                let w = st.wal.lock().unwrap();
+                (w.frames_written(), w.file_bytes())
+            };
             let eng = st.engine.read().unwrap();
-            dialogs::show_index_info_dialog(st.hwnd_main, &eng, &st.index_path, &st.cfg, &st.i18n);
+            let ov = st.overlay.read().unwrap();
+            dialogs::show_index_info_dialog(
+                st.hwnd_main,
+                &eng,
+                &ov,
+                sync_snap.as_ref(),
+                wal_frames,
+                wal_bytes,
+                st.has_bak,
+                st.recovered_from_bak,
+                &st.index_path,
+                &st.cfg,
+                &st.i18n,
+            );
         }
+        CMD_INDEX_PAUSE_SYNC => {
+            if let Some(live) = &st.live_sync {
+                if live.is_paused() {
+                    live.resume();
+                } else {
+                    live.pause();
+                }
+            } else {
+                st.cfg.auto_refresh = !st.cfg.auto_refresh;
+                st.save_config();
+                restart_live_sync(st);
+            }
+            rebuild_and_apply_menu(st);
+            update_status_bar(st);
+        }
+        CMD_INDEX_RESCAN_FOLDER => {
+            if let Some(folder) = pick_folder_dialog(st.hwnd_main, st.i18n.t("dlg.rescan.title")) {
+                let filter = CompiledExclude::from_config(&st.cfg.exclude);
+                let eng = st.engine.read().unwrap();
+                match rescan_folder_into_overlay(&folder, &eng, &st.overlay, &st.wal, &filter) {
+                    Ok(cnt) => {
+                        drop(eng);
+                        if !st.cfg
+                            .custom_folders
+                            .iter()
+                            .any(|f| f.eq_ignore_ascii_case(&folder.to_string_lossy()))
+                        {
+                            st.cfg
+                                .custom_folders
+                                .push(folder.to_string_lossy().into_owned());
+                            st.save_config();
+                            restart_live_sync(st);
+                        }
+                        trigger_query(st);
+                        let msg = st.i18n.tf(
+                            "dlg.rescan.done_msg",
+                            &[
+                                ("count", &cnt.to_string()),
+                                ("path", &folder.display().to_string()),
+                            ],
+                        );
+                        unsafe {
+                            MessageBoxW(
+                                st.hwnd_main,
+                                wide(&msg).as_ptr(),
+                                wide(st.i18n.t("dlg.rebuild.done_title")).as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let msg = st
+                            .i18n
+                            .tf("dlg.rebuild.fail_msg", &[("err", &e.to_string())]);
+                        show_error_box(st.i18n.t("dlg.rebuild.done_title"), &msg);
+                    }
+                }
+            }
+        }
+        CMD_INDEX_COMPACT => start_compact_job(st),
+        CMD_INDEX_REBUILD_NTFS => start_ntfs_rebuild_job(st),
+        CMD_INDEX_REBUILD_SCAN => start_scan_rebuild_job(st),
         CMD_INDEX_MODE_MMAP => {
             st.mode = StorageMode::SsdMmap;
             st.cfg.storage_mode = st.mode;
@@ -2194,6 +2809,48 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             st.cfg.shell_menu_warmup = !st.cfg.shell_menu_warmup;
             st.save_config();
             sync_menu_checks(st);
+        }
+        CMD_TOOLS_GLOBAL_HOTKEY => {
+            if let Some(t) = st.tray.as_mut() {
+                t.suspend_hotkey();
+            }
+            let picked = dialogs::show_global_hotkey_dialog(
+                st.hwnd_main,
+                &st.cfg.global_hotkey,
+                st.dark,
+                &st.i18n,
+            );
+            if let Some(new_hk) = picked {
+                let old_hk = st.cfg.global_hotkey.clone();
+                st.cfg.global_hotkey = new_hk;
+                let reg_res = if let Some(t) = st.tray.as_mut() {
+                    t.update_hotkey(&st.cfg.global_hotkey)
+                } else {
+                    Ok(false)
+                };
+                match reg_res {
+                    Ok(_) => {
+                        st.save_config();
+                        rebuild_and_apply_menu(st);
+                    }
+                    Err(err_code) => {
+                        let msg = st.i18n.tf(
+                            "dlg.hotkey.conflict_msg",
+                            &[
+                                ("hotkey", &st.cfg.global_hotkey),
+                                ("err", &err_code.to_string()),
+                            ],
+                        );
+                        show_error_box(st.i18n.t("dlg.hotkey.conflict_title"), &msg);
+                        st.cfg.global_hotkey = old_hk;
+                        if let Some(t) = st.tray.as_mut() {
+                            let _ = t.update_hotkey(&st.cfg.global_hotkey);
+                        }
+                    }
+                }
+            } else if let Some(t) = st.tray.as_mut() {
+                let _ = t.update_hotkey(&st.cfg.global_hotkey);
+            }
         }
         CMD_TOOLS_EDIT_CONFIG => {
             let ini = AppConfig::ini_path();
@@ -2567,6 +3224,8 @@ unsafe extern "system" fn status_bar_wnd_proc(
                 font_pinyin: st.font_pinyin,
                 app_icon: st.status_icon,
                 left_text: &st.status_left_text,
+                sync_phase: st.status_sync_phase,
+                sync_label: &st.status_sync_label,
                 ram_text: &st.status_ram_text,
                 match_case: st.match_case,
                 whole_word: st.whole_word,
@@ -2667,7 +3326,8 @@ unsafe extern "system" fn status_bar_wnd_proc(
                         };
                         handle_command(st, next_cmd);
                     }
-                    8 => handle_command(st, CMD_INDEX_INFO),
+                    8 => handle_command(st, CMD_INDEX_PAUSE_SYNC),
+                    9 => handle_command(st, CMD_INDEX_INFO),
                     _ => {}
                 }
             }
@@ -2738,7 +3398,12 @@ unsafe extern "system" fn wnd_proc(
             apply_window_dark_mode(hwnd, st.dark);
             let hinst = cs.hInstance;
 
-            st.hmenu_main = build_main_menu(&st.cfg, &st.i18n);
+            let sync_paused = st
+                .live_sync
+                .as_ref()
+                .is_some_and(|l| l.is_paused())
+                || !st.cfg.auto_refresh;
+            st.hmenu_main = build_main_menu(&st.cfg, sync_paused, &st.i18n);
             if st.cfg.show_menu_bar {
                 SetMenu(hwnd, st.hmenu_main);
             }
@@ -2931,7 +3596,7 @@ unsafe extern "system" fn wnd_proc(
             if !st.hwnd_status_tip.is_null() {
                 apply_control_theme(st.hwnd_status_tip, st.dark);
                 let mut empty = wide("");
-                for idx in 1usize..=8 {
+                for idx in 1usize..=9 {
                     let mut ti: TTTOOLINFOW = std::mem::zeroed();
                     ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
                     ti.uFlags = TTF_SUBCLASS;
@@ -2950,10 +3615,11 @@ unsafe extern "system" fn wnd_proc(
             st.status_left_text = st.i18n.t("status.initializing").to_string();
 
             if !st.smoke_test {
-                st.tray = Some(TrayHandle::init(hwnd, true));
+                st.tray = Some(TrayHandle::init(hwnd, &st.cfg.global_hotkey));
                 if st.cfg.shell_menu_warmup {
                     SetTimer(hwnd, TIMER_WARMUP, 1500, None);
                 }
+                SetTimer(hwnd, TIMER_SYNC_PROGRESS, 800, None);
             }
 
             layout_children(st);
@@ -3077,6 +3743,66 @@ unsafe extern "system" fn wnd_proc(
                 } else if wparam == TIMER_WARMUP {
                     KillTimer(hwnd, TIMER_WARMUP);
                     spawn_shell_warmup(AppConfig::ini_path());
+                } else if wparam == TIMER_SYNC_REFRESH {
+                    KillTimer(hwnd, TIMER_SYNC_REFRESH);
+                    let st = &mut *ptr;
+                    trigger_query(st);
+                    update_status_bar(st);
+                } else if wparam == TIMER_SYNC_PROGRESS {
+                    let st = &mut *ptr;
+                    if IsWindowVisible(hwnd) != 0 {
+                        update_status_bar(st);
+                    }
+                }
+            }
+            0
+        }
+        WM_INDEX_UPDATED => {
+            if !ptr.is_null() {
+                SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
+            }
+            0
+        }
+        WM_REBUILD_DONE => {
+            if lparam != 0 {
+                let outcome = Box::from_raw(lparam as *mut RebuildOutcome);
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if let Some(live) = &st.live_sync {
+                        live.set_busy_phase(None);
+                    }
+                    st.has_bak = st.index_path.with_extension("lthg.bak").is_file();
+                    st.recovered_from_bak = false;
+                    {
+                        st.snap.lock().unwrap().clear_cache();
+                    }
+                    rebuild_and_apply_menu(st);
+                    trigger_query(st);
+                    update_status_bar(st);
+                    if !st.smoke_test {
+                        match outcome.ok {
+                            Ok(entries) => {
+                                let msg = st.i18n.tf(
+                                    "dlg.rebuild.done_msg",
+                                    &[
+                                        ("kind", &outcome.kind),
+                                        ("entries", &entries.to_string()),
+                                        ("path", &outcome.target_path.display().to_string()),
+                                    ],
+                                );
+                                MessageBoxW(
+                                    hwnd,
+                                    wide(&msg).as_ptr(),
+                                    wide(st.i18n.t("dlg.rebuild.done_title")).as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            Err(err) => {
+                                let msg = st.i18n.tf("dlg.rebuild.fail_msg", &[("err", &err)]);
+                                show_error_box(st.i18n.t("dlg.rebuild.done_title"), &msg);
+                            }
+                        }
+                    }
                 }
             }
             0
@@ -3084,10 +3810,12 @@ unsafe extern "system" fn wnd_proc(
         WM_HOTKEY => {
             if !ptr.is_null() && wparam as i32 == HOTKEY_TOGGLE_ID {
                 let st = &*ptr;
-                if IsWindowVisible(hwnd) != 0 {
+                let fg_root = GetAncestor(GetForegroundWindow(), GA_ROOT);
+                if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && fg_root == hwnd {
                     ShowWindow(hwnd, SW_HIDE);
                 } else {
                     activate_window(hwnd);
+                    BringWindowToTop(hwnd);
                     focus_search_select_all(st);
                 }
             }
@@ -3341,6 +4069,12 @@ unsafe extern "system" fn wnd_proc(
             release_shell_cache();
             if !ptr.is_null() {
                 let st = &mut *ptr;
+                *st.hwnd_slot.lock().unwrap() = 0;
+                let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
+                let _ = KillTimer(hwnd, TIMER_WARMUP);
+                let _ = KillTimer(hwnd, TIMER_SYNC_REFRESH);
+                let _ = KillTimer(hwnd, TIMER_SYNC_PROGRESS);
+                st.live_sync = None;
                 st.tray = None;
                 if !st.status_icon.is_null() {
                     let _ = DestroyIcon(st.status_icon);
@@ -3600,33 +4334,52 @@ fn main() {
         }
     };
 
-    let engine = HybridEngine::open(&index_path, mode).unwrap_or_else(|e| {
-        if smoke_test {
-            eprintln!("Failed to open {}: {e}", index_path.display());
-        } else {
-            show_error_box(
-                i18n.t("dlg.open_index.fail_title"),
-                &i18n.tf(
-                    "dlg.open_index.fail_msg",
-                    &[
-                        ("path", &index_path.display().to_string()),
-                        ("err", &e.to_string()),
-                    ],
-                ),
-            );
-        }
-        process::exit(1);
-    });
+    let (engine, recovered_from_bak) =
+        HybridEngine::open_with_fallback(&index_path, mode).unwrap_or_else(|e| {
+            if smoke_test {
+                eprintln!("Failed to open {}: {e}", index_path.display());
+            } else {
+                show_error_box(
+                    i18n.t("dlg.open_index.fail_title"),
+                    &i18n.tf(
+                        "dlg.open_index.fail_msg",
+                        &[
+                            ("path", &index_path.display().to_string()),
+                            ("err", &e.to_string()),
+                        ],
+                    ),
+                );
+            }
+            process::exit(1);
+        });
+    let has_bak = index_path.with_extension("lthg.bak").is_file();
     if !smoke_test {
         cfg.push_recent_index(&index_path);
         cfg.save();
     }
+    let mut overlay = DeltaOverlay::new(engine.total_entries());
+    let wal_path = IndexWal::default_wal_path_for(&index_path);
+    let init_filter = CompiledExclude::from_config(&cfg.exclude);
+    let (wal, _) = IndexWal::open_and_replay(&wal_path, &engine, &mut overlay, &init_filter)
+        .or_else(|_| {
+            let fb = std::env::temp_dir().join("lighthing_fallback.wal");
+            IndexWal::open_and_replay(&fb, &engine, &mut overlay, &init_filter)
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("WAL init failed: {e}");
+            process::exit(1);
+        });
+
     let shared_engine = Arc::new(RwLock::new(engine));
+    let shared_overlay = Arc::new(RwLock::new(overlay));
+    let shared_wal = Arc::new(Mutex::new(wal));
+    let rebuild_busy = Arc::new(AtomicBool::new(false));
 
     let mut ipc_server = if enable_ipc && !smoke_test {
-        IpcServer::start(
+        IpcServer::start_with_overlay(
             DEFAULT_PIPE_NAME,
             Arc::clone(&shared_engine),
+            Some(Arc::clone(&shared_overlay)),
             index_path.to_string_lossy().into_owned(),
         )
         .ok()
@@ -3645,9 +4398,13 @@ fn main() {
     let (req_tx, req_rx) = mpsc::channel::<QueryReq>();
     let req_gen = Arc::new(AtomicU64::new(0));
     let req_gen_bg = Arc::clone(&req_gen);
-    let snap = Arc::new(Mutex::new(VirtualSnapshot::new(Arc::clone(&shared_engine))));
+    let snap = Arc::new(Mutex::new(VirtualSnapshot::new(
+        Arc::clone(&shared_engine),
+        Arc::clone(&shared_overlay),
+    )));
     let snap_bg = Arc::clone(&snap);
     let eng_bg = Arc::clone(&shared_engine);
+    let ov_bg = Arc::clone(&shared_overlay);
     let hwnd_slot = Arc::new(Mutex::new(0isize));
     let hwnd_bg = Arc::clone(&hwnd_slot);
 
@@ -3671,8 +4428,11 @@ fn main() {
 
             let (res1, mode_label, total_items) = {
                 let eng = eng_bg.read().unwrap();
+                let ov = ov_bg.read().unwrap();
+                let has_delta = ov.has_live_added() || ov.tombstones.iter().any(|&w| w != 0);
+                let ov_ref = if has_delta { Some(&*ov) } else { None };
                 (
-                    eng.search_virtual(&req.opts, FAST_PREVIEW_CAP, None),
+                    eng.search_virtual(&req.opts, FAST_PREVIEW_CAP, ov_ref),
                     eng.mode().label(),
                     eng.total_entries(),
                 )
@@ -3707,7 +4467,10 @@ fn main() {
                 }
                 let res2 = {
                     let eng = eng_bg.read().unwrap();
-                    eng.search_virtual(&req.opts, VIRTUAL_ID_CAP, None)
+                    let ov = ov_bg.read().unwrap();
+                    let has_delta = ov.has_live_added() || ov.tombstones.iter().any(|&w| w != 0);
+                    let ov_ref = if has_delta { Some(&*ov) } else { None };
+                    eng.search_virtual(&req.opts, VIRTUAL_ID_CAP, ov_ref)
                 };
                 if req.gen != req_gen_bg.load(Ordering::Acquire) {
                     continue;
@@ -3734,6 +4497,26 @@ fn main() {
             }
         }
     });
+
+    let live_sync = if !smoke_test {
+        start_live_sync(
+            &cfg,
+            &shared_engine,
+            &shared_overlay,
+            &shared_wal,
+            &index_path,
+            &hwnd_slot,
+        )
+    } else {
+        None
+    };
+
+    let init_sync_phase = if smoke_test || !cfg.auto_refresh || live_sync.is_none() {
+        SyncPhase::Off
+    } else {
+        SyncPhase::Live
+    };
+    let init_sync_label = i18n.t(sync_phase_label_key(init_sync_phase)).to_string();
 
     let dark = match cfg.theme {
         ThemeMode::System => is_system_dark_mode(),
@@ -3790,6 +4573,13 @@ fn main() {
         i18n,
         run_history,
         engine: shared_engine,
+        overlay: shared_overlay,
+        wal: shared_wal,
+        live_sync,
+        rebuild_busy,
+        recovered_from_bak,
+        has_bak,
+        hwnd_slot: Arc::clone(&hwnd_slot),
         index_path,
         req_tx,
         req_gen,
@@ -3813,6 +4603,8 @@ fn main() {
         best_run_hit: None,
         manual_selection: false,
         status_left_text: init_left,
+        status_sync_phase: init_sync_phase,
+        status_sync_label: init_sync_label,
         status_ram_text: String::from("RAM 0.0M"),
         status_hot_part: None,
         status_tracking_mouse: false,

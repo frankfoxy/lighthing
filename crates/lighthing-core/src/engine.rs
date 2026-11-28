@@ -1,26 +1,28 @@
 use std::collections::BinaryHeap;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::builder::RawInputEntry;
 use crate::format::{
-    cmp_ascii_ci, decode_delta_u16, intersect_sorted_u16, read_u16_slice_copy,
+    cmp_ascii_ci, crc32c, decode_delta_u16, intersect_sorted_u16, read_u16_slice_copy,
     read_u32_slice_copy, read_u64_slice_copy, union_sorted_u16, AlignedBuf, DirTable, DirectHandle,
     ExtTable, FileHeader, MmapFile, BLOCK_SIZE, FLAG_IS_DIR, FLAG_NON_ASCII, FLAG_SIZE_OVERFLOW,
-    FLAG_SIZE_UNKNOWN, LTHG_MAGIC, PARENT_MASK,
+    FLAG_SIZE_UNKNOWN, PARENT_MASK,
 };
 use crate::overlay::DeltaOverlay;
 use crate::pinyin::{letter_mask_of_name, PinyinIndex};
 use crate::query::{
     as_single_ext_query, as_single_text_query, build_trigram_plan, compile_expr_with_opts,
     eval_entry_with_dir, expr_needs_dir_table, expr_needs_name_bytes, expr_required_pinyin_mask,
-    expr_uses_pinyin, parse_query_with_opts, scan_block_substr, CompiledExpr, CompiledPred,
-    SearchOptions, SortKey, TrigramPlan,
+    expr_uses_pinyin, parse_query_with_opts, scan_block_substr, CompiledExpr, CompiledPathMatcher,
+    CompiledPred, SearchOptions, SortKey, TrigramPlan,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,21 +219,37 @@ pub struct HybridEngine {
 }
 
 impl HybridEngine {
+    pub fn validate_file(path: &Path) -> io::Result<FileHeader> {
+        let mmap = MmapFile::open(path)?;
+        let header = FileHeader::from_bytes(mmap.as_bytes())?;
+        header.validate(mmap.file_len())?;
+        Ok(header)
+    }
+
+    pub fn open_with_fallback(path: &Path, mode: StorageMode) -> io::Result<(Self, bool)> {
+        match Self::open(path, mode) {
+            Ok(eng) => Ok((eng, false)),
+            Err(primary_err) => {
+                let bak = path.with_extension("lthg.bak");
+                if bak.is_file() && Self::open(&bak, mode).is_ok() {
+                    let _ = fs::copy(&bak, path);
+                    return Self::open(path, mode).map(|e| (e, true));
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
     pub fn open(path: &Path, mode: StorageMode) -> io::Result<Self> {
         let mmap = MmapFile::open(path)?;
         let header = FileHeader::from_bytes(mmap.as_bytes())?;
-        if header.magic() != LTHG_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid .lthg magic header",
-            ));
-        }
+        header.validate(mmap.file_len())?;
         let e = header.num_exts();
         let b = header.num_blocks();
         let nt = header.num_trigrams();
 
         let exts = ExtTable {
-            offsets: read_u32_slice_copy(mmap.slice_bytes(header.ext_offsets_off(), (e + 2) * 4)),
+            offsets: read_u32_slice_copy(mmap.slice_bytes(header.ext_offsets_off(), (e + 1) * 4)),
             bytes: mmap
                 .slice_bytes(header.ext_bytes_off(), header.ext_bytes_len())
                 .to_vec(),
@@ -303,6 +321,182 @@ impl HybridEngine {
 
     pub fn total_entries(&self) -> usize {
         self.header.num_entries()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn snapshot_signature(&self) -> u64 {
+        if self.header.header_crc32c() != 0 {
+            self.header.build_unix_sec()
+                ^ ((self.header.header_crc32c() as u64) << 32)
+                ^ (self.header.num_entries() as u64)
+        } else {
+            let bytes = self.mmap.as_bytes();
+            let prefix = &bytes[..bytes.len().min(320)];
+            ((crc32c(prefix) as u64) << 32) ^ (self.header.num_entries() as u64)
+        }
+    }
+
+    pub fn find_ext_id(&self, name: &str) -> u16 {
+        let b = name.as_bytes();
+        let Some(dot) = b.iter().rposition(|&c| c == b'.') else {
+            return 0;
+        };
+        if dot == 0 || dot + 1 >= b.len() || b.len() - dot - 1 > 24 {
+            return 0;
+        }
+        let ext = name[dot + 1..].to_ascii_lowercase();
+        self.exts.find_id(&ext).unwrap_or(0)
+    }
+
+    /// Streams all non-deleted base entries plus live `DeltaOverlay` entries into `RawInputEntry`
+    /// records for zero-admin background snapshot compaction.
+    pub fn export_merged_entries(&self, overlay: Option<&DeltaOverlay>) -> Vec<RawInputEntry> {
+        let n = self.header.num_entries();
+        let nb = self.header.num_blocks();
+        let paf = self.paf_slice();
+        let mtimes = self.mtime_sec_slice();
+        let (dp, dno, dnb) = self.dir_slices();
+
+        let dir_paths: Vec<String> = (0..dp.len())
+            .into_par_iter()
+            .map(|d| {
+                let mut s = String::with_capacity(128);
+                let mut stack = [0u32; 256];
+                let mut depth = 0usize;
+                let mut cur = d as u32;
+                while (cur as usize) < dp.len() && depth < stack.len() {
+                    stack[depth] = cur;
+                    depth += 1;
+                    let p = dp[cur as usize];
+                    if p == u32::MAX || p == cur {
+                        break;
+                    }
+                    cur = p;
+                }
+                for idx in (0..depth).rev() {
+                    if !s.is_empty() {
+                        s.push('\\');
+                    }
+                    let di = stack[idx] as usize;
+                    let a = dno[di] as usize;
+                    let b = dno[di + 1] as usize;
+                    s.push_str(&String::from_utf8_lossy(&dnb[a..b]));
+                }
+                s
+            })
+            .collect();
+
+        let per_block: Vec<Vec<RawInputEntry>> = (0..nb)
+            .into_par_iter()
+            .map(|b_idx| {
+                let raw = self.decompress_block(b_idx);
+                let base_idx = b_idx * BLOCK_SIZE;
+                let mut out = Vec::with_capacity(BLOCK_SIZE);
+                let mut local = 0usize;
+                let mut start = 0usize;
+                for (pos, &byte) in raw.iter().enumerate() {
+                    if byte == 0 {
+                        let gid = base_idx + local;
+                        if gid >= n {
+                            break;
+                        }
+                        if !overlay.is_some_and(|ov| ov.is_deleted(gid)) {
+                            let f = paf[gid];
+                            let is_dir = (f & FLAG_IS_DIR) != 0;
+                            let pid = f & PARENT_MASK;
+                            let name = String::from_utf8_lossy(&raw[start..pos]);
+                            let full_path = if pid != PARENT_MASK && (pid as usize) < dir_paths.len() {
+                                format!("{}\\{name}", dir_paths[pid as usize])
+                            } else {
+                                name.into_owned()
+                            };
+                            out.push(RawInputEntry {
+                                full_path,
+                                is_dir,
+                                size: self.entry_size(gid),
+                                mtime_sec: mtimes[gid],
+                            });
+                        }
+                        local += 1;
+                        start = pos + 1;
+                    }
+                }
+                out
+            })
+            .collect();
+
+        let live_added = overlay.map_or(0, DeltaOverlay::live_added_count);
+        let mut merged = Vec::with_capacity(n + live_added);
+        for mut v in per_block {
+            merged.append(&mut v);
+        }
+        if let Some(ov) = overlay {
+            for de in &ov.added {
+                if !de.deleted {
+                    merged.push(RawInputEntry {
+                        full_path: de.full_path.clone(),
+                        is_dir: de.is_dir,
+                        size: de.size,
+                        mtime_sec: de.mtime_sec,
+                    });
+                }
+            }
+        }
+        merged
+    }
+
+    /// Atomically replaces `target_path` from validated `tmp_path` and hot-swaps the active
+    /// `HybridEngine` (closing Windows mmap handles briefly under the write lock).
+    pub fn hot_swap_from_tmp(
+        slot: &RwLock<Self>,
+        tmp_path: &Path,
+        target_path: &Path,
+    ) -> io::Result<()> {
+        Self::validate_file(tmp_path)?;
+        let bak_path = target_path.with_extension("lthg.bak");
+        let mut eng = slot.write().unwrap();
+        let mode = eng.mode;
+        eng.ram = None;
+        eng.mmap.close_handles();
+
+        let had_orig = target_path.exists();
+        if had_orig {
+            let _ = fs::remove_file(&bak_path);
+            if let Err(e) = fs::rename(target_path, &bak_path) {
+                if let Ok(reopened) = Self::open(target_path, mode) {
+                    *eng = reopened;
+                }
+                return Err(e);
+            }
+        }
+        if let Err(e) = fs::rename(tmp_path, target_path) {
+            if had_orig && bak_path.exists() {
+                let _ = fs::rename(&bak_path, target_path);
+                if let Ok(reopened) = Self::open(target_path, mode) {
+                    *eng = reopened;
+                }
+            }
+            return Err(e);
+        }
+        match Self::open(target_path, mode) {
+            Ok(new_eng) => {
+                *eng = new_eng;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(target_path);
+                if had_orig && bak_path.exists() {
+                    let _ = fs::rename(&bak_path, target_path);
+                    if let Ok(reopened) = Self::open(target_path, mode) {
+                        *eng = reopened;
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn pinyin_indexed_entries(&self) -> Option<usize> {
@@ -410,13 +604,19 @@ impl HybridEngine {
         let paf = self.paf_slice();
         let name_target = name_str.as_bytes();
 
-        let block_starts: Vec<usize> = (0..nb).collect();
-        let first_ge = block_starts.partition_point(|&b| {
-            let raw = self.decompress_block(b);
+        let mut lo = 0usize;
+        let mut hi = nb;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let raw = self.decompress_block(mid);
             let first = entry_name_from_block(&raw, 0);
-            cmp_ascii_ci(first, name_target) == std::cmp::Ordering::Less
-        });
-        let start_b = first_ge.saturating_sub(1);
+            if cmp_ascii_ci(first, name_target) == std::cmp::Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start_b = lo.saturating_sub(1);
         let mut dir_buf = String::with_capacity(260);
 
         for b_idx in start_b..nb {
@@ -612,15 +812,22 @@ impl HybridEngine {
 
     pub fn materialize_entry(&self, entry_id: u32, overlay: Option<&DeltaOverlay>) -> SearchHit {
         if (entry_id & DELTA_BIT) != 0 {
-            let de = &overlay.unwrap().added[(entry_id & !DELTA_BIT) as usize];
-            let mut path = String::with_capacity(260);
-            self.reconstruct_dir_path(de.parent_dir, &mut path);
+            let idx = (entry_id & !DELTA_BIT) as usize;
+            if let Some(de) = overlay.and_then(|ov| ov.added.get(idx)) {
+                return SearchHit {
+                    name: de.name.clone(),
+                    path: de.parent_path.clone(),
+                    size: de.size,
+                    mtime_sec: de.mtime_sec,
+                    is_dir: de.is_dir,
+                };
+            }
             return SearchHit {
-                name: de.name.clone(),
-                path,
-                size: de.size,
-                mtime_sec: de.mtime_sec,
-                is_dir: de.is_dir,
+                name: String::new(),
+                path: String::new(),
+                size: None,
+                mtime_sec: 0,
+                is_dir: false,
             };
         }
         let gid = entry_id as usize;
@@ -862,7 +1069,7 @@ impl HybridEngine {
         if ef_opt == Some(EntryFilter::All)
             && opts.sort == SortKey::Name
             && !opts.folders_first
-            && overlay.is_none_or(|o| o.added.is_empty() && o.deleted_count() == 0)
+            && overlay.is_none_or(|o| !o.has_live_added() && o.deleted_count() == 0)
         {
             return VirtualSearchResult {
                 backing: VirtualBacking::AllById {
@@ -1028,7 +1235,7 @@ impl HybridEngine {
         let skip_pass1 = cand_blocks_opt.as_ref().is_some_and(Vec::is_empty);
         if skip_pass1 && !pinyin_active {
             let (total_hits, total_size, keys) =
-                if overlay.is_some_and(|ov| !ov.added.is_empty()) {
+                if overlay.is_some_and(DeltaOverlay::has_live_added) {
                     self.finalize_acc(
                         ChunkAcc::new(opts, keep_limit),
                         compiled,
@@ -1701,7 +1908,7 @@ impl HybridEngine {
         let paf = self.paf_slice();
         let mtimes = self.mtime_sec_slice();
         let keep_limit = opts.limit;
-        let has_added = overlay.is_some_and(|ov| !ov.added.is_empty());
+        let has_added = overlay.is_some_and(DeltaOverlay::has_live_added);
 
         if opts.sort == SortKey::Name && !has_added {
             let mut dir_keys = Vec::with_capacity(keep_limit.min(4096));
@@ -2262,7 +2469,7 @@ impl HybridEngine {
         keys: &mut Vec<HitKey>,
         mut total_hits: usize,
         mut total_size: u64,
-        compiled: &CompiledExpr,
+        _compiled: &CompiledExpr,
         overlay: Option<&DeltaOverlay>,
         opts: &SearchOptions,
         keep_limit: usize,
@@ -2271,12 +2478,13 @@ impl HybridEngine {
         let Some(ov) = overlay else {
             return (total_hits, total_size);
         };
-        if ov.added.is_empty() {
+        if !ov.has_live_added() {
             return (total_hits, total_size);
         }
 
         let paf = self.paf_slice();
         let mtimes = self.mtime_sec_slice();
+        let matcher = CompiledPathMatcher::from_opts(opts);
         let mut had_added_hit = false;
 
         // Populate metadata for existing non-delta keys only when merging with overlay additions.
@@ -2291,22 +2499,10 @@ impl HybridEngine {
         }
 
         for (idx, de) in ov.added.iter().enumerate() {
-            let mut flags = de.parent_dir & PARENT_MASK;
-            if de.is_dir {
-                flags |= FLAG_IS_DIR;
+            if de.deleted {
+                continue;
             }
-            if !de.name.is_ascii() {
-                flags |= FLAG_NON_ASCII;
-            }
-            if eval_entry_with_dir(
-                compiled,
-                de.name.as_bytes(),
-                flags,
-                de.ext_id,
-                de.size,
-                de.mtime_sec,
-                &mut |pid, out| self.reconstruct_dir_path(pid, out),
-            ) {
+            if matcher.matches(&de.full_path, de.is_dir, de.size, de.mtime_sec) {
                 total_hits += 1;
                 had_added_hit = true;
                 if opts.compute_total_size && !de.is_dir {
@@ -2346,29 +2542,23 @@ impl HybridEngine {
                     SortKey::Size => a.size.cmp(&b.size).then_with(|| a.id.cmp(&b.id)),
                     SortKey::Modified => a.mtime.cmp(&b.mtime).then_with(|| a.id.cmp(&b.id)),
                     SortKey::Path => {
-                        let da = if (a.id & DELTA_BIT) != 0 {
-                            ov.added[(a.id & !DELTA_BIT) as usize].parent_dir
+                        if (a.id & DELTA_BIT) == 0 && (b.id & DELTA_BIT) == 0 {
+                            let ranks = eff_ranks.unwrap_or(&[]);
+                            let da = paf[a.id as usize] & PARENT_MASK;
+                            let db = paf[b.id as usize] & PARENT_MASK;
+                            dir_rank_of(ranks, da)
+                                .cmp(&dir_rank_of(ranks, db))
+                                .then_with(|| a.id.cmp(&b.id))
                         } else {
-                            paf[a.id as usize] & PARENT_MASK
-                        };
-                        let db = if (b.id & DELTA_BIT) != 0 {
-                            ov.added[(b.id & !DELTA_BIT) as usize].parent_dir
-                        } else {
-                            paf[b.id as usize] & PARENT_MASK
-                        };
-                        let ranks = eff_ranks.unwrap_or(&[]);
-                        dir_rank_of(ranks, da)
-                            .cmp(&dir_rank_of(ranks, db))
-                            .then_with(|| {
-                                if (a.id & DELTA_BIT) == 0 && (b.id & DELTA_BIT) == 0 {
-                                    a.id.cmp(&b.id)
-                                } else {
-                                    cmp_ascii_ci(
-                                        &self.name_for_key(a.id, ov),
-                                        &self.name_for_key(b.id, ov),
-                                    )
-                                }
+                            let pa = self.parent_path_for_key(a.id, ov);
+                            let pb = self.parent_path_for_key(b.id, ov);
+                            cmp_ascii_ci(pa.as_bytes(), pb.as_bytes()).then_with(|| {
+                                cmp_ascii_ci(
+                                    &self.name_for_key(a.id, ov),
+                                    &self.name_for_key(b.id, ov),
+                                )
                             })
+                        }
                     }
                 };
                 if opts.ascending { ord } else { ord.reverse() }
@@ -2377,6 +2567,19 @@ impl HybridEngine {
         }
 
         (total_hits, total_size)
+    }
+
+    fn parent_path_for_key(&self, id: u32, ov: &DeltaOverlay) -> String {
+        if (id & DELTA_BIT) != 0 {
+            ov.added[(id & !DELTA_BIT) as usize].parent_path.clone()
+        } else {
+            let pid = self.paf_slice()[id as usize] & PARENT_MASK;
+            let mut s = String::with_capacity(128);
+            if pid != PARENT_MASK {
+                self.reconstruct_dir_path(pid, &mut s);
+            }
+            s
+        }
     }
 
     fn name_for_key(&self, id: u32, ov: &DeltaOverlay) -> Vec<u8> {
@@ -2784,7 +2987,6 @@ mod tests {
     use super::*;
     use crate::builder::{IndexBuilder, RawInputEntry};
     use crate::format::{decode_delta_u16, encode_delta_u16, intersect_sorted_u16, DirectHandle};
-    use crate::overlay::DeltaEntry;
     use std::fs;
     use std::io::Write;
 
@@ -2967,15 +3169,11 @@ mod tests {
 
         // DeltaOverlay
         let mut ov = DeltaOverlay::new(eng.total_entries());
-        ov.apply_create(DeltaEntry {
-            name: "new_fpga_module.v".into(),
-            parent_dir: 1,
-            is_dir: false,
-            size: Some(888),
-            mtime_sec: 999,
-            ext_id: 0,
-        });
+        assert!(ov.apply_upsert(&eng, r"D:\work\new_fpga_module.v", false, Some(888), 999));
+        assert!(ov.apply_upsert(&eng, r"D:\work\小县城223", true, None, 1000));
+        assert!(ov.apply_upsert(&eng, r"D:\work\小县城223\笔记.md", false, Some(77), 1001));
         ov.apply_delete(0);
+
         let st_ov = eng.search(
             &SearchOptions {
                 query: "new_fpga_module".into(),
@@ -2986,7 +3184,52 @@ mod tests {
         );
         assert_eq!(st_ov.total_hits, 1);
 
+        // Live Chinese folder found by Pinyin + folder: filter
+        let st_py = eng.search(
+            &SearchOptions {
+                query: "folder: xiaoxiancheng".into(),
+                limit: 10,
+                pinyin: true,
+                ..Default::default()
+            },
+            Some(&ov),
+        );
+        assert_eq!(st_py.total_hits, 1);
+        assert_eq!(st_py.hits[0].name, "小县城223");
+
+        // Deleting live folder cascades to nested live file
+        assert!(ov.apply_remove(&eng, r"D:\work\小县城223"));
+        let st_gone = eng.search(
+            &SearchOptions {
+                query: "xiaoxiancheng".into(),
+                limit: 10,
+                pinyin: true,
+                ..Default::default()
+            },
+            Some(&ov),
+        );
+        assert_eq!(st_gone.total_hits, 0);
+        let st_child_gone = eng.search(
+            &SearchOptions {
+                query: "笔记.md".into(),
+                limit: 10,
+                ..Default::default()
+            },
+            Some(&ov),
+        );
+        assert_eq!(st_child_gone.total_hits, 0);
+
+        // Export merged + atomic hot_swap compaction
+        let merged = eng.export_merged_entries(Some(&ov));
         drop(eng);
+        let shared = RwLock::new(HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap());
+        let tmp_path = idx_path.with_extension("lthg.tmp");
+        crate::IndexBuilder::build(merged, &tmp_path).unwrap();
+        HybridEngine::hot_swap_from_tmp(&shared, &tmp_path, &idx_path).unwrap();
+        assert!(shared.read().unwrap().find_entry_id_by_path(r"D:\work\new_fpga_module.v").is_some());
+        assert!(idx_path.with_extension("lthg.bak").is_file());
+
+        drop(shared);
         let _ = fs::remove_dir_all(&dir);
     }
 
