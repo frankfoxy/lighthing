@@ -102,14 +102,23 @@ impl DeltaOverlay {
         let (parent_path, name) = split_parent_and_name(&clean);
         let ext_id = if is_dir { 0 } else { engine.find_ext_id(&name) };
 
+        let norm_size = if is_dir { None } else { size };
         if let Some(&idx) = self.added_by_path.get(&key) {
             if let Some(ent) = self.added.get_mut(idx) {
                 let was_deleted = ent.deleted;
+                if !was_deleted
+                    && ent.is_dir == is_dir
+                    && ent.size == norm_size
+                    && ent.mtime_sec == mtime_sec
+                    && ent.full_path == clean
+                {
+                    return false;
+                }
                 ent.name = name;
                 ent.parent_path = parent_path;
                 ent.full_path = clean;
                 ent.is_dir = is_dir;
-                ent.size = if is_dir { None } else { size };
+                ent.size = norm_size;
                 ent.mtime_sec = mtime_sec;
                 ent.ext_id = ext_id;
                 ent.deleted = false;

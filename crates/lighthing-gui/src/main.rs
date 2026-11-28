@@ -20,13 +20,14 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use lighthing_core::{
-    CompiledExclude, DeltaOverlay, HybridEngine, IndexBuilder, IndexWal, ProcessMem, SearchHit,
-    SearchOptions, SortKey, StorageMode, VirtualBacking, VirtualSearchResult,
+    CompiledExclude, CompiledPathMatcher, DeltaOverlay, HybridEngine, IndexBuilder, IndexWal,
+    ProcessMem, SearchHit, SearchOptions, SortKey, StorageMode, VirtualBacking,
+    VirtualSearchResult,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
 use lighthing_ntfs::{
-    is_ntfs_admin_available, list_local_volumes, rescan_folder_into_overlay, LiveSyncHandle,
-    NtfsVolumeEnumerator, SyncPhase, WalkdirSource,
+    is_ntfs_admin_available, list_local_volumes, rescan_folder_into_overlay, ChangedItem,
+    LiveSyncHandle, NtfsVolumeEnumerator, SyncPhase, WalkdirSource,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SIZE,
@@ -64,13 +65,14 @@ use windows_sys::Win32::UI::Controls::{
     LVM_SETITEMCOUNT, LVM_SETSELECTIONMARK, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_GETDISPINFOW,
     LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP,
     LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, MEASUREITEMSTRUCT, NMCUSTOMDRAW,
-    NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, NM_CUSTOMDRAW, NM_DBLCLK,
-    NM_RCLICK, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW,
-    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_LISTVIEWW,
+    NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, NMITEMACTIVATE, NM_CUSTOMDRAW,
+    NM_DBLCLK, NM_RCLICK, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW,
+    TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteExW, BROWSEINFOW, SHELLEXECUTEINFOW,
@@ -244,15 +246,19 @@ const WM_REBUILD_DONE: u32 = WM_APP + 4;
 const FAST_PREVIEW_CAP: usize = 128;
 const VIRTUAL_ID_CAP: usize = 250_000;
 
+const LVM_GETITEMCOUNT: u32 = 0x1004;
 const LVM_GETNEXTITEM: u32 = 0x100C;
+const LVM_SCROLL: u32 = 0x1014;
 const LVM_SETITEMSTATE: u32 = 0x102B;
 const LVNI_SELECTED: usize = 0x0002;
+const LVIR_BOUNDS: usize = 0;
 const LVIS_FOCUSED: u32 = 0x0001;
 const LVIS_SELECTED: u32 = 0x0002;
 const LVSICF_NOINVALIDATEALL: usize = 0x0001;
 const LVSICF_NOSCROLL: usize = 0x0002;
 const STAGE_RESET: LPARAM = 0;
 const STAGE_EXPAND: LPARAM = 1;
+const STAGE_LIVE_UPDATE: LPARAM = 2;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 const EM_GETSEL: u32 = 0x00B0;
@@ -280,6 +286,7 @@ struct QueryReq {
     gen: u64,
     mode: StorageMode,
     opts: SearchOptions,
+    is_live_refresh: bool,
 }
 
 struct VirtualSnapshot {
@@ -410,6 +417,11 @@ struct GuiState {
     status_ram_text: String,
     status_hot_part: Option<usize>,
     status_tracking_mouse: bool,
+    context_menu_open: bool,
+    sync_refresh_deferred: bool,
+    preserved_sel_paths: Vec<String>,
+    preserved_top_index: usize,
+    preserved_visible_eids: Vec<u32>,
     smoke_test: bool,
     tray: Option<TrayHandle>,
     icons: Option<IconCache>,
@@ -1008,7 +1020,34 @@ fn update_window_title(st: &GuiState) {
 }
 
 fn trigger_query(st: &mut GuiState) {
+    trigger_query_ex(st, false);
+}
+
+fn trigger_live_refresh(st: &mut GuiState) {
+    let top = unsafe { SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize };
+    st.preserved_top_index = top;
+    {
+        let snap = st.snap.lock().unwrap();
+        let total = snap.result.visible_count();
+        let end = (top + 64).min(total);
+        st.preserved_visible_eids = (top..end)
+            .filter_map(|r| snap.result.entry_id_at(r))
+            .collect();
+    }
+    st.preserved_sel_paths = selected_items_info(st)
+        .into_iter()
+        .take(64)
+        .map(|(_, p, _)| p)
+        .collect();
+    trigger_query_ex(st, true);
+}
+
+fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
     st.debounce_pending = false;
+    if !is_live_refresh {
+        st.preserved_sel_paths.clear();
+        st.preserved_visible_eids.clear();
+    }
     let (raw, full_q) = composed_query_parts(st);
     st.matcher = HighlightMatcher::from_query(
         &raw,
@@ -1033,25 +1072,62 @@ fn trigger_query(st: &mut GuiState) {
         compute_total_size: false,
     };
     st.active_opts = opts.clone();
-    st.best_run_hit = if st.cfg.run_count_enter_top
-        && st.cfg.enable_run_history
-        && !raw.trim().is_empty()
-    {
-        st.run_history.lock().unwrap().best_match_for_query(&opts)
-    } else {
-        None
-    };
+    if !is_live_refresh {
+        st.best_run_hit = if st.cfg.run_count_enter_top
+            && st.cfg.enable_run_history
+            && !raw.trim().is_empty()
+        {
+            st.run_history.lock().unwrap().best_match_for_query(&opts)
+        } else {
+            None
+        };
+    }
 
     let gen = st.req_gen.fetch_add(1, Ordering::SeqCst) + 1;
     st.current_gen = gen;
-    update_window_title(st);
-    sync_menu_checks(st);
-    st.sync_topmost();
+    if !is_live_refresh {
+        update_window_title(st);
+        sync_menu_checks(st);
+        st.sync_topmost();
+    }
     let _ = st.req_tx.send(QueryReq {
         gen,
         mode: st.mode,
         opts,
+        is_live_refresh,
     });
+}
+
+fn changes_affect_active_query(
+    st: &GuiState,
+    changes: &[ChangedItem],
+    overflow: bool,
+) -> bool {
+    if overflow {
+        return true;
+    }
+    if changes.is_empty() {
+        return false;
+    }
+    let q_trimmed = st.active_opts.query.trim();
+    if q_trimmed.is_empty() {
+        return true;
+    }
+    let matcher = CompiledPathMatcher::from_opts(&st.active_opts);
+    let q_lower = q_trimmed.to_ascii_lowercase();
+    let has_meta_filter = q_lower.contains("size:")
+        || q_lower.contains("dm:")
+        || q_lower.contains("datemodified:")
+        || q_lower.contains("date:");
+    changes.iter().any(|c| {
+        if c.is_remove {
+            has_meta_filter
+                || matcher.matches(&c.full_path, true, None, 0)
+                || matcher.matches(&c.full_path, false, None, 0)
+        } else {
+            matcher.matches(&c.full_path, c.is_dir, c.size, c.mtime_sec)
+        }
+    })
 }
 
 fn selected_rows(hwnd_list: HWND) -> Vec<usize> {
@@ -2444,6 +2520,10 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         CMD_TRAY_SHOW => unsafe {
             activate_window(st.hwnd_main);
             focus_search_select_all(st);
+            if st.sync_refresh_deferred {
+                st.sync_refresh_deferred = false;
+                trigger_live_refresh(st);
+            }
         },
         CMD_EDIT_COPY_FILE => {
             let paths: Vec<String> = action_targets(st, false).into_iter().map(|(_, p, _)| p).collect();
@@ -3737,29 +3817,54 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             if !ptr.is_null() {
+                let st = &mut *ptr;
                 if wparam == TIMER_DEBOUNCE {
                     KillTimer(hwnd, TIMER_DEBOUNCE);
-                    trigger_query(&mut *ptr);
+                    trigger_query(st);
                 } else if wparam == TIMER_WARMUP {
                     KillTimer(hwnd, TIMER_WARMUP);
                     spawn_shell_warmup(AppConfig::ini_path());
                 } else if wparam == TIMER_SYNC_REFRESH {
                     KillTimer(hwnd, TIMER_SYNC_REFRESH);
-                    let st = &mut *ptr;
-                    trigger_query(st);
-                    update_status_bar(st);
-                } else if wparam == TIMER_SYNC_PROGRESS {
-                    let st = &mut *ptr;
-                    if IsWindowVisible(hwnd) != 0 {
+                    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || st.context_menu_open {
+                        st.sync_refresh_deferred = true;
+                    } else if GetKeyState(VK_LBUTTON as i32) < 0
+                        || GetKeyState(VK_RBUTTON as i32) < 0
+                    {
+                        SetTimer(hwnd, TIMER_SYNC_REFRESH, 350, None);
+                    } else {
+                        trigger_live_refresh(st);
                         update_status_bar(st);
                     }
+                } else if wparam == TIMER_SYNC_PROGRESS && IsWindowVisible(hwnd) != 0 {
+                    update_status_bar(st);
                 }
             }
             0
         }
         WM_INDEX_UPDATED => {
             if !ptr.is_null() {
-                SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
+                let st = &mut *ptr;
+                let (changes, overflow) = st
+                    .live_sync
+                    .as_ref()
+                    .map_or((Vec::new(), false), |l| l.drain_recent_changes());
+                if !changes_affect_active_query(st, &changes, overflow) {
+                    if IsWindowVisible(hwnd) != 0 {
+                        update_status_bar(st);
+                    }
+                    return 0;
+                }
+                if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || st.context_menu_open {
+                    st.sync_refresh_deferred = true;
+                    return 0;
+                }
+                let delay_ms = if st.active_opts.query.trim().is_empty() {
+                    1200
+                } else {
+                    200
+                };
+                SetTimer(hwnd, TIMER_SYNC_REFRESH, delay_ms, None);
             }
             0
         }
@@ -3777,7 +3882,7 @@ unsafe extern "system" fn wnd_proc(
                         st.snap.lock().unwrap().clear_cache();
                     }
                     rebuild_and_apply_menu(st);
-                    trigger_query(st);
+                    trigger_live_refresh(st);
                     update_status_bar(st);
                     if !st.smoke_test {
                         match outcome.ok {
@@ -3809,7 +3914,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_HOTKEY => {
             if !ptr.is_null() && wparam as i32 == HOTKEY_TOGGLE_ID {
-                let st = &*ptr;
+                let st = &mut *ptr;
                 let fg_root = GetAncestor(GetForegroundWindow(), GA_ROOT);
                 if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && fg_root == hwnd {
                     ShowWindow(hwnd, SW_HIDE);
@@ -3817,17 +3922,25 @@ unsafe extern "system" fn wnd_proc(
                     activate_window(hwnd);
                     BringWindowToTop(hwnd);
                     focus_search_select_all(st);
+                    if st.sync_refresh_deferred {
+                        st.sync_refresh_deferred = false;
+                        trigger_live_refresh(st);
+                    }
                 }
             }
             0
         }
         WM_TRAY => {
             if !ptr.is_null() {
-                let st = &*ptr;
+                let st = &mut *ptr;
                 let ev = lparam as u32;
                 if ev == 0x0203 /* WM_LBUTTONDBLCLK */ || ev == 0x0202 /* WM_LBUTTONUP */ {
                     activate_window(hwnd);
                     focus_search_select_all(st);
+                    if st.sync_refresh_deferred {
+                        st.sync_refresh_deferred = false;
+                        trigger_live_refresh(st);
+                    }
                 } else if ev == 0x0205 /* WM_RBUTTONUP */ {
                     if let Some(t) = &st.tray {
                         t.show_context_menu(st.i18n.t("tray.show"), st.i18n.t("tray.exit"));
@@ -3978,7 +4091,22 @@ unsafe extern "system" fn wnd_proc(
                                 execute_open_path(st, p, OpenMode::Open);
                             }
                         }
-                        NM_RCLICK => show_list_context_menu(st),
+                        NM_RCLICK => {
+                            let nia = &*(lparam as *const NMITEMACTIVATE);
+                            if nia.iItem >= 0 {
+                                let row = nia.iItem as usize;
+                                if !selected_rows(st.hwnd_list).contains(&row) {
+                                    select_list_row(st, row);
+                                }
+                                st.context_menu_open = true;
+                                show_list_context_menu(st);
+                                st.context_menu_open = false;
+                                if st.sync_refresh_deferred {
+                                    st.sync_refresh_deferred = false;
+                                    SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
+                                }
+                            }
+                        }
                         LVN_ITEMCHANGED => {
                             st.manual_selection = true;
                             update_status_bar(st);
@@ -4009,6 +4137,135 @@ unsafe extern "system" fn wnd_proc(
                     let snap = st.snap.lock().unwrap();
                     (snap.result.visible_count(), snap.is_refining)
                 };
+                if lparam == STAGE_LIVE_UPDATE {
+                    let old_count =
+                        SendMessageW(st.hwnd_list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+                    let cur_top =
+                        SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+                    let visible_unchanged =
+                        if show_n == old_count && cur_top == st.preserved_top_index {
+                            let snap = st.snap.lock().unwrap();
+                            let end = (cur_top + 64).min(show_n);
+                            let cur_eids: Vec<u32> = (cur_top..end)
+                                .filter_map(|r| snap.result.entry_id_at(r))
+                                .collect();
+                            cur_eids == st.preserved_visible_eids
+                        } else {
+                            false
+                        };
+
+                    if visible_unchanged {
+                        update_status_bar(st);
+                        return 0;
+                    }
+
+                    if show_n != old_count {
+                        SendMessageW(
+                            st.hwnd_list,
+                            LVM_SETITEMCOUNT,
+                            show_n,
+                            (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM,
+                        );
+                    }
+
+                    if !st.preserved_sel_paths.is_empty() && show_n > 0 {
+                        let cur_sel = selected_rows(st.hwnd_list);
+                        let cur_sel_paths: Vec<String> = selected_items_info(st)
+                            .into_iter()
+                            .map(|(_, p, _)| p)
+                            .collect();
+                        let same_sel = cur_sel_paths.len() == st.preserved_sel_paths.len()
+                            && cur_sel_paths
+                                .iter()
+                                .zip(st.preserved_sel_paths.iter())
+                                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+                        if !same_sel {
+                            let hint_row = cur_sel.first().copied().unwrap_or(cur_top);
+                            let start_r = hint_row.saturating_sub(512);
+                            let end_r = (hint_row + 512).min(show_n);
+                            let mut snap = st.snap.lock().unwrap();
+                            let mut matched_rows: Vec<usize> = Vec::new();
+                            for target in &st.preserved_sel_paths {
+                                let mut found = None;
+                                for r in start_r..end_r {
+                                    if let Some(h) = snap.get_row(r) {
+                                        let full = if h.path.is_empty() {
+                                            h.name.clone()
+                                        } else {
+                                            format!("{}\\{}", h.path, h.name)
+                                        };
+                                        if full.eq_ignore_ascii_case(target) {
+                                            found = Some(r);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if found.is_none() {
+                                    let cap = show_n.min(4096);
+                                    for r in 0..cap {
+                                        if (start_r..end_r).contains(&r) {
+                                            continue;
+                                        }
+                                        if let Some(h) = snap.get_row(r) {
+                                            let full = if h.path.is_empty() {
+                                                h.name.clone()
+                                            } else {
+                                                format!("{}\\{}", h.path, h.name)
+                                            };
+                                            if full.eq_ignore_ascii_case(target) {
+                                                found = Some(r);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(mr) = found {
+                                    matched_rows.push(mr);
+                                }
+                            }
+                            drop(snap);
+                            clear_list_selection(st.hwnd_list);
+                            for mr in matched_rows {
+                                let set = LVITEMW {
+                                    stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+                                    state: LVIS_SELECTED | LVIS_FOCUSED,
+                                    ..std::mem::zeroed()
+                                };
+                                SendMessageW(
+                                    st.hwnd_list,
+                                    LVM_SETITEMSTATE,
+                                    mr,
+                                    &set as *const _ as LPARAM,
+                                );
+                            }
+                        }
+                    }
+
+                    let target_top = cur_top.min(show_n.saturating_sub(1));
+                    let new_top =
+                        SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+                    if show_n > 0 && new_top != target_top {
+                        let mut rc_item: RECT = std::mem::zeroed();
+                        rc_item.left = LVIR_BOUNDS as i32;
+                        let row_h = if SendMessageW(
+                            st.hwnd_list,
+                            LVM_GETITEMRECT,
+                            0,
+                            &mut rc_item as *mut _ as LPARAM,
+                        ) != 0
+                        {
+                            (rc_item.bottom - rc_item.top).max(1)
+                        } else {
+                            scale(22, window_dpi(st.hwnd_main))
+                        };
+                        let dy = (target_top as i32 - new_top as i32) * row_h;
+                        SendMessageW(st.hwnd_list, LVM_SCROLL, 0, dy as LPARAM);
+                    }
+                    InvalidateRect(st.hwnd_list, null(), 0);
+                    update_status_bar(st);
+                    return 0;
+                }
+
                 let flags = if lparam == STAGE_EXPAND {
                     (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM
                 } else {
@@ -4410,9 +4667,14 @@ fn main() {
 
     let worker = thread::spawn(move || {
         while let Ok(mut req) = req_rx.recv() {
+            let mut any_user_query = !req.is_live_refresh;
             while let Ok(newer) = req_rx.try_recv() {
                 req = newer;
+                if !req.is_live_refresh {
+                    any_user_query = true;
+                }
             }
+            req.is_live_refresh = !any_user_query;
             if req.gen != req_gen_bg.load(Ordering::Acquire) {
                 continue;
             }
@@ -4424,6 +4686,45 @@ fn main() {
                         continue;
                     }
                 }
+            }
+
+            if req.is_live_refresh {
+                let (res, mode_label, total_items) = {
+                    let eng = eng_bg.read().unwrap();
+                    let ov = ov_bg.read().unwrap();
+                    let has_delta = ov.has_live_added() || ov.tombstones.iter().any(|&w| w != 0);
+                    let ov_ref = if has_delta { Some(&*ov) } else { None };
+                    (
+                        eng.search_virtual(&req.opts, VIRTUAL_ID_CAP, ov_ref),
+                        eng.mode().label(),
+                        eng.total_entries(),
+                    )
+                };
+                if req.gen != req_gen_bg.load(Ordering::Acquire) {
+                    continue;
+                }
+                {
+                    let mut s = snap_bg.lock().unwrap();
+                    s.result = res;
+                    s.mode_label = mode_label;
+                    s.total_items = total_items;
+                    s.first_paint_ms = 0.0;
+                    s.is_refining = false;
+                    s.gen = req.gen;
+                    s.clear_cache();
+                }
+                let hwnd_val = *hwnd_bg.lock().unwrap();
+                if hwnd_val != 0 {
+                    unsafe {
+                        PostMessageW(
+                            hwnd_val as HWND,
+                            WM_QUERY_DONE,
+                            req.gen as WPARAM,
+                            STAGE_LIVE_UPDATE,
+                        );
+                    }
+                }
+                continue;
             }
 
             let (res1, mode_label, total_items) = {
@@ -4608,6 +4909,11 @@ fn main() {
         status_ram_text: String::from("RAM 0.0M"),
         status_hot_part: None,
         status_tracking_mouse: false,
+        context_menu_open: false,
+        sync_refresh_deferred: false,
+        preserved_sel_paths: Vec::new(),
+        preserved_top_index: 0,
+        preserved_visible_eids: Vec::new(),
         smoke_test,
         tray: None,
         icons: None,

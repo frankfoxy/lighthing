@@ -68,6 +68,15 @@ impl Default for SyncThrottlePolicy {
 }
 
 #[derive(Clone, Debug)]
+pub struct ChangedItem {
+    pub full_path: String,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+    pub mtime_sec: u32,
+    pub is_remove: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct SyncSnapshot {
     pub phase: SyncPhase,
     pub backend: String,
@@ -408,6 +417,7 @@ pub struct LiveSyncHandle {
     busy_override: Arc<RwLock<Option<SyncPhase>>>,
     rebuild_scanned: Arc<AtomicU64>,
     snapshot: Arc<RwLock<SyncSnapshot>>,
+    recent_changes: Arc<Mutex<(Vec<ChangedItem>, bool)>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -441,6 +451,7 @@ impl LiveSyncHandle {
         let paused_flag = Arc::new(AtomicBool::new(false));
         let busy_override = Arc::new(RwLock::new(None));
         let rebuild_scanned = Arc::new(AtomicU64::new(0));
+        let recent_changes = Arc::new(Mutex::new((Vec::new(), false)));
         let init_snap = SyncSnapshot {
             phase: SyncPhase::Live,
             backend: backend_str.clone(),
@@ -455,6 +466,7 @@ impl LiveSyncHandle {
         let busy_bg = Arc::clone(&busy_override);
         let scanned_bg = Arc::clone(&rebuild_scanned);
         let snap_bg = Arc::clone(&snapshot);
+        let changes_bg = Arc::clone(&recent_changes);
 
         let jh = thread::spawn(move || {
             run_coordinator_loop(
@@ -465,6 +477,7 @@ impl LiveSyncHandle {
                 busy_bg,
                 scanned_bg,
                 snap_bg,
+                changes_bg,
                 ignore_dir,
                 engine,
                 overlay,
@@ -484,8 +497,17 @@ impl LiveSyncHandle {
             busy_override,
             rebuild_scanned,
             snapshot,
+            recent_changes,
             thread: Some(jh),
         })
+    }
+
+    pub fn drain_recent_changes(&self) -> (Vec<ChangedItem>, bool) {
+        let mut g = self.recent_changes.lock().unwrap();
+        let items = std::mem::take(&mut g.0);
+        let overflow = g.1;
+        g.1 = false;
+        (items, overflow)
     }
 
     pub fn pause(&self) {
@@ -542,6 +564,7 @@ fn run_coordinator_loop(
     busy_override: Arc<RwLock<Option<SyncPhase>>>,
     rebuild_scanned: Arc<AtomicU64>,
     snapshot: Arc<RwLock<SyncSnapshot>>,
+    recent_changes: Arc<Mutex<(Vec<ChangedItem>, bool)>>,
     ignore_dir: Option<PathBuf>,
     engine: Arc<RwLock<HybridEngine>>,
     overlay: Arc<RwLock<DeltaOverlay>>,
@@ -584,7 +607,7 @@ fn run_coordinator_loop(
         let (calc_phase, ops) = core.evaluate_phase_and_flush(now, cpu_pct, effective_pause);
         let display_phase = override_phase.unwrap_or(calc_phase);
 
-        let mut any_overlay_mut = false;
+        let mut changed_items = Vec::new();
         if !ops.is_empty() {
             let use_bg_prio = calc_phase == SyncPhase::Throttled;
             if use_bg_prio {
@@ -592,7 +615,7 @@ fn run_coordinator_loop(
                     SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
                 }
             }
-            any_overlay_mut = apply_flushed_ops(&ops, &engine, &overlay, &wal, &filter);
+            changed_items = apply_flushed_ops(&ops, &engine, &overlay, &wal, &filter);
             if use_bg_prio {
                 unsafe {
                     SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
@@ -630,7 +653,16 @@ fn run_coordinator_loop(
             sn.last_error = init_err.clone();
         }
 
-        if any_overlay_mut {
+        if !changed_items.is_empty() {
+            {
+                let mut rc = recent_changes.lock().unwrap();
+                if rc.0.len() + changed_items.len() > 2048 {
+                    rc.0.clear();
+                    rc.1 = true;
+                } else if !rc.1 {
+                    rc.0.extend(changed_items);
+                }
+            }
             on_change();
         }
     }
@@ -644,20 +676,26 @@ fn apply_flushed_ops(
     overlay: &RwLock<DeltaOverlay>,
     wal: &Mutex<IndexWal>,
     filter: &CompiledExclude,
-) -> bool {
+) -> Vec<ChangedItem> {
     let eng = engine.read().unwrap();
     let mut ov = overlay.write().unwrap();
     let mut w = wal.lock().unwrap();
-    let mut any_changed = false;
+    let mut changed = Vec::new();
     let mut wal_dirty = false;
 
     for op in ops {
         if op.is_remove {
             if ov.apply_remove(&eng, &op.full_path) {
-                any_changed = true;
-            }
-            if w.append_delete(&op.full_path).is_ok() {
-                wal_dirty = true;
+                if w.append_delete(&op.full_path).is_ok() {
+                    wal_dirty = true;
+                }
+                changed.push(ChangedItem {
+                    full_path: op.full_path.clone(),
+                    is_dir: false,
+                    size: None,
+                    mtime_sec: 0,
+                    is_remove: true,
+                });
             }
             continue;
         }
@@ -679,10 +717,16 @@ fn apply_flushed_ops(
                     .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
 
                 if ov.apply_upsert(&eng, &op.full_path, is_dir, size, mtime_sec) {
-                    any_changed = true;
-                }
-                if w.append_upsert(&op.full_path, is_dir, size, mtime_sec).is_ok() {
-                    wal_dirty = true;
+                    if w.append_upsert(&op.full_path, is_dir, size, mtime_sec).is_ok() {
+                        wal_dirty = true;
+                    }
+                    changed.push(ChangedItem {
+                        full_path: op.full_path.clone(),
+                        is_dir,
+                        size,
+                        mtime_sec,
+                        is_remove: false,
+                    });
                 }
 
                 // When a folder is moved/renamed in, capture immediate subtree items up to cap.
@@ -696,17 +740,23 @@ fn apply_flushed_ops(
                                 child.size,
                                 child.mtime_sec,
                             ) {
-                                any_changed = true;
-                            }
-                            if w.append_upsert(
-                                &child.full_path,
-                                child.is_dir,
-                                child.size,
-                                child.mtime_sec,
-                            )
-                            .is_ok()
-                            {
-                                wal_dirty = true;
+                                if w.append_upsert(
+                                    &child.full_path,
+                                    child.is_dir,
+                                    child.size,
+                                    child.mtime_sec,
+                                )
+                                .is_ok()
+                                {
+                                    wal_dirty = true;
+                                }
+                                changed.push(ChangedItem {
+                                    full_path: child.full_path,
+                                    is_dir: child.is_dir,
+                                    size: child.size,
+                                    mtime_sec: child.mtime_sec,
+                                    is_remove: false,
+                                });
                             }
                         }
                     }
@@ -714,10 +764,16 @@ fn apply_flushed_ops(
             }
             Err(_) => {
                 if ov.apply_remove(&eng, &op.full_path) {
-                    any_changed = true;
-                }
-                if w.append_delete(&op.full_path).is_ok() {
-                    wal_dirty = true;
+                    if w.append_delete(&op.full_path).is_ok() {
+                        wal_dirty = true;
+                    }
+                    changed.push(ChangedItem {
+                        full_path: op.full_path.clone(),
+                        is_dir: false,
+                        size: None,
+                        mtime_sec: 0,
+                        is_remove: true,
+                    });
                 }
             }
         }
@@ -726,7 +782,7 @@ fn apply_flushed_ops(
     if wal_dirty {
         let _ = w.flush();
     }
-    any_changed
+    changed
 }
 
 pub fn rescan_folder_into_overlay(
