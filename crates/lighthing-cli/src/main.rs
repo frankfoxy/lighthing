@@ -56,16 +56,6 @@ Search Options:
     );
 }
 
-fn default_index_path() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let p = PathBuf::from(local).join("Lighthing").join("index.lthg");
-        if p.exists() {
-            return p;
-        }
-    }
-    PathBuf::from("index.lthg")
-}
-
 fn parse_mode(s: &str) -> StorageMode {
     match s {
         "memory" | "mem" | "in-memory" => StorageMode::InMemory,
@@ -112,7 +102,8 @@ fn main() {
     let cmd = args[1].as_str();
     let mut dir = PathBuf::from(".");
     let mut drives = String::from("C");
-    let mut index_path = default_index_path();
+    let mut index_path =
+        lighthing_core::discover_index_path().unwrap_or_else(lighthing_core::default_index_path);
     let mut out_path = PathBuf::from("index.lthg");
     let mut mode = StorageMode::SsdMmap;
     let mut mode_explicit = false;

@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 mod shell;
 mod theme;
 mod tray;
@@ -14,10 +16,18 @@ use lighthing_core::{
     VirtualSearchResult,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT, UpdateWindow};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCF_FMT,
     LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW,
@@ -33,16 +43,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer,
-    LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu,
-    TranslateMessage, BM_GETCHECK, BS_AUTOCHECKBOX, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, CBN_SELCHANGE, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE,
-    SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible,
+    KillTimer, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BS_AUTOCHECKBOX,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW,
+    IDI_APPLICATION, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_SEPARATOR,
+    MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_NOTIFY,
+    WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use shell::{
@@ -73,7 +84,6 @@ const LVM_SETITEMSTATE: u32 = 0x102B;
 const LVNI_SELECTED: usize = 0x0002;
 const LVIS_FOCUSED: u32 = 0x0001;
 const LVIS_SELECTED: u32 = 0x0002;
-const LVSICF_NOINVALIDATEALL: usize = 0x0001;
 const BST_CHECKED: usize = 1;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -673,7 +683,6 @@ unsafe extern "system" fn wnd_proc(
 
             layout_children(st);
             SetFocus(st.hwnd_edit);
-            trigger_query(st);
             0
         }
         WM_SIZE => {
@@ -702,8 +711,7 @@ unsafe extern "system" fn wnd_proc(
                 {
                     trigger_query(st);
                 } else if id == CMD_TRAY_SHOW {
-                    ShowWindow(hwnd, SW_RESTORE);
-                    SetForegroundWindow(hwnd);
+                    activate_window(hwnd);
                     focus_search_select_all(st);
                 } else if id == CMD_TRAY_EXIT {
                     DestroyWindow(hwnd);
@@ -724,8 +732,7 @@ unsafe extern "system" fn wnd_proc(
                 if IsWindowVisible(hwnd) != 0 {
                     ShowWindow(hwnd, SW_HIDE);
                 } else {
-                    ShowWindow(hwnd, SW_RESTORE);
-                    SetForegroundWindow(hwnd);
+                    activate_window(hwnd);
                     focus_search_select_all(st);
                 }
             }
@@ -736,8 +743,7 @@ unsafe extern "system" fn wnd_proc(
                 let st = &*ptr;
                 let ev = lparam as u32;
                 if ev == 0x0203 /* WM_LBUTTONDBLCLK */ || ev == 0x0202 /* WM_LBUTTONUP */ {
-                    ShowWindow(hwnd, SW_RESTORE);
-                    SetForegroundWindow(hwnd);
+                    activate_window(hwnd);
                     focus_search_select_all(st);
                 } else if ev == 0x0205 /* WM_RBUTTONUP */ {
                     if let Some(t) = &st.tray {
@@ -868,7 +874,7 @@ unsafe extern "system" fn wnd_proc(
                     st.hwnd_list,
                     LVM_SETITEMCOUNT,
                     show_n,
-                    LVSICF_NOINVALIDATEALL as LPARAM,
+                    0,
                 );
                 update_status_bar(st);
                 if st.smoke_test {
@@ -917,21 +923,64 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn default_index_path() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let p = PathBuf::from(local).join("Lighthing").join("index.lthg");
-        if p.exists() {
-            return p;
+fn attach_parent_console_if_needed() {
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out.is_null() || out == INVALID_HANDLE_VALUE {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
-    PathBuf::from("index.lthg")
+}
+
+fn show_error_box(title: &str, text: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(text).as_ptr(),
+            wide(title).as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn pick_index_file_dialog() -> Option<PathBuf> {
+    let mut filter: Vec<u16> = "Lighthing Index (*.lthg)\0*.lthg\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    if !filter.ends_with(&[0, 0]) {
+        filter.push(0);
+        filter.push(0);
+    }
+    let title = wide("Select Lighthing Index (.lthg)");
+    let mut file_buf = vec![0u16; 32768];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
+        let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul])))
+    } else {
+        None
+    }
+}
+
+unsafe fn activate_window(hwnd: HWND) {
+    ShowWindow(hwnd, SW_SHOW);
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+    SetForegroundWindow(hwnd);
 }
 
 fn main() {
     enable_dpi_awareness();
 
     let args: Vec<String> = std::env::args().collect();
-    let mut index_path = default_index_path();
+    let mut explicit_index: Option<PathBuf> = None;
     let mut mode = StorageMode::SsdMmap;
     let mut smoke_test = false;
     let mut enable_ipc = true;
@@ -942,7 +991,7 @@ fn main() {
             "--index" => {
                 i += 1;
                 if i < args.len() {
-                    index_path = PathBuf::from(&args[i]);
+                    explicit_index = Some(PathBuf::from(&args[i]));
                 }
             }
             "--mode" => {
@@ -958,6 +1007,10 @@ fn main() {
         i += 1;
     }
 
+    if smoke_test {
+        attach_parent_console_if_needed();
+    }
+
     let cls_name = wide("LighthingWnd");
     let mutex_handle = if !smoke_test {
         unsafe {
@@ -965,8 +1018,7 @@ fn main() {
             if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
                 let existing = FindWindowW(cls_name.as_ptr(), null());
                 if !existing.is_null() {
-                    ShowWindow(existing, SW_RESTORE);
-                    SetForegroundWindow(existing);
+                    activate_window(existing);
                 }
                 CloseHandle(h);
                 return;
@@ -977,8 +1029,53 @@ fn main() {
         null_mut()
     };
 
+    let index_path = if let Some(p) = explicit_index {
+        p
+    } else if let Some(p) = lighthing_core::discover_index_path() {
+        p
+    } else if smoke_test {
+        eprintln!("No .lthg index found. Pass --index <file.lthg>.");
+        process::exit(1);
+    } else {
+        let msg = "No Lighthing index (.lthg) was found in %LOCALAPPDATA%\\Lighthing\\.\n\nClick YES to select an existing .lthg index file, or NO to exit.\n\nTip: Build an index first with:\n  lighthing-cli index --dir C:\\path --out %LOCALAPPDATA%\\Lighthing\\index.lthg\n  lighthing-cli index-ntfs --drives C,D --out %LOCALAPPDATA%\\Lighthing\\index.lthg";
+        let choice = unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(msg).as_ptr(),
+                wide("Lighthing — No Index Found").as_ptr(),
+                MB_YESNO | MB_ICONINFORMATION,
+            )
+        };
+        if choice == IDYES {
+            if let Some(p) = pick_index_file_dialog() {
+                p
+            } else {
+                if !mutex_handle.is_null() {
+                    unsafe {
+                        CloseHandle(mutex_handle);
+                    }
+                }
+                return;
+            }
+        } else {
+            if !mutex_handle.is_null() {
+                unsafe {
+                    CloseHandle(mutex_handle);
+                }
+            }
+            return;
+        }
+    };
+
     let engine = HybridEngine::open(&index_path, mode).unwrap_or_else(|e| {
-        eprintln!("Failed to open {}: {e}", index_path.display());
+        if smoke_test {
+            eprintln!("Failed to open {}: {e}", index_path.display());
+        } else {
+            show_error_box(
+                "Lighthing — Failed to Open Index",
+                &format!("Failed to open index:\n{}\n\n{e}", index_path.display()),
+            );
+        }
         process::exit(1);
     });
     let shared_engine = Arc::new(RwLock::new(engine));
@@ -1071,6 +1168,7 @@ fn main() {
 
     unsafe {
         let hinst = GetModuleHandleW(null());
+        let app_icon = LoadIconW(null_mut(), IDI_APPLICATION);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -1078,12 +1176,12 @@ fn main() {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: null_mut(),
+            hIcon: app_icon,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: (windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW + 1) as _,
             lpszMenuName: null(),
             lpszClassName: cls_name.as_ptr(),
-            hIconSm: null_mut(),
+            hIconSm: app_icon,
         };
         RegisterClassExW(&wc);
 
@@ -1104,7 +1202,15 @@ fn main() {
             st_ptr as *const _,
         );
         if hwnd.is_null() {
-            eprintln!("CreateWindowExW failed: {}", std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            if smoke_test {
+                eprintln!("CreateWindowExW failed: {err}");
+            } else {
+                show_error_box(
+                    "Lighthing — Window Error",
+                    &format!("CreateWindowExW failed: {err}"),
+                );
+            }
             process::exit(1);
         }
         *hwnd_slot.lock().unwrap() = hwnd as isize;
@@ -1113,6 +1219,7 @@ fn main() {
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
         }
+        trigger_query(&state);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
