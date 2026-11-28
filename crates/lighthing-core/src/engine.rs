@@ -4,8 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
 use std::sync::{OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use hashbrown::HashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -16,13 +17,13 @@ use crate::format::{
     ExtTable, FileHeader, MmapFile, BLOCK_SIZE, FLAG_IS_DIR, FLAG_NON_ASCII, FLAG_SIZE_OVERFLOW,
     FLAG_SIZE_UNKNOWN, PARENT_MASK,
 };
-use crate::overlay::DeltaOverlay;
+use crate::overlay::DeltaSnapshot;
 use crate::pinyin::{letter_mask_of_name, PinyinIndex};
 use crate::query::{
     as_single_ext_query, as_single_text_query, build_trigram_plan, compile_expr_with_opts,
     eval_entry_with_dir, expr_needs_dir_table, expr_needs_name_bytes, expr_required_pinyin_mask,
     expr_uses_pinyin, parse_query_with_opts, scan_block_substr, CompiledExpr, CompiledPathMatcher,
-    CompiledPred, SearchOptions, SortKey, TrigramPlan,
+    CompiledPred, FutureMtimeMode, SearchOptions, SortKey, TrigramPlan,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +112,46 @@ struct HitKey {
     is_dir: bool,
 }
 
-const DELTA_BIT: u32 = 1 << 31;
+pub const DELTA_BIT: u32 = 1 << 31;
+const FUTURE_MTIME_SKEW_SECS: u32 = 300;
+
+#[inline]
+fn effective_max_valid_mtime(opts: &SearchOptions) -> u32 {
+    let base = opts.now_unix_sec.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(u32::MAX, |d| d.as_secs().min(u32::MAX as u64) as u32)
+    });
+    base.saturating_add(FUTURE_MTIME_SKEW_SECS)
+}
+
+#[inline(always)]
+fn is_excluded_future_mtime(mt: u32, opts: &SearchOptions, max_valid: u32) -> bool {
+    opts.sort == SortKey::Modified
+        && opts.future_mtime_mode == FutureMtimeMode::Exclude
+        && mt > max_valid
+}
+
+#[inline(always)]
+fn modified_rank_val(mt: u32, mode: FutureMtimeMode, max_valid: u32, ascending: bool) -> u64 {
+    let base = if ascending {
+        mt as u64
+    } else {
+        (u32::MAX - mt) as u64
+    };
+    if mode == FutureMtimeMode::PushToEnd && mt > max_valid {
+        (1u64 << 32) | base
+    } else {
+        base
+    }
+}
+
+#[inline(always)]
+fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
+    cancel.is_some_and(|(atom, expected)| atom.load(AtomicOrd::Relaxed) != expected)
+}
+
+pub struct PreparedInRam(InRamData);
 
 struct InRamData {
     dirs: DirTable,
@@ -289,14 +329,23 @@ impl HybridEngine {
         })
     }
 
-    pub fn switch_mode(&mut self, new_mode: StorageMode) -> io::Result<()> {
-        if self.mode == new_mode {
-            return Ok(());
+    pub fn prepare_in_ram(&self) -> Option<PreparedInRam> {
+        if self.ram.is_some() {
+            None
+        } else {
+            Some(PreparedInRam(InRamData::load(&self.mmap, &self.header)))
         }
+    }
+
+    pub fn apply_mode_switch(&mut self, new_mode: StorageMode, prepared: Option<PreparedInRam>) {
         match new_mode {
             StorageMode::InMemory => {
                 if self.ram.is_none() {
-                    self.ram = Some(InRamData::load(&self.mmap, &self.header));
+                    self.ram = Some(
+                        prepared
+                            .map(|p| p.0)
+                            .unwrap_or_else(|| InRamData::load(&self.mmap, &self.header)),
+                    );
                 }
             }
             StorageMode::SsdMmap | StorageMode::SsdDirectCold => {
@@ -304,6 +353,18 @@ impl HybridEngine {
             }
         }
         self.mode = new_mode;
+    }
+
+    pub fn switch_mode(&mut self, new_mode: StorageMode) -> io::Result<()> {
+        if self.mode == new_mode {
+            return Ok(());
+        }
+        let prep = if new_mode == StorageMode::InMemory {
+            self.prepare_in_ram()
+        } else {
+            None
+        };
+        self.apply_mode_switch(new_mode, prep);
         Ok(())
     }
 
@@ -351,9 +412,9 @@ impl HybridEngine {
         self.exts.find_id(&ext).unwrap_or(0)
     }
 
-    /// Streams all non-deleted base entries plus live `DeltaOverlay` entries into `RawInputEntry`
+    /// Streams all non-deleted base entries plus live `DeltaSnapshot` entries into `RawInputEntry`
     /// records for zero-admin background snapshot compaction.
-    pub fn export_merged_entries(&self, overlay: Option<&DeltaOverlay>) -> Vec<RawInputEntry> {
+    pub fn export_merged_entries(&self, overlay: Option<&DeltaSnapshot>) -> Vec<RawInputEntry> {
         let n = self.header.num_entries();
         let nb = self.header.num_blocks();
         let paf = self.paf_slice();
@@ -428,13 +489,13 @@ impl HybridEngine {
             })
             .collect();
 
-        let live_added = overlay.map_or(0, DeltaOverlay::live_added_count);
+        let live_added = overlay.map_or(0, DeltaSnapshot::live_added_count);
         let mut merged = Vec::with_capacity(n + live_added);
         for mut v in per_block {
             merged.append(&mut v);
         }
         if let Some(ov) = overlay {
-            for de in &ov.added {
+            for de in ov.added.iter() {
                 if !de.deleted {
                     merged.push(RawInputEntry {
                         full_path: de.full_path.clone(),
@@ -582,27 +643,51 @@ impl HybridEngine {
         }
     }
 
-    /// Locates the index entry ID matching an exact full Windows path (e.g. from Run History)
-    /// using binary search on block-first sorted entry names.
+    #[inline]
+    pub fn is_entry_dir(&self, gid: usize) -> bool {
+        let paf = self.paf_slice();
+        gid < paf.len() && (paf[gid] & FLAG_IS_DIR) != 0
+    }
+
+    /// Locates the first index entry ID matching an exact full Windows path.
     pub fn find_entry_id_by_path(&self, full_path: &str) -> Option<u32> {
-        let trimmed = full_path.trim().trim_end_matches('\\');
+        self.find_all_entry_ids_by_path(full_path).into_iter().next()
+    }
+
+    /// Locates all base-index entry IDs matching an exact full Windows path
+    /// (preserving leading/trailing whitespace in NTFS names).
+    pub fn find_all_entry_ids_by_path(&self, full_path: &str) -> Vec<u32> {
+        let norm_buf = crate::overlay::normalize_win_path(full_path);
+        let trimmed = if norm_buf.len() == 3
+            && norm_buf.as_bytes()[1] == b':'
+            && norm_buf.ends_with('\\')
+        {
+            &norm_buf[..2]
+        } else {
+            norm_buf.as_str()
+        };
         if trimmed.is_empty() {
-            return None;
+            return Vec::new();
         }
         let (dir_str, name_str) = match trimmed.rfind('\\') {
             Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
             None => ("", trimmed),
         };
         if name_str.is_empty() {
-            return None;
+            return Vec::new();
         }
         let nb = self.header.num_blocks();
         if nb == 0 {
-            return None;
+            return Vec::new();
         }
         let n = self.header.num_entries();
         let paf = self.paf_slice();
         let name_target = name_str.as_bytes();
+        let dir_lower = if dir_str.is_ascii() {
+            None
+        } else {
+            Some(dir_str.to_lowercase())
+        };
 
         let mut lo = 0usize;
         let mut hi = nb;
@@ -618,6 +703,7 @@ impl HybridEngine {
         }
         let start_b = lo.saturating_sub(1);
         let mut dir_buf = String::with_capacity(260);
+        let mut matches = Vec::new();
 
         for b_idx in start_b..nb {
             let raw = self.decompress_block(b_idx);
@@ -633,17 +719,21 @@ impl HybridEngine {
                     let ename = &raw[start..pos];
                     match cmp_ascii_ci(ename, name_target) {
                         std::cmp::Ordering::Less => {}
-                        std::cmp::Ordering::Greater => return None,
+                        std::cmp::Ordering::Greater => return matches,
                         std::cmp::Ordering::Equal => {
                             let pid = paf[gid] & PARENT_MASK;
                             if pid == PARENT_MASK {
                                 if dir_str.is_empty() {
-                                    return Some(gid as u32);
+                                    matches.push(gid as u32);
                                 }
                             } else {
                                 self.reconstruct_dir_path(pid, &mut dir_buf);
-                                if dir_buf.eq_ignore_ascii_case(dir_str) {
-                                    return Some(gid as u32);
+                                let dir_ok = match &dir_lower {
+                                    None => dir_buf.eq_ignore_ascii_case(dir_str),
+                                    Some(dl) => dir_buf.to_lowercase() == *dl,
+                                };
+                                if dir_ok {
+                                    matches.push(gid as u32);
                                 }
                             }
                         }
@@ -653,7 +743,144 @@ impl HybridEngine {
                 }
             }
         }
+        matches
+    }
+
+    pub fn find_dir_id_by_path(&self, full_dir_path: &str) -> Option<u32> {
+        let norm_buf = crate::overlay::normalize_win_path(full_dir_path);
+        let clean = if norm_buf.len() == 3
+            && norm_buf.as_bytes()[1] == b':'
+            && norm_buf.ends_with('\\')
+        {
+            &norm_buf[..2]
+        } else {
+            norm_buf.as_str()
+        };
+        if clean.is_empty() {
+            return None;
+        }
+        let leaf = clean.rsplit('\\').next().unwrap_or(clean);
+        if leaf.is_empty() {
+            return None;
+        }
+        let leaf_bytes = leaf.as_bytes();
+        let clean_lower = if clean.is_ascii() {
+            None
+        } else {
+            Some(clean.to_lowercase())
+        };
+        let (dp, dno, dnb) = self.dir_slices();
+        let m = dp.len();
+        let mut dir_buf = String::with_capacity(260);
+        for d in 0..m {
+            let s = dno[d] as usize;
+            let e = dno[d + 1] as usize;
+            if cmp_ascii_ci(&dnb[s..e], leaf_bytes) == std::cmp::Ordering::Equal {
+                self.reconstruct_dir_path(d as u32, &mut dir_buf);
+                let eq = match &clean_lower {
+                    None => dir_buf.eq_ignore_ascii_case(clean),
+                    Some(cl) => dir_buf.to_lowercase() == *cl,
+                };
+                if eq {
+                    return Some(d as u32);
+                }
+            }
+        }
         None
+    }
+
+    pub fn collect_dir_descendant_ids(&self, full_dir_path: &str) -> Vec<u32> {
+        let Some(root_did) = self.find_dir_id_by_path(full_dir_path) else {
+            return Vec::new();
+        };
+        let (dp, _, _) = self.dir_slices();
+        let m = dp.len();
+        if m == 0 || root_did as usize >= m {
+            return Vec::new();
+        }
+        let mut state = vec![0u8; m];
+        state[root_did as usize] = 2;
+        let mut chain = Vec::with_capacity(32);
+        for d in 0..m {
+            if state[d] != 0 {
+                continue;
+            }
+            chain.clear();
+            let mut cur = d as u32;
+            let resolved = loop {
+                let ci = cur as usize;
+                if ci >= m {
+                    break 1u8;
+                }
+                if state[ci] != 0 {
+                    break state[ci];
+                }
+                if chain.contains(&cur) {
+                    break 1u8;
+                }
+                chain.push(cur);
+                let p = dp[ci];
+                if p == u32::MAX || p == cur {
+                    break 1u8;
+                }
+                cur = p;
+            };
+            for &node in &chain {
+                state[node as usize] = resolved;
+            }
+        }
+
+        let paf = self.paf_slice();
+        let n = self.header.num_entries();
+        if n >= 200_000 {
+            let chunk = 262_144usize;
+            let num_chunks = n.div_ceil(chunk);
+            let parts: Vec<Vec<u32>> = (0..num_chunks)
+                .into_par_iter()
+                .map(|c| {
+                    let s = c * chunk;
+                    let e = (s + chunk).min(n);
+                    let mut out = Vec::new();
+                    for (off, &f) in paf[s..e].iter().enumerate() {
+                        let pid = f & PARENT_MASK;
+                        if pid != PARENT_MASK && (pid as usize) < m && state[pid as usize] == 2 {
+                            out.push((s + off) as u32);
+                        }
+                    }
+                    out
+                })
+                .collect();
+            let total_len: usize = parts.iter().map(Vec::len).sum();
+            let mut merged = Vec::with_capacity(total_len);
+            for mut p in parts {
+                merged.append(&mut p);
+            }
+            merged
+        } else {
+            let mut out = Vec::new();
+            for (gid, &f) in paf[..n].iter().enumerate() {
+                let pid = f & PARENT_MASK;
+                if pid != PARENT_MASK && (pid as usize) < m && state[pid as usize] == 2 {
+                    out.push(gid as u32);
+                }
+            }
+            out
+        }
+    }
+
+    pub fn resolve_remove_base_ids(&self, clean_path: &str, hint_is_dir: bool) -> (Vec<u32>, bool) {
+        let mut ids = self.find_all_entry_ids_by_path(clean_path);
+        let is_base_dir = hint_is_dir
+            || ids.iter().any(|&gid| self.is_entry_dir(gid as usize))
+            || self.find_dir_id_by_path(clean_path).is_some();
+        if is_base_dir {
+            ids.extend(self.collect_dir_descendant_ids(clean_path));
+        }
+        if ids.len() > 1 {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        (ids, is_base_dir)
     }
 
     pub fn private_heap_estimate_bytes(&self) -> usize {
@@ -810,7 +1037,7 @@ impl HybridEngine {
         entry_name_from_block(&blk, local).to_vec()
     }
 
-    pub fn materialize_entry(&self, entry_id: u32, overlay: Option<&DeltaOverlay>) -> SearchHit {
+    pub fn materialize_entry(&self, entry_id: u32, overlay: Option<&DeltaSnapshot>) -> SearchHit {
         if (entry_id & DELTA_BIT) != 0 {
             let idx = (entry_id & !DELTA_BIT) as usize;
             if let Some(de) = overlay.and_then(|ov| ov.added.get(idx)) {
@@ -1009,7 +1236,7 @@ impl HybridEngine {
         }
     }
 
-    pub fn search(&self, opts: &SearchOptions, overlay: Option<&DeltaOverlay>) -> SearchStats {
+    pub fn search(&self, opts: &SearchOptions, overlay: Option<&DeltaSnapshot>) -> SearchStats {
         let t0 = Instant::now();
         let cold_ssd = self.mode == StorageMode::SsdDirectCold;
         let compiled = self.compile_for_opts(opts);
@@ -1030,8 +1257,9 @@ impl HybridEngine {
         }
 
         let keep_limit = opts.offset.saturating_add(opts.limit);
-        let (total_hits, total_size_bytes, keys, blocks_scanned, ssd_bytes_read) =
-            self.run_compiled_query(&compiled, opts, keep_limit, overlay, cold_ssd);
+        let (total_hits, total_size_bytes, keys, blocks_scanned, ssd_bytes_read) = self
+            .run_compiled_query(&compiled, opts, keep_limit, overlay, cold_ssd, None)
+            .unwrap_or((0, 0, Vec::new(), 0, 0));
 
         let paged: Vec<HitKey> = if opts.limit == 0 || opts.offset >= keys.len() {
             Vec::new()
@@ -1058,12 +1286,29 @@ impl HybridEngine {
         &self,
         opts: &SearchOptions,
         max_id_cap: usize,
-        overlay: Option<&DeltaOverlay>,
+        overlay: Option<&DeltaSnapshot>,
     ) -> VirtualSearchResult {
+        self.search_virtual_cancellable(opts, max_id_cap, overlay, None)
+            .expect("non-cancellable search cannot cancel")
+    }
+
+    pub fn search_virtual_cancellable(
+        &self,
+        opts: &SearchOptions,
+        max_id_cap: usize,
+        overlay: Option<&DeltaSnapshot>,
+        cancel: Option<(&AtomicU64, u64)>,
+    ) -> Option<VirtualSearchResult> {
+        if is_cancelled(cancel) {
+            return None;
+        }
         let t0 = Instant::now();
         let nb = self.header.num_blocks();
         let n = self.header.num_entries();
         let compiled = self.compile_for_opts(opts);
+        if is_cancelled(cancel) {
+            return None;
+        }
 
         let ef_opt = as_entry_filter(&compiled);
         if ef_opt == Some(EntryFilter::All)
@@ -1071,7 +1316,7 @@ impl HybridEngine {
             && !opts.folders_first
             && overlay.is_none_or(|o| !o.has_live_added() && o.deleted_count() == 0)
         {
-            return VirtualSearchResult {
+            return Some(VirtualSearchResult {
                 backing: VirtualBacking::AllById {
                     total: n,
                     ascending: opts.ascending,
@@ -1081,7 +1326,7 @@ impl HybridEngine {
                 blocks_scanned: 0,
                 blocks_total: nb,
                 ssd_bytes_read: 0,
-            };
+            });
         }
 
         let mut virtual_opts = opts.clone();
@@ -1091,29 +1336,35 @@ impl HybridEngine {
 
         if let Some(ef) = ef_opt {
             let (total_hits, _, keys, ssd_bytes_read) =
-                self.empty_query_keys_fast(&virtual_opts, ef, overlay, false);
+                self.empty_query_keys_fast(&virtual_opts, ef, overlay, false, cancel)?;
+            if is_cancelled(cancel) {
+                return None;
+            }
             let ids = keys.into_iter().map(|k| k.id).collect();
-            return VirtualSearchResult {
+            return Some(VirtualSearchResult {
                 backing: VirtualBacking::HitIds(ids),
                 total_hits,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 blocks_scanned: 0,
                 blocks_total: nb,
                 ssd_bytes_read,
-            };
+            });
         }
 
         let (total_hits, _, keys, blocks_scanned, ssd_bytes_read) =
-            self.run_compiled_query(&compiled, &virtual_opts, max_id_cap, overlay, false);
+            self.run_compiled_query(&compiled, &virtual_opts, max_id_cap, overlay, false, cancel)?;
+        if is_cancelled(cancel) {
+            return None;
+        }
         let ids = keys.into_iter().map(|k| k.id).collect();
-        VirtualSearchResult {
+        Some(VirtualSearchResult {
             backing: VirtualBacking::HitIds(ids),
             total_hits,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             blocks_scanned,
             blocks_total: nb,
             ssd_bytes_read,
-        }
+        })
     }
 
     fn get_dir_ranks(&self) -> &[u32] {
@@ -1215,9 +1466,14 @@ impl HybridEngine {
         compiled: &CompiledExpr,
         opts: &SearchOptions,
         keep_limit: usize,
-        overlay: Option<&DeltaOverlay>,
+        overlay: Option<&DeltaSnapshot>,
         cold_ssd: bool,
-    ) -> (usize, u64, Vec<HitKey>, usize, u64) {
+        cancel: Option<(&AtomicU64, u64)>,
+    ) -> Option<(usize, u64, Vec<HitKey>, usize, u64)> {
+        if is_cancelled(cancel) {
+            return None;
+        }
+        let max_valid = effective_max_valid_mtime(opts);
         let nb = self.header.num_blocks();
         let pinyin_active = opts.pinyin && expr_uses_pinyin(compiled);
         let plan = build_trigram_plan(compiled);
@@ -1231,11 +1487,14 @@ impl HybridEngine {
             let mut wrap = None;
             self.eval_plan(&plan, &mut wrap, &mut plan_ssd_bytes)
         };
+        if is_cancelled(cancel) {
+            return None;
+        }
 
         let skip_pass1 = cand_blocks_opt.as_ref().is_some_and(Vec::is_empty);
         if skip_pass1 && !pinyin_active {
             let (total_hits, total_size, keys) =
-                if overlay.is_some_and(DeltaOverlay::has_live_added) {
+                if overlay.is_some_and(DeltaSnapshot::has_live_added) {
                     self.finalize_acc(
                         ChunkAcc::new(opts, keep_limit),
                         compiled,
@@ -1243,11 +1502,12 @@ impl HybridEngine {
                         opts,
                         keep_limit,
                         None,
+                        max_valid,
                     )
                 } else {
                     (0, 0, Vec::new())
                 };
-            return (total_hits, total_size, keys, 0, plan_ssd_bytes);
+            return Some((total_hits, total_size, keys, 0, plan_ssd_bytes));
         }
 
         let single_text =
@@ -1294,6 +1554,9 @@ impl HybridEngine {
                             },
                             |(dh, mut io_buf, mut decomp, mut raw_buf, mut acc, mut local_ids),
                              (bs, be)| {
+                                if is_cancelled(cancel) {
+                                    return (dh, io_buf, decomp, raw_buf, acc, local_ids);
+                                }
                                 let off_s = self.block_offsets[bs];
                                 let off_e = self.block_offsets[be];
                                 let (chunk_bytes, read_bytes) = dh
@@ -1305,6 +1568,9 @@ impl HybridEngine {
                                     .unwrap();
                                 ssd_bytes.fetch_add(read_bytes, AtomicOrd::Relaxed);
                                 for b_idx in bs..be {
+                                    if is_cancelled(cancel) {
+                                        break;
+                                    }
                                     let rel_s = (self.block_offsets[b_idx] - off_s) as usize;
                                     let rel_e = (self.block_offsets[b_idx + 1] - off_s) as usize;
                                     let rlen = self.raw_block_lens[b_idx] as usize;
@@ -1325,6 +1591,7 @@ impl HybridEngine {
                                         opts,
                                         dir_ranks,
                                         pinyin_active,
+                                        max_valid,
                                         &mut local_ids,
                                         &mut acc,
                                     );
@@ -1354,9 +1621,15 @@ impl HybridEngine {
                                 )
                             },
                             |(mut decomp, mut raw_buf, mut local_ids, mut acc), c| {
+                                if is_cancelled(cancel) {
+                                    return (decomp, raw_buf, local_ids, acc);
+                                }
                                 let bs = c * chunk_blocks;
                                 let be = (bs + chunk_blocks).min(nb);
                                 for b_idx in bs..be {
+                                    if is_cancelled(cancel) {
+                                        break;
+                                    }
                                     if let Some(eids) = single_ext {
                                         self.eval_ext_only_block(
                                             b_idx,
@@ -1364,6 +1637,7 @@ impl HybridEngine {
                                             overlay,
                                             opts,
                                             dir_ranks,
+                                            max_valid,
                                             &mut acc,
                                         );
                                         continue;
@@ -1375,6 +1649,7 @@ impl HybridEngine {
                                             overlay,
                                             opts,
                                             dir_ranks,
+                                            max_valid,
                                             &mut acc,
                                         );
                                         continue;
@@ -1396,6 +1671,7 @@ impl HybridEngine {
                                         opts,
                                         dir_ranks,
                                         pinyin_active,
+                                        max_valid,
                                         &mut local_ids,
                                         &mut acc,
                                     );
@@ -1450,6 +1726,9 @@ impl HybridEngine {
                             },
                             |(dh, mut io_buf, mut decomp, mut raw_buf, mut local_ids, mut acc),
                              (si, sj)| {
+                                if is_cancelled(cancel) {
+                                    return (dh, io_buf, decomp, raw_buf, local_ids, acc);
+                                }
                                 let first_b = cands[si] as usize;
                                 let last_b = cands[sj - 1] as usize;
                                 let off_s = self.block_offsets[first_b];
@@ -1463,6 +1742,9 @@ impl HybridEngine {
                                     .unwrap();
                                 ssd_bytes.fetch_add(r, AtomicOrd::Relaxed);
                                 for &b_u16 in &cands[si..sj] {
+                                    if is_cancelled(cancel) {
+                                        break;
+                                    }
                                     let b_idx = b_u16 as usize;
                                     if let Some(eids) = single_ext {
                                         self.eval_ext_only_block(
@@ -1471,6 +1753,7 @@ impl HybridEngine {
                                             overlay,
                                             opts,
                                             dir_ranks,
+                                            max_valid,
                                             &mut acc,
                                         );
                                         continue;
@@ -1482,6 +1765,7 @@ impl HybridEngine {
                                             overlay,
                                             opts,
                                             dir_ranks,
+                                            max_valid,
                                             &mut acc,
                                         );
                                         continue;
@@ -1503,6 +1787,7 @@ impl HybridEngine {
                                         opts,
                                         dir_ranks,
                                         pinyin_active,
+                                        max_valid,
                                         &mut local_ids,
                                         &mut acc,
                                     );
@@ -1530,7 +1815,13 @@ impl HybridEngine {
                                 )
                             },
                             |(mut decomp, mut raw_buf, mut local_ids, mut acc), grp| {
+                                if is_cancelled(cancel) {
+                                    return (decomp, raw_buf, local_ids, acc);
+                                }
                                 for &b_u16 in grp {
+                                    if is_cancelled(cancel) {
+                                        break;
+                                    }
                                     let b_idx = b_u16 as usize;
                                     if let Some(eids) = single_ext {
                                         self.eval_ext_only_block(
@@ -1539,6 +1830,7 @@ impl HybridEngine {
                                             overlay,
                                             opts,
                                             dir_ranks,
+                                            max_valid,
                                             &mut acc,
                                         );
                                         continue;
@@ -1550,6 +1842,7 @@ impl HybridEngine {
                                             overlay,
                                             opts,
                                             dir_ranks,
+                                            max_valid,
                                             &mut acc,
                                         );
                                         continue;
@@ -1571,6 +1864,7 @@ impl HybridEngine {
                                         opts,
                                         dir_ranks,
                                         pinyin_active,
+                                        max_valid,
                                         &mut local_ids,
                                         &mut acc,
                                     );
@@ -1588,6 +1882,10 @@ impl HybridEngine {
             }
         };
 
+        if is_cancelled(cancel) {
+            return None;
+        }
+
         if pinyin_active {
             let pidx = self.get_pinyin_index();
             if !pidx.is_empty() {
@@ -1602,6 +1900,9 @@ impl HybridEngine {
                     .fold(
                         || ChunkAcc::new(opts, keep_limit),
                         |mut acc, c| {
+                            if is_cancelled(cancel) {
+                                return acc;
+                            }
                             let s = c * chunk_sz;
                             let e = (s + chunk_sz).min(pidx.len());
                             for i in s..e {
@@ -1612,9 +1913,12 @@ impl HybridEngine {
                                 if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
                                     continue;
                                 }
+                                let mt = mtimes[gid];
+                                if is_excluded_future_mtime(mt, opts, max_valid) {
+                                    continue;
+                                }
                                 let f = paf[gid];
                                 let sz = self.entry_size(gid);
-                                let mt = mtimes[gid];
                                 if eval_entry_with_dir(
                                     compiled,
                                     pidx.name_at(i),
@@ -1631,6 +1935,7 @@ impl HybridEngine {
                                         mtimes,
                                         opts,
                                         dir_ranks,
+                                        max_valid,
                                         &mut acc,
                                     );
                                 }
@@ -1646,17 +1951,29 @@ impl HybridEngine {
             }
         }
 
-        let (total_hits, total_size, keys) =
-            self.finalize_acc(merged_acc, compiled, overlay, opts, keep_limit, dir_ranks);
-        (
+        if is_cancelled(cancel) {
+            return None;
+        }
+
+        let (total_hits, total_size, keys) = self.finalize_acc(
+            merged_acc,
+            compiled,
+            overlay,
+            opts,
+            keep_limit,
+            dir_ranks,
+            max_valid,
+        );
+        Some((
             total_hits,
             total_size,
             keys,
             blocks_scanned,
             ssd_bytes.load(AtomicOrd::Relaxed),
-        )
+        ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn make_rank_entry(
         &self,
@@ -1666,12 +1983,28 @@ impl HybridEngine {
         mtimes: &[u32],
         dir_ranks: Option<&[u32]>,
         opts: &SearchOptions,
+        max_valid: u32,
     ) -> RankEntry {
         let is_dir = (f & FLAG_IS_DIR) != 0;
+        if opts.sort == SortKey::Modified {
+            let ordered = modified_rank_val(
+                mtimes[gid],
+                opts.future_mtime_mode,
+                max_valid,
+                opts.ascending,
+            );
+            return RankEntry::new_preordered(
+                gid as u32,
+                is_dir,
+                ordered,
+                opts.ascending,
+                opts.folders_first,
+            );
+        }
         let raw_primary = match opts.sort {
             SortKey::Name => gid as u64,
             SortKey::Size => sz_opt.unwrap_or(0),
-            SortKey::Modified => mtimes[gid] as u64,
+            SortKey::Modified => unreachable!(),
             SortKey::Path => dir_rank_of(dir_ranks.unwrap_or(&[]), f & PARENT_MASK) as u64,
         };
         RankEntry::new(
@@ -1693,20 +2026,15 @@ impl HybridEngine {
         mtimes: &[u32],
         opts: &SearchOptions,
         dir_ranks: Option<&[u32]>,
+        max_valid: u32,
         acc: &mut ChunkAcc,
     ) {
         let is_dir = (f & FLAG_IS_DIR) != 0;
         if opts.sort == SortKey::Name {
             acc.push_fast_name(gid as u32, is_dir, sz_opt);
         } else {
-            let raw_primary = match opts.sort {
-                SortKey::Name => gid as u64,
-                SortKey::Size => sz_opt.unwrap_or(0),
-                SortKey::Modified => mtimes[gid] as u64,
-                SortKey::Path => dir_rank_of(dir_ranks.unwrap_or(&[]), f & PARENT_MASK) as u64,
-            };
             acc.push_rank(
-                RankEntry::new(gid as u32, is_dir, raw_primary, opts.ascending, opts.folders_first),
+                self.make_rank_entry(gid, f, sz_opt, mtimes, dir_ranks, opts, max_valid),
                 is_dir,
                 sz_opt,
             );
@@ -1720,10 +2048,11 @@ impl HybridEngine {
         raw: &[u8],
         single_text: Option<(&str, bool)>,
         compiled: &CompiledExpr,
-        overlay: Option<&DeltaOverlay>,
+        overlay: Option<&DeltaSnapshot>,
         opts: &SearchOptions,
         dir_ranks: Option<&[u32]>,
         skip_non_ascii: bool,
+        max_valid: u32,
         local_ids: &mut Vec<u16>,
         acc: &mut ChunkAcc,
     ) {
@@ -1740,12 +2069,15 @@ impl HybridEngine {
                 if gid >= paf.len() || overlay.is_some_and(|ov| ov.is_deleted(gid)) {
                     continue;
                 }
+                if is_excluded_future_mtime(mtimes[gid], opts, max_valid) {
+                    continue;
+                }
                 let f = paf[gid];
                 if skip_non_ascii && (f & FLAG_NON_ASCII) != 0 {
                     continue;
                 }
                 let sz = self.entry_size(gid);
-                self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, acc);
+                self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, max_valid, acc);
             }
         } else {
             let base_idx = b_idx * BLOCK_SIZE;
@@ -1758,21 +2090,25 @@ impl HybridEngine {
                 if byte == 0 {
                     let gid = base_idx + local;
                     if gid < paf.len() && !overlay.is_some_and(|ov| ov.is_deleted(gid)) {
-                        let f = paf[gid];
-                        if !(skip_non_ascii && (f & FLAG_NON_ASCII) != 0) {
-                            let sz = self.entry_size(gid);
-                            let mt = mtimes[gid];
-                            let name = &raw[start..pos];
-                            if eval_entry_with_dir(
-                                compiled,
-                                name,
-                                f,
-                                exts[gid],
-                                sz,
-                                mt,
-                                &mut |pid, out| self.reconstruct_dir_path(pid, out),
-                            ) {
-                                self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, acc);
+                        let mt = mtimes[gid];
+                        if !is_excluded_future_mtime(mt, opts, max_valid) {
+                            let f = paf[gid];
+                            if !(skip_non_ascii && (f & FLAG_NON_ASCII) != 0) {
+                                let sz = self.entry_size(gid);
+                                let name = &raw[start..pos];
+                                if eval_entry_with_dir(
+                                    compiled,
+                                    name,
+                                    f,
+                                    exts[gid],
+                                    sz,
+                                    mt,
+                                    &mut |pid, out| self.reconstruct_dir_path(pid, out),
+                                ) {
+                                    self.push_entry_into_acc(
+                                        gid, f, sz, mtimes, opts, dir_ranks, max_valid, acc,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1783,13 +2119,15 @@ impl HybridEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_ext_only_block(
         &self,
         b_idx: usize,
         ext_ids: &[u16],
-        overlay: Option<&DeltaOverlay>,
+        overlay: Option<&DeltaSnapshot>,
         opts: &SearchOptions,
         dir_ranks: Option<&[u32]>,
+        max_valid: u32,
         acc: &mut ChunkAcc,
     ) {
         let base_idx = b_idx * BLOCK_SIZE;
@@ -1805,20 +2143,25 @@ impl HybridEngine {
                 if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
                     continue;
                 }
+                if is_excluded_future_mtime(mtimes[gid], opts, max_valid) {
+                    continue;
+                }
                 let f = paf[gid];
                 let sz = if need_sz { self.entry_size(gid) } else { None };
-                self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, acc);
+                self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, max_valid, acc);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_meta_only_block(
         &self,
         b_idx: usize,
         compiled: &CompiledExpr,
-        overlay: Option<&DeltaOverlay>,
+        overlay: Option<&DeltaSnapshot>,
         opts: &SearchOptions,
         dir_ranks: Option<&[u32]>,
+        max_valid: u32,
         acc: &mut ChunkAcc,
     ) {
         let base_idx = b_idx * BLOCK_SIZE;
@@ -1830,9 +2173,12 @@ impl HybridEngine {
             if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
                 continue;
             }
+            let mt = mtimes[gid];
+            if is_excluded_future_mtime(mt, opts, max_valid) {
+                continue;
+            }
             let f = paf[gid];
             let sz = self.entry_size(gid);
-            let mt = mtimes[gid];
             if eval_entry_with_dir(
                 compiled,
                 b"",
@@ -1842,7 +2188,7 @@ impl HybridEngine {
                 mt,
                 &mut |pid, out| self.reconstruct_dir_path(pid, out),
             ) {
-                self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, acc);
+                self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, max_valid, acc);
             }
         }
     }
@@ -1851,14 +2197,15 @@ impl HybridEngine {
         &self,
         opts: &SearchOptions,
         ef: EntryFilter,
-        overlay: Option<&DeltaOverlay>,
+        overlay: Option<&DeltaSnapshot>,
         cold_ssd: bool,
     ) -> (usize, u64, Vec<SearchHit>, u64) {
         let keep_limit = opts.offset.saturating_add(opts.limit);
         let mut copy_opts = opts.clone();
         copy_opts.limit = keep_limit;
-        let (total_hits, total_size, keys, ssd_bytes) =
-            self.empty_query_keys_fast(&copy_opts, ef, overlay, cold_ssd);
+        let (total_hits, total_size, keys, ssd_bytes) = self
+            .empty_query_keys_fast(&copy_opts, ef, overlay, cold_ssd, None)
+            .unwrap_or((0, 0, Vec::new(), 0));
         let paged: Vec<HitKey> = if opts.limit == 0 || opts.offset >= keys.len() {
             Vec::new()
         } else {
@@ -1869,10 +2216,10 @@ impl HybridEngine {
         (total_hits, total_size, hits, ssd_bytes)
     }
 
-    fn count_filtered_entries(&self, ef: EntryFilter, overlay: Option<&DeltaOverlay>) -> usize {
+    fn count_filtered_entries(&self, ef: EntryFilter, overlay: Option<&DeltaSnapshot>) -> usize {
         let n = self.header.num_entries();
         if ef == EntryFilter::All {
-            return n.saturating_sub(overlay.map_or(0, DeltaOverlay::deleted_count));
+            return n.saturating_sub(overlay.map_or(0, DeltaSnapshot::deleted_count));
         }
         let paf = self.paf_slice();
         let chunk = 262_144usize;
@@ -1901,16 +2248,25 @@ impl HybridEngine {
         &self,
         opts: &SearchOptions,
         ef: EntryFilter,
-        overlay: Option<&DeltaOverlay>,
+        overlay: Option<&DeltaSnapshot>,
         cold_ssd: bool,
-    ) -> (usize, u64, Vec<HitKey>, u64) {
+        cancel: Option<(&AtomicU64, u64)>,
+    ) -> Option<(usize, u64, Vec<HitKey>, u64)> {
+        if is_cancelled(cancel) {
+            return None;
+        }
+        let max_valid = effective_max_valid_mtime(opts);
         let n = self.header.num_entries();
         let paf = self.paf_slice();
         let mtimes = self.mtime_sec_slice();
         let keep_limit = opts.limit;
-        let has_added = overlay.is_some_and(DeltaOverlay::has_live_added);
+        let compiled_filter = match ef {
+            EntryFilter::All => CompiledExpr::All,
+            EntryFilter::FilesOnly => CompiledExpr::Pred(CompiledPred::FileOnly),
+            EntryFilter::FoldersOnly => CompiledExpr::Pred(CompiledPred::FolderOnly),
+        };
 
-        if opts.sort == SortKey::Name && !has_added {
+        if opts.sort == SortKey::Name {
             let mut dir_keys = Vec::with_capacity(keep_limit.min(4096));
             let mut file_keys = Vec::with_capacity(if opts.folders_first && ef == EntryFilter::All {
                 keep_limit.min(4096)
@@ -1924,7 +2280,10 @@ impl HybridEngine {
                 Box::new((0..n).rev())
             };
             let need_early_stop = !opts.compute_total_size && ef == EntryFilter::All;
-            for gid in iter {
+            for (step_idx, gid) in iter.enumerate() {
+                if (step_idx & 0x3FFF) == 0 && is_cancelled(cancel) {
+                    return None;
+                }
                 if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
                     continue;
                 }
@@ -1964,12 +2323,26 @@ impl HybridEngine {
                     break;
                 }
             }
+            if is_cancelled(cancel) {
+                return None;
+            }
             if opts.folders_first && ef != EntryFilter::FoldersOnly && dir_keys.len() < keep_limit {
                 let need = keep_limit - dir_keys.len();
                 dir_keys.extend(file_keys.into_iter().take(need));
             }
             let total = self.count_filtered_entries(ef, overlay);
-            return (total, total_size, dir_keys, 0);
+            let (total, total_size) = self.merge_overlay_added(
+                &mut dir_keys,
+                total,
+                total_size,
+                &compiled_filter,
+                overlay,
+                opts,
+                keep_limit,
+                None,
+                max_valid,
+            );
+            return Some((total, total_size, dir_keys, 0));
         }
 
         if cold_ssd && matches!(opts.sort, SortKey::Size | SortKey::Modified) {
@@ -1993,6 +2366,9 @@ impl HybridEngine {
                         )
                     },
                     |(dh, mut b_paf, mut b_sc, mut b_mt, mut acc), c| {
+                        if is_cancelled(cancel) {
+                            return (dh, b_paf, b_sc, b_mt, acc);
+                        }
                         let s = c * chunk;
                         let e = (s + chunk).min(n);
                         let cnt = e - s;
@@ -2020,6 +2396,10 @@ impl HybridEngine {
                             if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
                                 continue;
                             }
+                            let mt = cmt[local];
+                            if is_excluded_future_mtime(mt, opts, max_valid) {
+                                continue;
+                            }
                             let f = cpaf[local];
                             let is_dir = (f & FLAG_IS_DIR) != 0;
                             if !ef.matches(is_dir) {
@@ -2032,22 +2412,29 @@ impl HybridEngine {
                             } else {
                                 Some(csc[local] as u64)
                             };
-                            let raw_primary = if opts.sort == SortKey::Size {
-                                sz_opt.unwrap_or(0)
-                            } else {
-                                cmt[local] as u64
-                            };
-                            acc.push_rank(
+                            let rank = if opts.sort == SortKey::Size {
                                 RankEntry::new(
                                     gid as u32,
                                     is_dir,
-                                    raw_primary,
+                                    sz_opt.unwrap_or(0),
                                     opts.ascending,
                                     opts.folders_first,
-                                ),
-                                is_dir,
-                                sz_opt,
-                            );
+                                )
+                            } else {
+                                RankEntry::new_preordered(
+                                    gid as u32,
+                                    is_dir,
+                                    modified_rank_val(
+                                        mt,
+                                        opts.future_mtime_mode,
+                                        max_valid,
+                                        opts.ascending,
+                                    ),
+                                    opts.ascending,
+                                    opts.folders_first,
+                                )
+                            };
+                            acc.push_rank(rank, is_dir, sz_opt);
                         }
                         (dh, b_paf, b_sc, b_mt, acc)
                     },
@@ -2057,25 +2444,18 @@ impl HybridEngine {
                     a.merge_from(b);
                     a
                 });
-            let compiled_filter = match ef {
-                EntryFilter::All => CompiledExpr::All,
-                EntryFilter::FilesOnly => CompiledExpr::Pred(CompiledPred::FileOnly),
-                EntryFilter::FoldersOnly => CompiledExpr::Pred(CompiledPred::FolderOnly),
-            };
+            if is_cancelled(cancel) {
+                return None;
+            }
             let (total, total_size, keys) =
-                self.finalize_acc(acc, &compiled_filter, overlay, opts, keep_limit, None);
-            return (total, total_size, keys, ssd_bytes.load(AtomicOrd::Relaxed));
+                self.finalize_acc(acc, &compiled_filter, overlay, opts, keep_limit, None, max_valid);
+            return Some((total, total_size, keys, ssd_bytes.load(AtomicOrd::Relaxed)));
         }
 
         let dir_ranks = if opts.sort == SortKey::Path {
             Some(self.get_dir_ranks())
         } else {
             None
-        };
-        let compiled_filter = match ef {
-            EntryFilter::All => CompiledExpr::All,
-            EntryFilter::FilesOnly => CompiledExpr::Pred(CompiledPred::FileOnly),
-            EntryFilter::FoldersOnly => CompiledExpr::Pred(CompiledPred::FolderOnly),
         };
         let need_sz = opts.sort == SortKey::Size || opts.compute_total_size;
         let chunk = 262_144usize;
@@ -2087,11 +2467,17 @@ impl HybridEngine {
                 .fold(
                     || (0usize, 0u64, CompactTopK::new(keep_limit)),
                     |(mut cnt, mut tsz, mut tk), c| {
+                        if is_cancelled(cancel) {
+                            return (cnt, tsz, tk);
+                        }
                         let s = c * chunk;
                         let e = (s + chunk).min(n);
                         for (off, &f) in paf[s..e].iter().enumerate() {
                             let gid = s + off;
                             if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
+                                continue;
+                            }
+                            if is_excluded_future_mtime(mtimes[gid], opts, max_valid) {
                                 continue;
                             }
                             let is_dir = (f & FLAG_IS_DIR) != 0;
@@ -2105,7 +2491,7 @@ impl HybridEngine {
                             }
                             if keep_limit > 0 {
                                 tk.push(self.make_rank_entry(
-                                    gid, f, sz_opt, mtimes, dir_ranks, opts,
+                                    gid, f, sz_opt, mtimes, dir_ranks, opts, max_valid,
                                 ));
                             }
                         }
@@ -2121,6 +2507,9 @@ impl HybridEngine {
                         (c1 + c2, s1.saturating_add(s2), t1)
                     },
                 );
+            if is_cancelled(cancel) {
+                return None;
+            }
             let mut items = topk.heap.into_vec();
             items.sort_unstable();
             let mut keys: Vec<HitKey> = items
@@ -2141,8 +2530,9 @@ impl HybridEngine {
                 opts,
                 keep_limit,
                 dir_ranks,
+                max_valid,
             );
-            return (total, total_size, keys, 0);
+            return Some((total, total_size, keys, 0));
         }
 
         // Large Top-K (GUI Stage 2, e.g. keep_limit = 250,000): Exact Sampled-Pivot Parallel Top-K
@@ -2152,11 +2542,17 @@ impl HybridEngine {
                 .fold(
                     || (0usize, 0u64, Vec::new()),
                     |(mut cnt, mut tsz, mut v), c| {
+                        if is_cancelled(cancel) {
+                            return (cnt, tsz, v);
+                        }
                         let s = c * chunk;
                         let e = (s + chunk).min(n);
                         for (off, &f) in paf[s..e].iter().enumerate() {
                             let gid = s + off;
                             if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
+                                continue;
+                            }
+                            if is_excluded_future_mtime(mtimes[gid], opts, max_valid) {
                                 continue;
                             }
                             let is_dir = (f & FLAG_IS_DIR) != 0;
@@ -2168,7 +2564,9 @@ impl HybridEngine {
                             if opts.compute_total_size && !is_dir {
                                 tsz = tsz.saturating_add(sz_opt.unwrap_or(0));
                             }
-                            v.push(self.make_rank_entry(gid, f, sz_opt, mtimes, dir_ranks, opts));
+                            v.push(self.make_rank_entry(
+                                gid, f, sz_opt, mtimes, dir_ranks, opts, max_valid,
+                            ));
                         }
                         (cnt, tsz, v)
                     },
@@ -2180,6 +2578,9 @@ impl HybridEngine {
                         (c1 + c2, s1.saturating_add(s2), v1)
                     },
                 );
+            if is_cancelled(cancel) {
+                return None;
+            }
             collected.par_sort_unstable();
             collected.truncate(keep_limit);
             let mut keys: Vec<HitKey> = collected
@@ -2200,8 +2601,9 @@ impl HybridEngine {
                 opts,
                 keep_limit,
                 dir_ranks,
+                max_valid,
             );
-            return (total, total_size, keys, 0);
+            return Some((total, total_size, keys, 0));
         }
 
         // Sample up to 16,384 evenly-spaced entries to estimate the K-th rank pivot.
@@ -2211,7 +2613,9 @@ impl HybridEngine {
         let mut samples_visited = 0usize;
         let mut g = 0usize;
         while g < n {
-            if !overlay.is_some_and(|ov| ov.is_deleted(g)) {
+            if !overlay.is_some_and(|ov| ov.is_deleted(g))
+                && !is_excluded_future_mtime(mtimes[g], opts, max_valid)
+            {
                 samples_visited += 1;
                 let f = paf[g];
                 let is_dir = (f & FLAG_IS_DIR) != 0;
@@ -2221,10 +2625,15 @@ impl HybridEngine {
                     } else {
                         None
                     };
-                    samples.push(self.make_rank_entry(g, f, sz_opt, mtimes, dir_ranks, opts));
+                    samples.push(self.make_rank_entry(
+                        g, f, sz_opt, mtimes, dir_ranks, opts, max_valid,
+                    ));
                 }
             }
             g += step;
+        }
+        if is_cancelled(cancel) {
+            return None;
         }
         samples.sort_unstable();
 
@@ -2236,6 +2645,9 @@ impl HybridEngine {
             let match_ratio = (samples.len() as f64 / samples_visited as f64).max(0.01);
             let est_total = (n as f64 * match_ratio).max(samples.len() as f64);
             for (pass, mult) in [1.18_f64, 2.0_f64].into_iter().enumerate() {
+                if is_cancelled(cancel) {
+                    return None;
+                }
                 let est_idx =
                     ((keep_limit as f64 / est_total) * samples.len() as f64 * mult).ceil() as usize
                         + 64;
@@ -2249,11 +2661,17 @@ impl HybridEngine {
                     .fold(
                         || (0usize, 0u64, Vec::with_capacity(4096)),
                         |(mut cnt, mut tsz, mut v), c| {
+                            if is_cancelled(cancel) {
+                                return (cnt, tsz, v);
+                            }
                             let s = c * chunk;
                             let e = (s + chunk).min(n);
                             for (off, &f) in paf[s..e].iter().enumerate() {
                                 let gid = s + off;
                                 if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
+                                    continue;
+                                }
+                                if is_excluded_future_mtime(mtimes[gid], opts, max_valid) {
                                     continue;
                                 }
                                 let is_dir = (f & FLAG_IS_DIR) != 0;
@@ -2273,8 +2691,9 @@ impl HybridEngine {
                                 if collect_counts {
                                     cnt += 1;
                                 }
-                                let entry =
-                                    self.make_rank_entry(gid, f, sz_opt, mtimes, dir_ranks, opts);
+                                let entry = self.make_rank_entry(
+                                    gid, f, sz_opt, mtimes, dir_ranks, opts, max_valid,
+                                );
                                 if entry <= pivot {
                                     v.push(entry);
                                 }
@@ -2289,6 +2708,9 @@ impl HybridEngine {
                             (c1 + c2, s1.saturating_add(s2), v1)
                         },
                     );
+                if is_cancelled(cancel) {
+                    return None;
+                }
                 if collect_counts {
                     exact_total = cnt_pass;
                     exact_size = tsz_pass;
@@ -2306,6 +2728,10 @@ impl HybridEngine {
             }
         }
 
+        if is_cancelled(cancel) {
+            return None;
+        }
+
         let final_entries = match selected {
             Some(v) => v,
             None => {
@@ -2315,11 +2741,17 @@ impl HybridEngine {
                     .fold(
                         || (0usize, 0u64, Vec::new()),
                         |(mut cnt, mut tsz, mut v), c| {
+                            if is_cancelled(cancel) {
+                                return (cnt, tsz, v);
+                            }
                             let s = c * chunk;
                             let e = (s + chunk).min(n);
                             for (off, &f) in paf[s..e].iter().enumerate() {
                                 let gid = s + off;
                                 if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
+                                    continue;
+                                }
+                                if is_excluded_future_mtime(mtimes[gid], opts, max_valid) {
                                     continue;
                                 }
                                 let is_dir = (f & FLAG_IS_DIR) != 0;
@@ -2331,9 +2763,9 @@ impl HybridEngine {
                                 if opts.compute_total_size && !is_dir {
                                     tsz = tsz.saturating_add(sz_opt.unwrap_or(0));
                                 }
-                                v.push(
-                                    self.make_rank_entry(gid, f, sz_opt, mtimes, dir_ranks, opts),
-                                );
+                                v.push(self.make_rank_entry(
+                                    gid, f, sz_opt, mtimes, dir_ranks, opts, max_valid,
+                                ));
                                 if v.len() >= keep_limit.saturating_mul(2) {
                                     v.select_nth_unstable(keep_limit);
                                     v.truncate(keep_limit);
@@ -2353,6 +2785,9 @@ impl HybridEngine {
                             (c1 + c2, s1.saturating_add(s2), v1)
                         },
                     );
+                if is_cancelled(cancel) {
+                    return None;
+                }
                 exact_total = cnt_fb;
                 exact_size = tsz_fb;
                 if vecs.len() > keep_limit {
@@ -2382,18 +2817,21 @@ impl HybridEngine {
             opts,
             keep_limit,
             dir_ranks,
+            max_valid,
         );
-        (total, total_size, keys, 0)
+        Some((total, total_size, keys, 0))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_acc(
         &self,
         mut acc: ChunkAcc,
         compiled: &CompiledExpr,
-        overlay: Option<&DeltaOverlay>,
+        overlay: Option<&DeltaSnapshot>,
         opts: &SearchOptions,
         keep_limit: usize,
         dir_ranks: Option<&[u32]>,
+        max_valid: u32,
     ) -> (usize, u64, Vec<HitKey>) {
         let total_hits = acc.count;
         let total_size = acc.total_size;
@@ -2459,6 +2897,7 @@ impl HybridEngine {
             opts,
             keep_limit,
             dir_ranks,
+            max_valid,
         );
         (total_hits, total_size, keys)
     }
@@ -2470,10 +2909,11 @@ impl HybridEngine {
         mut total_hits: usize,
         mut total_size: u64,
         _compiled: &CompiledExpr,
-        overlay: Option<&DeltaOverlay>,
+        overlay: Option<&DeltaSnapshot>,
         opts: &SearchOptions,
         keep_limit: usize,
-        dir_ranks: Option<&[u32]>,
+        _dir_ranks: Option<&[u32]>,
+        max_valid: u32,
     ) -> (usize, u64) {
         let Some(ov) = overlay else {
             return (total_hits, total_size);
@@ -2482,33 +2922,18 @@ impl HybridEngine {
             return (total_hits, total_size);
         }
 
-        let paf = self.paf_slice();
-        let mtimes = self.mtime_sec_slice();
         let matcher = CompiledPathMatcher::from_opts(opts);
-        let mut had_added_hit = false;
-
-        // Populate metadata for existing non-delta keys only when merging with overlay additions.
-        for k in keys.iter_mut() {
-            if (k.id & DELTA_BIT) == 0 {
-                let gid = k.id as usize;
-                let f = paf[gid];
-                k.is_dir = (f & FLAG_IS_DIR) != 0;
-                k.size = self.entry_size(gid).unwrap_or(0);
-                k.mtime = mtimes[gid];
-            }
-        }
-
+        let mut delta_hits: Vec<HitKey> = Vec::new();
         for (idx, de) in ov.added.iter().enumerate() {
-            if de.deleted {
+            if de.deleted || is_excluded_future_mtime(de.mtime_sec, opts, max_valid) {
                 continue;
             }
             if matcher.matches(&de.full_path, de.is_dir, de.size, de.mtime_sec) {
                 total_hits += 1;
-                had_added_hit = true;
                 if opts.compute_total_size && !de.is_dir {
                     total_size = total_size.saturating_add(de.size.unwrap_or(0));
                 }
-                keys.push(HitKey {
+                delta_hits.push(HitKey {
                     id: (idx as u32) | DELTA_BIT,
                     size: de.size.unwrap_or(0),
                     mtime: de.mtime_sec,
@@ -2517,59 +2942,179 @@ impl HybridEngine {
             }
         }
 
-        if had_added_hit && keys.len() > 1 {
-            let eff_ranks = dir_ranks.or_else(|| {
-                if opts.sort == SortKey::Path {
-                    Some(self.get_dir_ranks())
-                } else {
-                    None
-                }
-            });
-            keys.sort_by(|a, b| {
-                if opts.folders_first && a.is_dir != b.is_dir {
-                    return b.is_dir.cmp(&a.is_dir);
-                }
-                let ord = match opts.sort {
-                    SortKey::Name => {
-                        if (a.id & DELTA_BIT) == 0 && (b.id & DELTA_BIT) == 0 {
-                            a.id.cmp(&b.id)
-                        } else {
-                            let na = self.name_for_key(a.id, ov);
-                            let nb = self.name_for_key(b.id, ov);
-                            cmp_ascii_ci(&na, &nb).then_with(|| a.id.cmp(&b.id))
-                        }
-                    }
-                    SortKey::Size => a.size.cmp(&b.size).then_with(|| a.id.cmp(&b.id)),
-                    SortKey::Modified => a.mtime.cmp(&b.mtime).then_with(|| a.id.cmp(&b.id)),
-                    SortKey::Path => {
-                        if (a.id & DELTA_BIT) == 0 && (b.id & DELTA_BIT) == 0 {
-                            let ranks = eff_ranks.unwrap_or(&[]);
-                            let da = paf[a.id as usize] & PARENT_MASK;
-                            let db = paf[b.id as usize] & PARENT_MASK;
-                            dir_rank_of(ranks, da)
-                                .cmp(&dir_rank_of(ranks, db))
-                                .then_with(|| a.id.cmp(&b.id))
-                        } else {
-                            let pa = self.parent_path_for_key(a.id, ov);
-                            let pb = self.parent_path_for_key(b.id, ov);
-                            cmp_ascii_ci(pa.as_bytes(), pb.as_bytes()).then_with(|| {
-                                cmp_ascii_ci(
-                                    &self.name_for_key(a.id, ov),
-                                    &self.name_for_key(b.id, ov),
-                                )
-                            })
-                        }
-                    }
-                };
-                if opts.ascending { ord } else { ord.reverse() }
-            });
-            keys.truncate(keep_limit);
+        if delta_hits.is_empty() || keep_limit == 0 {
+            return (total_hits, total_size);
         }
 
+        let paf = self.paf_slice();
+        let mtimes = self.mtime_sec_slice();
+        let mut blk_cache = BlockNameCache::new(self);
+
+        let tie_cmp = |a_id: u32, b_id: u32| {
+            if opts.ascending {
+                a_id.cmp(&b_id)
+            } else {
+                b_id.cmp(&a_id)
+            }
+        };
+
+        let cmp_delta = |a: &HitKey, b: &HitKey| -> std::cmp::Ordering {
+            let da = &ov.added[(a.id & !DELTA_BIT) as usize];
+            let db = &ov.added[(b.id & !DELTA_BIT) as usize];
+            match opts.sort {
+                SortKey::Name => {
+                    let ord = cmp_ascii_ci(da.name.as_bytes(), db.name.as_bytes());
+                    let ord = if opts.ascending { ord } else { ord.reverse() };
+                    ord.then_with(|| tie_cmp(a.id, b.id))
+                }
+                SortKey::Size => {
+                    let ord = a.size.cmp(&b.size);
+                    let ord = if opts.ascending { ord } else { ord.reverse() };
+                    ord.then_with(|| tie_cmp(a.id, b.id))
+                }
+                SortKey::Modified => {
+                    let ra = modified_rank_val(
+                        a.mtime,
+                        opts.future_mtime_mode,
+                        max_valid,
+                        opts.ascending,
+                    );
+                    let rb = modified_rank_val(
+                        b.mtime,
+                        opts.future_mtime_mode,
+                        max_valid,
+                        opts.ascending,
+                    );
+                    ra.cmp(&rb).then_with(|| tie_cmp(a.id, b.id))
+                }
+                SortKey::Path => {
+                    let ord = cmp_path_ci(&da.parent_path, &db.parent_path)
+                        .then_with(|| cmp_ascii_ci(da.name.as_bytes(), db.name.as_bytes()));
+                    let ord = if opts.ascending { ord } else { ord.reverse() };
+                    ord.then_with(|| tie_cmp(a.id, b.id))
+                }
+            }
+        };
+
+        let merge_bucket = |base: &[HitKey],
+                            delta: &[HitKey],
+                            limit: usize,
+                            cache: &mut BlockNameCache<'_>,
+                            out: &mut Vec<HitKey>| {
+            if limit == 0 {
+                return;
+            }
+            if delta.is_empty() {
+                let take = base.len().min(limit);
+                out.extend_from_slice(&base[..take]);
+                return;
+            }
+            if base.is_empty() {
+                let take = delta.len().min(limit);
+                out.extend_from_slice(&delta[..take]);
+                return;
+            }
+            let mut cmp_base_delta = |bk: &HitKey, dk: &HitKey| -> std::cmp::Ordering {
+                let de = &ov.added[(dk.id & !DELTA_BIT) as usize];
+                let ord = match opts.sort {
+                    SortKey::Name => {
+                        let bn = cache.name_of(bk.id as usize);
+                        let c = cmp_ascii_ci(bn, de.name.as_bytes());
+                        if opts.ascending { c } else { c.reverse() }
+                    }
+                    SortKey::Size => {
+                        let bs = self.entry_size(bk.id as usize).unwrap_or(0);
+                        let c = bs.cmp(&dk.size);
+                        if opts.ascending { c } else { c.reverse() }
+                    }
+                    SortKey::Modified => {
+                        let rb = modified_rank_val(
+                            mtimes[bk.id as usize],
+                            opts.future_mtime_mode,
+                            max_valid,
+                            opts.ascending,
+                        );
+                        let rd = modified_rank_val(
+                            dk.mtime,
+                            opts.future_mtime_mode,
+                            max_valid,
+                            opts.ascending,
+                        );
+                        rb.cmp(&rd)
+                    }
+                    SortKey::Path => {
+                        let bp = self.parent_path_for_key(bk.id, ov);
+                        let bn = cache.name_of(bk.id as usize);
+                        let c = cmp_path_ci(&bp, &de.parent_path)
+                            .then_with(|| cmp_ascii_ci(bn, de.name.as_bytes()));
+                        if opts.ascending { c } else { c.reverse() }
+                    }
+                };
+                ord.then_with(|| tie_cmp(bk.id, dk.id))
+            };
+
+            let mut cursor = 0usize;
+            for &d in delta {
+                if out.len() >= limit {
+                    break;
+                }
+                let rel = base[cursor..].partition_point(|b| {
+                    cmp_base_delta(b, &d) != std::cmp::Ordering::Greater
+                });
+                let abs_pos = cursor + rel;
+                let room = limit - out.len();
+                let take_base = (abs_pos - cursor).min(room);
+                if take_base > 0 {
+                    out.extend_from_slice(&base[cursor..cursor + take_base]);
+                    cursor += take_base;
+                }
+                if out.len() < limit {
+                    out.push(d);
+                }
+            }
+            if out.len() < limit && cursor < base.len() {
+                let take_rem = (limit - out.len()).min(base.len() - cursor);
+                out.extend_from_slice(&base[cursor..cursor + take_rem]);
+            }
+        };
+
+        let mut merged = Vec::with_capacity(keep_limit.min(keys.len() + delta_hits.len()));
+        if opts.folders_first {
+            let base_dir_end = keys.partition_point(|k| (paf[k.id as usize] & FLAG_IS_DIR) != 0);
+            let mut d_dirs: Vec<HitKey> =
+                delta_hits.iter().copied().filter(|k| k.is_dir).collect();
+            let mut d_files: Vec<HitKey> =
+                delta_hits.iter().copied().filter(|k| !k.is_dir).collect();
+            d_dirs.sort_by(cmp_delta);
+            d_files.sort_by(cmp_delta);
+
+            merge_bucket(
+                &keys[..base_dir_end],
+                &d_dirs,
+                keep_limit,
+                &mut blk_cache,
+                &mut merged,
+            );
+            if merged.len() < keep_limit {
+                let rem = keep_limit - merged.len();
+                merge_bucket(
+                    &keys[base_dir_end..],
+                    &d_files,
+                    rem,
+                    &mut blk_cache,
+                    &mut merged,
+                );
+            }
+        } else {
+            delta_hits.sort_by(cmp_delta);
+            merge_bucket(keys, &delta_hits, keep_limit, &mut blk_cache, &mut merged);
+        }
+
+        *keys = merged;
         (total_hits, total_size)
     }
 
-    fn parent_path_for_key(&self, id: u32, ov: &DeltaOverlay) -> String {
+    fn parent_path_for_key(&self, id: u32, ov: &DeltaSnapshot) -> String {
         if (id & DELTA_BIT) != 0 {
             ov.added[(id & !DELTA_BIT) as usize].parent_path.clone()
         } else {
@@ -2582,18 +3127,65 @@ impl HybridEngine {
         }
     }
 
-    fn name_for_key(&self, id: u32, ov: &DeltaOverlay) -> Vec<u8> {
-        if (id & DELTA_BIT) != 0 {
-            ov.added[(id & !DELTA_BIT) as usize].name.as_bytes().to_vec()
-        } else {
-            self.fetch_name(id as usize)
-        }
-    }
-
-    fn materialize_hits(&self, keys: &[HitKey], overlay: Option<&DeltaOverlay>) -> Vec<SearchHit> {
+    fn materialize_hits(&self, keys: &[HitKey], overlay: Option<&DeltaSnapshot>) -> Vec<SearchHit> {
         keys.iter()
             .map(|k| self.materialize_entry(k.id, overlay))
             .collect()
+    }
+}
+
+struct BlockNameCache<'a> {
+    engine: &'a HybridEngine,
+    decomp: zstd::bulk::Decompressor<'a>,
+    blocks: HashMap<usize, Vec<u8>>,
+}
+
+impl<'a> BlockNameCache<'a> {
+    fn new(engine: &'a HybridEngine) -> Self {
+        Self {
+            engine,
+            decomp: zstd::bulk::Decompressor::new().unwrap(),
+            blocks: HashMap::with_capacity(32),
+        }
+    }
+
+    fn name_of(&mut self, gid: usize) -> &[u8] {
+        let b = gid / BLOCK_SIZE;
+        let local = gid % BLOCK_SIZE;
+        if !self.blocks.contains_key(&b) {
+            if self.blocks.len() >= 128 {
+                self.blocks.clear();
+            }
+            let s = self.engine.block_offsets[b] as usize;
+            let e = self.engine.block_offsets[b + 1] as usize;
+            let src = &self.engine.names_blob_slice()[s..e];
+            let mut out = vec![0u8; self.engine.raw_block_lens[b] as usize];
+            let got = self
+                .decomp
+                .decompress_to_buffer(src, &mut out)
+                .expect("zstd decompress failed");
+            out.truncate(got);
+            self.blocks.insert(b, out);
+        }
+        entry_name_from_block(&self.blocks[&b], local)
+    }
+}
+
+fn cmp_path_ci(pa: &str, pb: &str) -> std::cmp::Ordering {
+    let mut ia = pa.split('\\');
+    let mut ib = pb.split('\\');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(a), Some(b)) => {
+                let c = cmp_ascii_ci(a.as_bytes(), b.as_bytes());
+                if c != std::cmp::Ordering::Equal {
+                    return c;
+                }
+            }
+        }
     }
 }
 
@@ -2648,6 +3240,18 @@ impl RankEntry {
         } else {
             MAX_KEY_63 - clamped
         };
+        Self::new_preordered(id, is_dir, val, ascending, folders_first)
+    }
+
+    #[inline(always)]
+    fn new_preordered(
+        id: u32,
+        is_dir: bool,
+        ordered_val: u64,
+        ascending: bool,
+        folders_first: bool,
+    ) -> Self {
+        let clamped = ordered_val.min(MAX_KEY_63);
         let group: u64 = if folders_first && !is_dir {
             1u64 << 63
         } else {
@@ -2655,7 +3259,7 @@ impl RankEntry {
         };
         let tie = if ascending { id } else { u32::MAX - id };
         Self {
-            sort_key: group | val,
+            sort_key: group | clamped,
             tie,
             id,
         }
@@ -2987,6 +3591,7 @@ mod tests {
     use super::*;
     use crate::builder::{IndexBuilder, RawInputEntry};
     use crate::format::{decode_delta_u16, encode_delta_u16, intersect_sorted_u16, DirectHandle};
+    use crate::DeltaOverlay;
     use std::fs;
     use std::io::Write;
 
@@ -3394,6 +3999,213 @@ mod tests {
             let pids2: Vec<u32> = (0..128).map(|r| pv2.entry_id_at(r).unwrap()).collect();
             assert_eq!(pids1, pids2, "Pinyin Name merge Stage 1/2 mismatch asc={ascending}");
         }
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_dir_cascade_delete_whitespace_path_future_mtime_and_overlay_merge() {
+        let dir = std::env::temp_dir().join("lighthing_core_step1_fixes_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx_path = dir.join("test.lthg");
+
+        let now = 1_700_000_000u32;
+        let future = 2_050_000_000u32;
+        let entries = vec![
+            RawInputEntry {
+                full_path: r"D:\Proj\SubA".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: now - 200,
+            },
+            RawInputEntry {
+                full_path: r"D:\Proj\SubA\Deep".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: now - 150,
+            },
+            RawInputEntry {
+                full_path: r"D:\Proj\SubA\alpha.v".into(),
+                is_dir: false,
+                size: Some(100),
+                mtime_sec: now - 10,
+            },
+            RawInputEntry {
+                full_path: r"D:\Proj\SubA\Deep\beta.v".into(),
+                is_dir: false,
+                size: Some(200),
+                mtime_sec: future,
+            },
+            RawInputEntry {
+                full_path: r"D:\Proj\keep.v".into(),
+                is_dir: false,
+                size: Some(500),
+                mtime_sec: now - 50,
+            },
+            RawInputEntry {
+                full_path: "D:\\Proj\\stubborn_ ".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: now - 30,
+            },
+        ];
+        IndexBuilder::build(entries, &idx_path).unwrap();
+        let eng = HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap();
+
+        // 1. Literal trailing-space folder lookup (preserved without .trim())
+        let sp_ids = eng.find_all_entry_ids_by_path("D:\\Proj\\stubborn_ ");
+        assert_eq!(sp_ids.len(), 1);
+        assert!(eng.find_dir_id_by_path("D:\\Proj\\stubborn_ ").is_some());
+
+        // 2. Future Date Modified sorting (PushToEnd / Exclude / Normal) with overlay item
+        let mut ov = DeltaOverlay::new(eng.total_entries());
+        ov.apply_upsert(&eng, r"D:\Proj\live_newer.v", false, Some(300), now - 5);
+        ov.apply_upsert(&eng, r"D:\Proj\live_future.v", false, Some(400), future + 100);
+
+        // DESC + PushToEnd: newest valid first (live_newer.v, alpha.v, ...), future items at END!
+        let v_push = eng.search_virtual(
+            &SearchOptions {
+                query: String::new(),
+                limit: 100,
+                sort: SortKey::Modified,
+                ascending: false,
+                folders_first: false,
+                future_mtime_mode: FutureMtimeMode::PushToEnd,
+                now_unix_sec: Some(now),
+                ..Default::default()
+            },
+            100,
+            Some(&ov),
+        );
+        let names_push: Vec<String> = (0..v_push.visible_count())
+            .map(|r| eng.materialize_entry(v_push.entry_id_at(r).unwrap(), Some(&ov)).name)
+            .collect();
+        assert_eq!(names_push.first().unwrap(), "live_newer.v");
+        assert!(
+            matches!(names_push.last().unwrap().as_str(), "beta.v" | "live_future.v"),
+            "future timestamps must be pushed to end: {names_push:?}"
+        );
+        let n_len = names_push.len();
+        assert!(
+            names_push[n_len - 2..].contains(&"beta.v".to_string())
+                && names_push[n_len - 2..].contains(&"live_future.v".to_string()),
+            "both base & overlay future timestamps must be at tail: {names_push:?}"
+        );
+
+        // ASC + PushToEnd: oldest valid first, future timestamps still at END!
+        let v_push_asc = eng.search_virtual(
+            &SearchOptions {
+                query: String::new(),
+                limit: 100,
+                sort: SortKey::Modified,
+                ascending: true,
+                folders_first: false,
+                future_mtime_mode: FutureMtimeMode::PushToEnd,
+                now_unix_sec: Some(now),
+                ..Default::default()
+            },
+            100,
+            Some(&ov),
+        );
+        let names_asc: Vec<String> = (0..v_push_asc.visible_count())
+            .map(|r| eng.materialize_entry(v_push_asc.entry_id_at(r).unwrap(), Some(&ov)).name)
+            .collect();
+        assert!(
+            names_asc[names_asc.len() - 2..].contains(&"beta.v".to_string())
+                && names_asc[names_asc.len() - 2..].contains(&"live_future.v".to_string()),
+            "ASC must also push future timestamps to end: {names_asc:?}"
+        );
+
+        // Exclude: future timestamps hidden completely
+        let v_excl = eng.search_virtual(
+            &SearchOptions {
+                query: String::new(),
+                limit: 100,
+                sort: SortKey::Modified,
+                ascending: false,
+                future_mtime_mode: FutureMtimeMode::Exclude,
+                now_unix_sec: Some(now),
+                ..Default::default()
+            },
+            100,
+            Some(&ov),
+        );
+        let names_excl: Vec<String> = (0..v_excl.visible_count())
+            .map(|r| eng.materialize_entry(v_excl.entry_id_at(r).unwrap(), Some(&ov)).name)
+            .collect();
+        assert!(!names_excl.contains(&"beta.v".to_string()));
+        assert!(!names_excl.contains(&"live_future.v".to_string()));
+        assert_eq!(v_excl.total_hits, 6);
+
+        // Normal: future timestamp sorts at top in DESC
+        let v_norm = eng.search_virtual(
+            &SearchOptions {
+                query: String::new(),
+                limit: 100,
+                sort: SortKey::Modified,
+                ascending: false,
+                future_mtime_mode: FutureMtimeMode::Normal,
+                now_unix_sec: Some(now),
+                ..Default::default()
+            },
+            100,
+            Some(&ov),
+        );
+        let first_norm = eng.materialize_entry(v_norm.entry_id_at(0).unwrap(), Some(&ov));
+        assert_eq!(first_norm.name, "live_future.v");
+
+        // 3. Name + Path + Size sort with DeltaOverlay merge consistency
+        for sort in [SortKey::Name, SortKey::Path, SortKey::Size] {
+            for asc in [true, false] {
+                for ff in [true, false] {
+                    let vo = eng.search_virtual(
+                        &SearchOptions {
+                            query: String::new(),
+                            limit: 100,
+                            sort,
+                            ascending: asc,
+                            folders_first: ff,
+                            ..Default::default()
+                        },
+                        100,
+                        Some(&ov),
+                    );
+                    assert_eq!(vo.total_hits, 8);
+                    assert_eq!(vo.visible_count(), 8);
+                }
+            }
+        }
+
+        // 4. Deleting base directory SubA cascades to Deep, alpha.v, beta.v
+        assert!(ov.apply_remove(&eng, r"D:\Proj\SubA"));
+        let after_del = eng.search(
+            &SearchOptions {
+                query: "ext:v".into(),
+                limit: 50,
+                ..Default::default()
+            },
+            Some(&ov),
+        );
+        let rem_names: Vec<String> = after_del.hits.into_iter().map(|h| h.name).collect();
+        assert!(!rem_names.contains(&"alpha.v".to_string()));
+        assert!(!rem_names.contains(&"beta.v".to_string()));
+        assert!(rem_names.contains(&"keep.v".to_string()));
+
+        // 5. Deleting trailing-space folder works cleanly
+        assert!(ov.apply_remove(&eng, "D:\\Proj\\stubborn_ "));
+
+        // 6. Cooperative cancellation returns None when generation mismatches
+        let gen_atom = AtomicU64::new(9);
+        assert!(eng
+            .search_virtual_cancellable(
+                &SearchOptions::default(),
+                100,
+                Some(&ov),
+                Some((&gen_atom, 8)),
+            )
+            .is_none());
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);

@@ -4,13 +4,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use hashbrown::HashMap;
 use lighthing_core::filter::CompiledExclude;
-use lighthing_core::overlay::{normalize_win_path, split_parent_and_name, DeltaOverlay};
+use lighthing_core::overlay::{
+    normalize_win_path, split_parent_and_name, SharedOverlay,
+};
 use lighthing_core::{HybridEngine, IndexWal};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Threading::{
@@ -23,6 +25,54 @@ use crate::watcher::{DirChangeWatcher, FsChangeEvent, FsChangeKind};
 
 const MAX_PENDING_PATHS: usize = 100_000;
 const RENAMED_DIR_CHILD_WALK_CAP: usize = 2_000;
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn mono_now_ms() -> u64 {
+    // Bias by +1 so `0` remains strictly reserved as the "never received input" sentinel.
+    (MONO_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// Lock-free search-first priority coordinator shared across UI, Search Worker, and Live Sync.
+pub struct SearchPriorityGate {
+    search_in_flight: AtomicBool,
+    last_input_ms: AtomicU64,
+}
+
+impl Default for SearchPriorityGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SearchPriorityGate {
+    pub fn new() -> Self {
+        let _ = MONO_EPOCH.get_or_init(Instant::now);
+        Self {
+            search_in_flight: AtomicBool::new(false),
+            last_input_ms: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn note_user_input(&self) {
+        self.last_input_ms.store(mono_now_ms(), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_search_in_flight(&self, active: bool) {
+        self.search_in_flight.store(active, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_search_prioritized(&self, grace_ms: u64) -> bool {
+        if self.search_in_flight.load(Ordering::Acquire) {
+            return true;
+        }
+        let last = self.last_input_ms.load(Ordering::Acquire);
+        last != 0 && mono_now_ms().saturating_sub(last) < grace_ms
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPhase {
@@ -297,6 +347,7 @@ impl SyncCoordinatorCore {
         now: Instant,
         cpu_pct: u8,
         paused: bool,
+        defer_flush: bool,
     ) -> (SyncPhase, Vec<FlushedOp>) {
         self.trim_rate_windows(now);
         if paused {
@@ -356,6 +407,9 @@ impl SyncCoordinatorCore {
         } else {
             SyncPhase::Live
         };
+        if defer_flush {
+            return (phase, Vec::new());
+        }
         let struct_interval = if throttled {
             Duration::from_millis(2000)
         } else {
@@ -427,10 +481,35 @@ impl LiveSyncHandle {
         roots: Vec<PathBuf>,
         ignore_dir: Option<PathBuf>,
         engine: Arc<RwLock<HybridEngine>>,
-        overlay: Arc<RwLock<DeltaOverlay>>,
+        overlay: Arc<SharedOverlay>,
         wal: Arc<Mutex<IndexWal>>,
         filter: CompiledExclude,
         policy: SyncThrottlePolicy,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        Self::start_with_priority(
+            roots,
+            ignore_dir,
+            engine,
+            overlay,
+            wal,
+            filter,
+            policy,
+            None,
+            on_change,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_priority(
+        roots: Vec<PathBuf>,
+        ignore_dir: Option<PathBuf>,
+        engine: Arc<RwLock<HybridEngine>>,
+        overlay: Arc<SharedOverlay>,
+        wal: Arc<Mutex<IndexWal>>,
+        filter: CompiledExclude,
+        policy: SyncThrottlePolicy,
+        priority_gate: Option<Arc<SearchPriorityGate>>,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel::<FsChangeEvent>();
@@ -484,6 +563,7 @@ impl LiveSyncHandle {
                 wal,
                 filter,
                 policy,
+                priority_gate,
                 active_roots,
                 backend_str,
                 err_opt,
@@ -567,15 +647,19 @@ fn run_coordinator_loop(
     recent_changes: Arc<Mutex<(Vec<ChangedItem>, bool)>>,
     ignore_dir: Option<PathBuf>,
     engine: Arc<RwLock<HybridEngine>>,
-    overlay: Arc<RwLock<DeltaOverlay>>,
+    overlay: Arc<SharedOverlay>,
     wal: Arc<Mutex<IndexWal>>,
     filter: CompiledExclude,
     policy: SyncThrottlePolicy,
+    priority_gate: Option<Arc<SearchPriorityGate>>,
     active_roots: Vec<PathBuf>,
     backend_str: String,
     init_err: Option<String>,
     on_change: Arc<dyn Fn() + Send + Sync>,
 ) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), -1);
+    }
     let start_now = Instant::now();
     let mut core = SyncCoordinatorCore::new(policy, ignore_dir.as_deref(), start_now);
     let mut cpu_sampler = CpuSampler::new();
@@ -604,7 +688,11 @@ fn run_coordinator_loop(
         let paused = paused_flag.load(Ordering::Relaxed);
         let override_phase = *busy_override.read().unwrap();
         let effective_pause = paused || override_phase.is_some();
-        let (calc_phase, ops) = core.evaluate_phase_and_flush(now, cpu_pct, effective_pause);
+        let defer_flush = priority_gate
+            .as_ref()
+            .is_some_and(|g| g.is_search_prioritized(350));
+        let (calc_phase, ops) =
+            core.evaluate_phase_and_flush(now, cpu_pct, effective_pause, defer_flush);
         let display_phase = override_phase.unwrap_or(calc_phase);
 
         let mut changed_items = Vec::new();
@@ -623,10 +711,8 @@ fn run_coordinator_loop(
             }
         }
 
-        let (ov_added, ov_deleted) = {
-            let ov = overlay.read().unwrap();
-            (ov.live_added_count(), ov.deleted_count())
-        };
+        let ov_snap = overlay.snapshot();
+        let (ov_added, ov_deleted) = (ov_snap.live_added_count(), ov_snap.deleted_count());
         let (wal_frames, wal_bytes) = {
             let w = wal.lock().unwrap();
             (w.frames_written(), w.file_bytes())
@@ -670,38 +756,64 @@ fn run_coordinator_loop(
     watcher.stop();
 }
 
+enum PreparedOp {
+    Upsert {
+        full_path: String,
+        is_dir: bool,
+        size: Option<u64>,
+        mtime_sec: u32,
+    },
+    Remove {
+        full_path: String,
+    },
+}
+
+enum ResolvedOp {
+    Upsert {
+        full_path: String,
+        is_dir: bool,
+        size: Option<u64>,
+        mtime_sec: u32,
+        ext_id: u16,
+        base_ids: Vec<u32>,
+    },
+    Remove {
+        full_path: String,
+        base_ids: Vec<u32>,
+        is_dir: bool,
+    },
+}
+
+enum WalOp {
+    Upsert {
+        full_path: String,
+        is_dir: bool,
+        size: Option<u64>,
+        mtime_sec: u32,
+    },
+    Delete {
+        full_path: String,
+    },
+}
+
 fn apply_flushed_ops(
     ops: &[FlushedOp],
     engine: &RwLock<HybridEngine>,
-    overlay: &RwLock<DeltaOverlay>,
+    overlay: &SharedOverlay,
     wal: &Mutex<IndexWal>,
     filter: &CompiledExclude,
 ) -> Vec<ChangedItem> {
-    let eng = engine.read().unwrap();
-    let mut ov = overlay.write().unwrap();
-    let mut w = wal.lock().unwrap();
-    let mut changed = Vec::new();
-    let mut wal_dirty = false;
-
+    // Phase 1 (ZERO locks held): run all blocking metadata & Walkdir disk I/O offline.
+    let mut prepared = Vec::with_capacity(ops.len());
     for op in ops {
         if op.is_remove {
-            if ov.apply_remove(&eng, &op.full_path) {
-                if w.append_delete(&op.full_path).is_ok() {
-                    wal_dirty = true;
-                }
-                changed.push(ChangedItem {
-                    full_path: op.full_path.clone(),
-                    is_dir: false,
-                    size: None,
-                    mtime_sec: 0,
-                    is_remove: true,
-                });
-            }
+            prepared.push(PreparedOp::Remove {
+                full_path: op.full_path.clone(),
+            });
             continue;
         }
-
         let path = Path::new(&op.full_path);
-        match fs::metadata(path) {
+        match fs::symlink_metadata(path) {
             Ok(meta) => {
                 let is_dir = meta.is_dir();
                 let (_, name) = split_parent_and_name(&op.full_path);
@@ -715,93 +827,218 @@ fn apply_flushed_ops(
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
-
-                if ov.apply_upsert(&eng, &op.full_path, is_dir, size, mtime_sec) {
-                    if w.append_upsert(&op.full_path, is_dir, size, mtime_sec).is_ok() {
-                        wal_dirty = true;
-                    }
-                    changed.push(ChangedItem {
-                        full_path: op.full_path.clone(),
-                        is_dir,
-                        size,
-                        mtime_sec,
-                        is_remove: false,
-                    });
-                }
-
-                // When a folder is moved/renamed in, capture immediate subtree items up to cap.
+                prepared.push(PreparedOp::Upsert {
+                    full_path: op.full_path.clone(),
+                    is_dir,
+                    size,
+                    mtime_sec,
+                });
                 if is_dir && op.is_renamed_new {
-                    if let Ok(mut children) = WalkdirSource::new(path).enumerate_with_filter(filter, None, None) {
+                    if let Ok(mut children) =
+                        WalkdirSource::new(path).enumerate_with_filter(filter, None, None)
+                    {
                         for child in children.drain(..).take(RENAMED_DIR_CHILD_WALK_CAP) {
-                            if ov.apply_upsert(
-                                &eng,
-                                &child.full_path,
-                                child.is_dir,
-                                child.size,
-                                child.mtime_sec,
-                            ) {
-                                if w.append_upsert(
-                                    &child.full_path,
-                                    child.is_dir,
-                                    child.size,
-                                    child.mtime_sec,
-                                )
-                                .is_ok()
-                                {
-                                    wal_dirty = true;
-                                }
-                                changed.push(ChangedItem {
-                                    full_path: child.full_path,
-                                    is_dir: child.is_dir,
-                                    size: child.size,
-                                    mtime_sec: child.mtime_sec,
-                                    is_remove: false,
-                                });
-                            }
+                            prepared.push(PreparedOp::Upsert {
+                                full_path: child.full_path,
+                                is_dir: child.is_dir,
+                                size: child.size,
+                                mtime_sec: child.mtime_sec,
+                            });
                         }
                     }
                 }
             }
             Err(_) => {
-                if ov.apply_remove(&eng, &op.full_path) {
-                    if w.append_delete(&op.full_path).is_ok() {
-                        wal_dirty = true;
-                    }
-                    changed.push(ChangedItem {
-                        full_path: op.full_path.clone(),
-                        is_dir: false,
-                        size: None,
-                        mtime_sec: 0,
-                        is_remove: true,
-                    });
-                }
+                prepared.push(PreparedOp::Remove {
+                    full_path: op.full_path.clone(),
+                });
             }
         }
     }
 
-    if wal_dirty {
-        let _ = w.flush();
+    if prepared.is_empty() {
+        return Vec::new();
     }
+
+    // Phase 2 (short shared engine.read() only): resolve ext IDs & base index IDs (incl. dir cascade).
+    let resolved: Vec<ResolvedOp> = {
+        let eng = engine.read().unwrap();
+        prepared
+            .into_iter()
+            .map(|p| match p {
+                PreparedOp::Upsert {
+                    full_path,
+                    is_dir,
+                    size,
+                    mtime_sec,
+                } => {
+                    let (_, name) = split_parent_and_name(&full_path);
+                    let ext_id = if is_dir { 0 } else { eng.find_ext_id(&name) };
+                    let base_ids = eng.find_all_entry_ids_by_path(&full_path);
+                    ResolvedOp::Upsert {
+                        full_path,
+                        is_dir,
+                        size,
+                        mtime_sec,
+                        ext_id,
+                        base_ids,
+                    }
+                }
+                PreparedOp::Remove { full_path } => {
+                    let (base_ids, is_dir) = eng.resolve_remove_base_ids(&full_path, false);
+                    ResolvedOp::Remove {
+                        full_path,
+                        base_ids,
+                        is_dir,
+                    }
+                }
+            })
+            .collect()
+    };
+
+    // Phase 3 (RCU overlay.mutate() only — pure RAM, 20ns reader snapshot swap, ZERO I/O):
+    let mut wal_ops = Vec::new();
+    let mut changed = Vec::new();
+    overlay.mutate(|ov| {
+        for r in &resolved {
+            match r {
+                ResolvedOp::Upsert {
+                    full_path,
+                    is_dir,
+                    size,
+                    mtime_sec,
+                    ext_id,
+                    base_ids,
+                } => {
+                    if ov.apply_upsert_prepared(
+                        full_path, *is_dir, *size, *mtime_sec, *ext_id, base_ids,
+                    ) {
+                        wal_ops.push(WalOp::Upsert {
+                            full_path: full_path.clone(),
+                            is_dir: *is_dir,
+                            size: *size,
+                            mtime_sec: *mtime_sec,
+                        });
+                        changed.push(ChangedItem {
+                            full_path: full_path.clone(),
+                            is_dir: *is_dir,
+                            size: *size,
+                            mtime_sec: *mtime_sec,
+                            is_remove: false,
+                        });
+                    }
+                }
+                ResolvedOp::Remove {
+                    full_path,
+                    base_ids,
+                    is_dir,
+                } => {
+                    if ov.apply_remove_prepared(full_path, base_ids) {
+                        wal_ops.push(WalOp::Delete {
+                            full_path: full_path.clone(),
+                        });
+                        changed.push(ChangedItem {
+                            full_path: full_path.clone(),
+                            is_dir: *is_dir,
+                            size: None,
+                            mtime_sec: 0,
+                            is_remove: true,
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    // Phase 4 (wal.lock() only — no engine or overlay lock held during disk write/flush):
+    if !wal_ops.is_empty() {
+        let mut w = wal.lock().unwrap();
+        let mut wal_dirty = false;
+        for wo in wal_ops {
+            match wo {
+                WalOp::Upsert {
+                    full_path,
+                    is_dir,
+                    size,
+                    mtime_sec,
+                } => {
+                    if w.append_upsert(&full_path, is_dir, size, mtime_sec).is_ok() {
+                        wal_dirty = true;
+                    }
+                }
+                WalOp::Delete { full_path } => {
+                    if w.append_delete(&full_path).is_ok() {
+                        wal_dirty = true;
+                    }
+                }
+            }
+        }
+        if wal_dirty {
+            let _ = w.flush();
+        }
+    }
+
     changed
+}
+
+struct RescanResolved {
+    full_path: String,
+    is_dir: bool,
+    size: Option<u64>,
+    mtime_sec: u32,
+    ext_id: u16,
+    base_ids: Vec<u32>,
 }
 
 pub fn rescan_folder_into_overlay(
     root: &Path,
-    engine: &HybridEngine,
-    overlay: &RwLock<DeltaOverlay>,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
     wal: &Mutex<IndexWal>,
     filter: &CompiledExclude,
 ) -> io::Result<usize> {
     let entries = WalkdirSource::new(root).enumerate_with_filter(filter, None, None)?;
-    let mut ov = overlay.write().unwrap();
-    let mut w = wal.lock().unwrap();
-    let mut count = 0usize;
-    for ent in &entries {
-        ov.apply_upsert(engine, &ent.full_path, ent.is_dir, ent.size, ent.mtime_sec);
-        let _ = w.append_upsert(&ent.full_path, ent.is_dir, ent.size, ent.mtime_sec);
-        count += 1;
+    let resolved: Vec<RescanResolved> = {
+        let eng = engine.read().unwrap();
+        entries
+            .into_iter()
+            .map(|ent| {
+                let (_, name) = split_parent_and_name(&ent.full_path);
+                let ext_id = if ent.is_dir { 0 } else { eng.find_ext_id(&name) };
+                let base_ids = eng.find_all_entry_ids_by_path(&ent.full_path);
+                RescanResolved {
+                    full_path: ent.full_path,
+                    is_dir: ent.is_dir,
+                    size: ent.size,
+                    mtime_sec: ent.mtime_sec,
+                    ext_id,
+                    base_ids,
+                }
+            })
+            .collect()
+    };
+
+    let count = resolved.len();
+    overlay.mutate(|ov| {
+        for r in &resolved {
+            ov.apply_upsert_prepared(
+                &r.full_path,
+                r.is_dir,
+                r.size,
+                r.mtime_sec,
+                r.ext_id,
+                &r.base_ids,
+            );
+        }
+    });
+
+    if !resolved.is_empty() {
+        let mut w = wal.lock().unwrap();
+        for r in &resolved {
+            let _ = w.append_upsert(&r.full_path, r.is_dir, r.size, r.mtime_sec);
+        }
+        let _ = w.flush();
     }
-    let _ = w.flush();
     Ok(count)
 }
 
@@ -866,7 +1103,7 @@ impl CpuSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lighthing_core::{ExcludeConfig, IndexBuilder, SearchOptions, StorageMode};
+    use lighthing_core::{DeltaOverlay, ExcludeConfig, IndexBuilder, SearchOptions, StorageMode};
 
     #[test]
     fn burst_cooldown_coalescing_and_modify_debounce() {
@@ -910,7 +1147,8 @@ mod tests {
                 t0,
             );
         }
-        let (phase, ops) = core.evaluate_phase_and_flush(t0 + Duration::from_millis(500), 10, false);
+        let (phase, ops) =
+            core.evaluate_phase_and_flush(t0 + Duration::from_millis(500), 10, false, false);
         assert_eq!(phase, SyncPhase::BurstCooldown);
         assert!(ops.is_empty());
         assert_eq!(core.struct_pending.len(), 0);
@@ -924,7 +1162,14 @@ mod tests {
             },
             t0 + Duration::from_secs(2),
         );
-        let (p2, ops2) = core.evaluate_phase_and_flush(t0 + Duration::from_secs(7), 10, false);
+        // If search is prioritized (defer_flush=true), flush waits without switching to Paused.
+        let (p_def, ops_def) =
+            core.evaluate_phase_and_flush(t0 + Duration::from_secs(7), 10, false, true);
+        assert_eq!(p_def, SyncPhase::Live);
+        assert!(ops_def.is_empty());
+
+        let (p2, ops2) =
+            core.evaluate_phase_and_flush(t0 + Duration::from_secs(7), 10, false, false);
         assert_eq!(p2, SyncPhase::Live);
         assert_eq!(ops2.len(), 1);
         assert_eq!(ops2[0].full_path, r"D:\build\final.bin");
@@ -945,11 +1190,33 @@ mod tests {
             },
             t_mod + Duration::from_millis(1200),
         );
-        let (_, early) = core.evaluate_phase_and_flush(t_mod + Duration::from_millis(2500), 10, false);
+        let (_, early) = core.evaluate_phase_and_flush(
+            t_mod + Duration::from_millis(2500),
+            10,
+            false,
+            false,
+        );
         assert!(early.is_empty(), "must wait 2000ms after last write");
-        let (_, settled) = core.evaluate_phase_and_flush(t_mod + Duration::from_millis(3300), 10, false);
+        let (_, settled) = core.evaluate_phase_and_flush(
+            t_mod + Duration::from_millis(3300),
+            10,
+            false,
+            false,
+        );
         assert_eq!(settled.len(), 1);
         assert_eq!(settled[0].full_path, r"D:\build\huge.iso");
+    }
+
+    #[test]
+    fn search_priority_gate_behavior() {
+        let gate = SearchPriorityGate::new();
+        assert!(!gate.is_search_prioritized(350));
+        gate.set_search_in_flight(true);
+        assert!(gate.is_search_prioritized(350));
+        gate.set_search_in_flight(false);
+        assert!(!gate.is_search_prioritized(350));
+        gate.note_user_input();
+        assert!(gate.is_search_prioritized(350));
     }
 
     #[test]
@@ -972,15 +1239,13 @@ mod tests {
         let eng = Arc::new(RwLock::new(
             HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap(),
         ));
-        let ov = Arc::new(RwLock::new(DeltaOverlay::new(
-            eng.read().unwrap().total_entries(),
-        )));
+        let mut init_ov = DeltaOverlay::new(eng.read().unwrap().total_entries());
         let wal_path = IndexWal::default_wal_path_for(&idx_path);
         let (wal_inst, _) = {
             let e = eng.read().unwrap();
-            let mut o = ov.write().unwrap();
-            IndexWal::open_and_replay(&wal_path, &e, &mut o, &filter).unwrap()
+            IndexWal::open_and_replay(&wal_path, &e, &mut init_ov, &filter).unwrap()
         };
+        let ov = Arc::new(SharedOverlay::new(init_ov));
         let wal = Arc::new(Mutex::new(wal_inst));
 
         let notify_cnt = Arc::new(AtomicU64::new(0));
@@ -1010,7 +1275,7 @@ mod tests {
         for _ in 0..30 {
             thread::sleep(Duration::from_millis(100));
             let e = eng.read().unwrap();
-            let o = ov.read().unwrap();
+            let o = ov.snapshot();
             let st = e.search(
                 &SearchOptions {
                     query: "folder: xiaoxiancheng223".into(),
@@ -1034,7 +1299,7 @@ mod tests {
         // Excluded *.lnk must NOT be indexed
         {
             let e = eng.read().unwrap();
-            let o = ov.read().unwrap();
+            let o = ov.snapshot();
             let st_lnk = e.search(
                 &SearchOptions {
                     query: "ignore_me.lnk".into(),
@@ -1053,7 +1318,7 @@ mod tests {
         for _ in 0..30 {
             thread::sleep(Duration::from_millis(100));
             let e = eng.read().unwrap();
-            let o = ov.read().unwrap();
+            let o = ov.snapshot();
             let old_s = e.search(
                 &SearchOptions {
                     query: "测试文档_probe".into(),
@@ -1083,7 +1348,7 @@ mod tests {
         for _ in 0..30 {
             thread::sleep(Duration::from_millis(100));
             let e = eng.read().unwrap();
-            let o = ov.read().unwrap();
+            let o = ov.snapshot();
             let dir_s = e.search(
                 &SearchOptions {
                     query: "xiaoxiancheng223".into(),

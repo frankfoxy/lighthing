@@ -11,8 +11,8 @@ use lighthing_core::RawInputEntry;
 
 pub use mft::NtfsVolumeEnumerator;
 pub use sync::{
-    rescan_folder_into_overlay, ChangedItem, LiveSyncHandle, SyncPhase, SyncSnapshot,
-    SyncThrottlePolicy,
+    rescan_folder_into_overlay, ChangedItem, LiveSyncHandle, SearchPriorityGate, SyncPhase,
+    SyncSnapshot, SyncThrottlePolicy,
 };
 pub use usn::{UsnAction, UsnChangeEvent, UsnJournalState, UsnJournalWatcher};
 pub use volumes::{is_ntfs_admin_available, list_local_volumes, VolumeInfo};

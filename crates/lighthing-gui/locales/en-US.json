@@ -19,6 +19,7 @@
   "menu.edit.open": "&Open",
   "menu.edit.open_path": "Open &Path",
   "menu.edit.open_terminal": "Open in &Terminal",
+  "menu.edit.rename": "&Rename\tF2",
   "menu.edit.properties": "P&roperties",
   "menu.edit.copy_file": "&Copy File(s)",
   "menu.edit.copy_path": "Copy Full &Path",
@@ -36,6 +37,9 @@
   "menu.view.sort.size": "&Size",
   "menu.view.sort.modified": "Date &Modified",
   "menu.view.sort.folders_first": "&Folders First",
+  "menu.view.sort.future_end": "Future Modified Time: Push to &End",
+  "menu.view.sort.future_exclude": "Future Modified Time: &Exclude",
+  "menu.view.sort.future_normal": "Future Modified Time: &Normal Sort",
   "menu.view.refresh": "&Refresh",
   "menu.view.theme": "&Theme",
   "menu.view.theme.system": "Follow &System",
@@ -149,8 +153,10 @@
   "ctx.copy_path": "Copy Full Path",
   "ctx.copy_wsl": "Copy WSL Path (/mnt/...)",
   "ctx.copy_file": "Copy File(s)",
+  "ctx.rename": "Rename (F2)",
   "ctx.properties": "Properties",
   "ctx.delete": "Move to Recycle Bin",
+  "ctx.delete_wsl": "Delete by WSL (rm -rf)",
   "ctx.explorer_more": "System Explorer Menu (Shift+Right-Click)...",
 
   "dlg.open_index.title": "Open Lighthing Index (.lthg)",
@@ -204,5 +210,15 @@
   "dlg.index_info.body": "Index File: {path}\nFile Size: {file_mib} MiB (.lthg v1, CRC32C {crc_ok}, .bak {bak_ok}{recovered})\nStorage Mode: {mode}\nEntries: {entries} ({dirs} folders)  |  Live Delta: +{ov_add} / -{ov_del}\nBlocks: {blocks} (512 entries/block)  |  Extensions: {exts}  |  Trigrams: {trigrams}\nRaw Names: {raw_mib} MiB -> Zstd-3: {comp_mib} MiB ({ratio}x)\nPinyin Index: {pinyin}\n\nProcess Private RAM: {priv_mib} MiB  |  Working Set: {ws_mib} MiB\n\nLive Auto-Refresh & Telemetry:\n  Status: {sync_phase} ({sync_backend})\n  Watched Roots: {watched_roots}\n  Events: {events} total  |  Coalesced Saved: {coalesced}  |  Struct Rate: {ops_sec}/s  |  Modify Rate: {mod_ops}/s  |  CPU: {cpu_pct}%\n  WAL: {wal_frames} frames ({wal_kb} KiB)\n\nSync & I/O Policy ([SyncThrottle] in lighthing.ini):\n  Burst Cooldown: {burst_on} (>{burst_ops} ops/s -> settle {burst_sec}s, max {burst_max}s)\n  Size/Modify Debounce: {track_sz} ({mod_ms} ms settle)  |  FRN/Path Coalescing: {coal_on}\n  Exclude Rules: {excl_on} ({excl_files})",
 
   "dlg.about.title": "About Lighthing",
-  "dlg.about.body": "Lighthing v0.3.0\n\nUltra-lightweight live NTFS/file search engine in pure Win32 + Rust.\n• Live zero-admin auto-refresh with mutation-rate cooldown & CRC32C WAL\n• Atomic snapshot rebuild & .bak rollback + Exclude rules (*.lnk;~$*)\n• Hybrid (RAM+Disk mmap) & In-RAM modes + configurable Global Hotkey\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini"
+  "dlg.about.body": "Lighthing v0.3.0\n\nUltra-lightweight live NTFS/file search engine in pure Win32 + Rust.\n• Live zero-admin auto-refresh with mutation-rate cooldown & CRC32C WAL\n• Atomic snapshot rebuild & .bak rollback + Exclude rules (*.lnk;~$*)\n• Hybrid (RAM+Disk mmap) & In-RAM modes + configurable Global Hotkey\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+
+  "dlg.btn.ok": "OK",
+  "dlg.btn.yes": "Yes",
+  "dlg.btn.no": "No",
+  "dlg.wsl_delete.title": "Delete by WSL (rm -rf) — Lighthing",
+  "dlg.wsl_delete.confirm": "Force-delete the selected {count} path(s) via WSL `rm -rf`?\nThis permanently removes malformed / space-named folders and files without using the Recycle Bin:\n\n{preview}",
+  "dlg.wsl_delete.fail_msg": "WSL delete failed for {count} item(s):\n\n{errors}",
+  "dlg.rename.title": "Rename — Lighthing",
+  "dlg.rename.prompt": "Enter new name:",
+  "dlg.rename.fail_msg": "Failed to rename item:\n{err}"
 }

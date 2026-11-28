@@ -20,7 +20,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+    CreateEventW, GetCurrentThread, ResetEvent, SetEvent, SetThreadPriority, WaitForMultipleObjects,
+    INFINITE,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -165,6 +166,10 @@ fn watch_loop(
     tx: Sender<FsChangeEvent>,
     mut ready_tx: Option<Sender<()>>,
 ) {
+    unsafe {
+        // Keep filesystem watcher threads strictly below Search & UI threads.
+        let _ = SetThreadPriority(GetCurrentThread(), -1);
+    }
     let dir_h = dir_wrap.0;
     let stop_ev = stop_wrap.0;
     let io_ev = unsafe { CreateEventW(null(), 1, 0, null()) };

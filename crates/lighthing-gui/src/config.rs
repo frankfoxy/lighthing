@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lighthing_core::{ExcludeConfig, StorageMode};
+use lighthing_core::{ExcludeConfig, FutureMtimeMode, StorageMode};
 use lighthing_ntfs::SyncThrottlePolicy;
 use serde::{Deserialize, Serialize};
 
@@ -123,6 +123,7 @@ pub struct AppConfig {
     pub filter_index: usize,
     pub last_active_filter: usize,
     pub folders_first: bool,
+    pub future_mtime_sort: FutureMtimeMode,
     pub ime_default_off: bool,
     pub close_window_on_execute: bool,
     pub double_quote_copy_path: bool,
@@ -441,6 +442,7 @@ impl Default for AppConfig {
             filter_index: 0,
             last_active_filter: 1,
             folders_first: false,
+            future_mtime_sort: FutureMtimeMode::PushToEnd,
             ime_default_off: true,
             close_window_on_execute: false,
             double_quote_copy_path: false,
@@ -630,6 +632,18 @@ impl AppConfig {
                     self.folders_first = b;
                 }
             }
+            "future_mtime_sort" => match val.trim().to_ascii_lowercase().as_str() {
+                "push-to-end" | "push_to_end" | "end" => {
+                    self.future_mtime_sort = FutureMtimeMode::PushToEnd;
+                }
+                "exclude" | "hide" => {
+                    self.future_mtime_sort = FutureMtimeMode::Exclude;
+                }
+                "normal" => {
+                    self.future_mtime_sort = FutureMtimeMode::Normal;
+                }
+                _ => {}
+            },
             "ime_default_off" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.ime_default_off = b;
@@ -919,6 +933,11 @@ impl AppConfig {
             ContextMenuMode::Full => "full",
             ContextMenuMode::Fast => "fast",
         };
+        let future_mtime = match self.future_mtime_sort {
+            FutureMtimeMode::PushToEnd => "push-to-end",
+            FutureMtimeMode::Exclude => "exclude",
+            FutureMtimeMode::Normal => "normal",
+        };
         let custom_folders_joined = self.custom_folders.join("|");
         let recent_joined = self.recent_indexes.join("|");
         let exclude_folders_joined = self.exclude.exclude_folders.join("|");
@@ -954,6 +973,8 @@ regex = {}
 filter_index = {}
 last_active_filter = {}
 folders_first = {}
+; push-to-end | exclude | normal
+future_mtime_sort = {future_mtime}
 ime_default_off = {}
 close_window_on_execute = {}
 double_quote_copy_path = {}
@@ -1136,6 +1157,7 @@ mod tests {
             filter_index: 4,
             last_active_filter: 4,
             folders_first: true,
+            future_mtime_sort: FutureMtimeMode::Exclude,
             storage_mode: StorageMode::InMemory,
             quick_select_alt_mode: 36,
             terminal_cmd: "cmd.exe /K cd /d \"{dir}\"".into(),

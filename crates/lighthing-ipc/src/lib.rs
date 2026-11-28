@@ -7,7 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use lighthing_core::format::to_wide_null;
-use lighthing_core::{DeltaOverlay, HybridEngine, ProcessMem, SearchHit, SearchOptions, StorageMode};
+use lighthing_core::{
+    HybridEngine, ProcessMem, SearchHit, SearchOptions, SharedOverlay, StorageMode,
+};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
@@ -176,7 +178,7 @@ impl IpcServer {
     pub fn start_with_overlay(
         pipe_name: &str,
         engine: Arc<RwLock<HybridEngine>>,
-        overlay: Option<Arc<RwLock<DeltaOverlay>>>,
+        overlay: Option<Arc<SharedOverlay>>,
         index_path: String,
     ) -> io::Result<Self> {
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -269,7 +271,7 @@ impl Drop for IpcServer {
 fn handle_client(
     pipe_handle: HANDLE,
     engine: &RwLock<HybridEngine>,
-    overlay: Option<&RwLock<DeltaOverlay>>,
+    overlay: Option<&SharedOverlay>,
     index_path: &str,
     started_at: Instant,
 ) {
@@ -280,8 +282,8 @@ fn handle_client(
         IpcRequest::Ping => IpcResponse::Pong,
         IpcRequest::Status => {
             let eng = engine.read().unwrap();
-            let live_entries = if let Some(ov_lock) = overlay {
-                let ov = ov_lock.read().unwrap();
+            let live_entries = if let Some(ov_rcu) = overlay {
+                let ov = ov_rcu.snapshot();
                 eng.total_entries()
                     .saturating_sub(ov.deleted_count())
                     .saturating_add(ov.live_added_count())
@@ -299,18 +301,22 @@ fn handle_client(
             })
         }
         IpcRequest::SwitchMode { mode } => {
+            let prep = {
+                let eng = engine.read().unwrap();
+                if mode == StorageMode::InMemory {
+                    eng.prepare_in_ram()
+                } else {
+                    None
+                }
+            };
             let mut eng = engine.write().unwrap();
-            match eng.switch_mode(mode) {
-                Ok(()) => IpcResponse::Ok,
-                Err(e) => IpcResponse::Error {
-                    message: e.to_string(),
-                },
-            }
+            eng.apply_mode_switch(mode, prep);
+            IpcResponse::Ok
         }
         IpcRequest::Search(opts) => {
             let eng = engine.read().unwrap();
-            let ov_guard = overlay.map(|o| o.read().unwrap());
-            let st = eng.search(&opts, ov_guard.as_deref());
+            let ov_snap = overlay.map(SharedOverlay::snapshot);
+            let st = eng.search(&opts, ov_snap.as_deref());
             let returned = st.hits.len();
             IpcResponse::Search(IpcSearchResponse {
                 total: st.total_hits,

@@ -1,4 +1,6 @@
+use std::ops::Deref;
 use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
 
 use hashbrown::HashMap;
 
@@ -17,8 +19,9 @@ pub struct DeltaEntry {
 }
 
 pub fn normalize_win_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let no_verb = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    // Preserve literal leading/trailing spaces in NTFS names (e.g. POSIX/WSL " " or "foo ").
+    let stripped = raw.trim_matches(['\r', '\n', '\0']);
+    let no_verb = stripped.strip_prefix(r"\\?\").unwrap_or(stripped);
     let slashed = no_verb.replace('/', "\\");
     let clean = if slashed.len() > 2 && slashed.ends_with('\\') {
         slashed.trim_end_matches('\\')
@@ -38,33 +41,27 @@ pub fn split_parent_and_name(clean_path: &str) -> (String, String) {
     }
 }
 
-/// Live in-memory overlay tracking incremental filesystem mutations
-/// (creations, renames, modifications, deletions) before periodic background compaction.
-pub struct DeltaOverlay {
-    pub tombstones: Vec<u64>,
-    pub added: Vec<DeltaEntry>,
-    added_by_path: HashMap<String, usize>,
+/// Immutable RCU snapshot of incremental filesystem mutations.
+/// Readers (`SearchWorker`, UI `VirtualSnapshot`, `IpcServer`) hold an `Arc<DeltaSnapshot>`
+/// with zero locks while background writers mutate privately and publish a fresh snapshot.
+#[derive(Clone, Debug)]
+pub struct DeltaSnapshot {
+    pub tombstones: Arc<Vec<u64>>,
+    pub added: Arc<Vec<DeltaEntry>>,
     live_added_count: usize,
+    deleted_count: usize,
     mutation_seq: u64,
 }
 
-impl DeltaOverlay {
+impl DeltaSnapshot {
     pub fn new(base_entries: usize) -> Self {
         Self {
-            tombstones: vec![0u64; base_entries.div_ceil(64)],
-            added: Vec::new(),
-            added_by_path: HashMap::new(),
+            tombstones: Arc::new(vec![0u64; base_entries.div_ceil(64)]),
+            added: Arc::new(Vec::new()),
             live_added_count: 0,
+            deleted_count: 0,
             mutation_seq: 0,
         }
-    }
-
-    pub fn reset_for_base(&mut self, base_entries: usize) {
-        self.tombstones = vec![0u64; base_entries.div_ceil(64)];
-        self.added.clear();
-        self.added_by_path.clear();
-        self.live_added_count = 0;
-        self.mutation_seq = self.mutation_seq.wrapping_add(1);
     }
 
     #[inline]
@@ -73,13 +70,87 @@ impl DeltaOverlay {
         w < self.tombstones.len() && ((self.tombstones[w] >> (base_id & 63)) & 1) != 0
     }
 
+    #[inline]
+    pub fn has_live_added(&self) -> bool {
+        self.live_added_count > 0
+    }
+
+    #[inline]
+    pub fn live_added_count(&self) -> usize {
+        self.live_added_count
+    }
+
+    #[inline]
+    pub fn deleted_count(&self) -> usize {
+        self.deleted_count
+    }
+
+    #[inline]
+    pub fn mutation_seq(&self) -> u64 {
+        self.mutation_seq
+    }
+
+    #[inline]
+    pub fn has_changes(&self) -> bool {
+        self.live_added_count > 0 || self.deleted_count > 0
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.tombstones.len() * 8
+            + self.added.len() * std::mem::size_of::<DeltaEntry>()
+            + self
+                .added
+                .iter()
+                .map(|e| e.name.capacity() + e.parent_path.capacity() + e.full_path.capacity())
+                .sum::<usize>()
+    }
+}
+
+/// Mutable writer state backing `SharedOverlay` (Copy-on-Write over `DeltaSnapshot`).
+pub struct DeltaOverlay {
+    snap: DeltaSnapshot,
+    added_by_path: HashMap<String, usize>,
+}
+
+impl Deref for DeltaOverlay {
+    type Target = DeltaSnapshot;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.snap
+    }
+}
+
+impl DeltaOverlay {
+    pub fn new(base_entries: usize) -> Self {
+        Self {
+            snap: DeltaSnapshot::new(base_entries),
+            added_by_path: HashMap::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> DeltaSnapshot {
+        self.snap.clone()
+    }
+
+    pub fn reset_for_base(&mut self, base_entries: usize) {
+        self.snap.tombstones = Arc::new(vec![0u64; base_entries.div_ceil(64)]);
+        self.snap.added = Arc::new(Vec::new());
+        self.added_by_path.clear();
+        self.snap.live_added_count = 0;
+        self.snap.deleted_count = 0;
+        self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
+    }
+
     pub fn apply_delete(&mut self, base_id: usize) -> bool {
         let w = base_id >> 6;
-        if w < self.tombstones.len() {
+        let tb = Arc::make_mut(&mut self.snap.tombstones);
+        if w < tb.len() {
             let bit = 1u64 << (base_id & 63);
-            if (self.tombstones[w] & bit) == 0 {
-                self.tombstones[w] |= bit;
-                self.mutation_seq = self.mutation_seq.wrapping_add(1);
+            if (tb[w] & bit) == 0 {
+                tb[w] |= bit;
+                self.snap.deleted_count += 1;
+                self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
                 return true;
             }
         }
@@ -98,22 +169,43 @@ impl DeltaOverlay {
         if clean.is_empty() {
             return false;
         }
+        let (_, name) = split_parent_and_name(&clean);
+        let ext_id = if is_dir { 0 } else { engine.find_ext_id(&name) };
+        let base_ids = engine.find_all_entry_ids_by_path(&clean);
+        self.apply_upsert_prepared(&clean, is_dir, size, mtime_sec, ext_id, &base_ids)
+    }
+
+    pub fn apply_upsert_prepared(
+        &mut self,
+        full_path: &str,
+        is_dir: bool,
+        size: Option<u64>,
+        mtime_sec: u32,
+        ext_id: u16,
+        base_ids: &[u32],
+    ) -> bool {
+        let clean = normalize_win_path(full_path);
+        if clean.is_empty() {
+            return false;
+        }
         let key = clean.to_lowercase();
         let (parent_path, name) = split_parent_and_name(&clean);
-        let ext_id = if is_dir { 0 } else { engine.find_ext_id(&name) };
-
         let norm_size = if is_dir { None } else { size };
+
         if let Some(&idx) = self.added_by_path.get(&key) {
-            if let Some(ent) = self.added.get_mut(idx) {
-                let was_deleted = ent.deleted;
-                if !was_deleted
-                    && ent.is_dir == is_dir
-                    && ent.size == norm_size
-                    && ent.mtime_sec == mtime_sec
-                    && ent.full_path == clean
+            if let Some(prev) = self.snap.added.get(idx) {
+                if !prev.deleted
+                    && prev.is_dir == is_dir
+                    && prev.size == norm_size
+                    && prev.mtime_sec == mtime_sec
+                    && prev.full_path == clean
                 {
                     return false;
                 }
+            }
+            let added = Arc::make_mut(&mut self.snap.added);
+            if let Some(ent) = added.get_mut(idx) {
+                let was_deleted = ent.deleted;
                 ent.name = name;
                 ent.parent_path = parent_path;
                 ent.full_path = clean;
@@ -123,31 +215,32 @@ impl DeltaOverlay {
                 ent.ext_id = ext_id;
                 ent.deleted = false;
                 if was_deleted {
-                    self.live_added_count += 1;
+                    self.snap.live_added_count += 1;
                 }
-                self.mutation_seq = self.mutation_seq.wrapping_add(1);
+                self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
                 return true;
             }
         }
 
-        if let Some(base_id) = engine.find_entry_id_by_path(&clean) {
+        for &base_id in base_ids {
             self.apply_delete(base_id as usize);
         }
 
-        let idx = self.added.len();
-        self.added.push(DeltaEntry {
+        let added = Arc::make_mut(&mut self.snap.added);
+        let idx = added.len();
+        added.push(DeltaEntry {
             name,
             parent_path,
             full_path: clean,
             is_dir,
-            size: if is_dir { None } else { size },
+            size: norm_size,
             mtime_sec,
             ext_id,
             deleted: false,
         });
         self.added_by_path.insert(key, idx);
-        self.live_added_count += 1;
-        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        self.snap.live_added_count += 1;
+        self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
         true
     }
 
@@ -156,14 +249,24 @@ impl DeltaOverlay {
         if clean.is_empty() {
             return false;
         }
+        let (base_ids, _) = engine.resolve_remove_base_ids(&clean, false);
+        self.apply_remove_prepared(&clean, &base_ids)
+    }
+
+    pub fn apply_remove_prepared(&mut self, full_path: &str, base_ids: &[u32]) -> bool {
+        let clean = normalize_win_path(full_path);
+        if clean.is_empty() {
+            return false;
+        }
         let key = clean.to_lowercase();
         let mut changed = false;
 
         if let Some(idx) = self.added_by_path.remove(&key) {
-            if let Some(ent) = self.added.get_mut(idx) {
+            let added = Arc::make_mut(&mut self.snap.added);
+            if let Some(ent) = added.get_mut(idx) {
                 if !ent.deleted {
                     ent.deleted = true;
-                    self.live_added_count = self.live_added_count.saturating_sub(1);
+                    self.snap.live_added_count = self.snap.live_added_count.saturating_sub(1);
                     changed = true;
                 }
             }
@@ -177,47 +280,32 @@ impl DeltaOverlay {
             .filter(|k| k.starts_with(&child_prefix))
             .cloned()
             .collect();
-        for ck in child_keys {
-            if let Some(cidx) = self.added_by_path.remove(&ck) {
-                if let Some(cent) = self.added.get_mut(cidx) {
-                    if !cent.deleted {
-                        cent.deleted = true;
-                        self.live_added_count = self.live_added_count.saturating_sub(1);
-                        changed = true;
+        if !child_keys.is_empty() {
+            let added = Arc::make_mut(&mut self.snap.added);
+            for ck in child_keys {
+                if let Some(cidx) = self.added_by_path.remove(&ck) {
+                    if let Some(cent) = added.get_mut(cidx) {
+                        if !cent.deleted {
+                            cent.deleted = true;
+                            self.snap.live_added_count =
+                                self.snap.live_added_count.saturating_sub(1);
+                            changed = true;
+                        }
                     }
                 }
             }
         }
 
-        if let Some(base_id) = engine.find_entry_id_by_path(&clean) {
+        for &base_id in base_ids {
             if self.apply_delete(base_id as usize) {
                 changed = true;
             }
         }
 
         if changed {
-            self.mutation_seq = self.mutation_seq.wrapping_add(1);
+            self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
         }
         changed
-    }
-
-    #[inline]
-    pub fn has_live_added(&self) -> bool {
-        self.live_added_count > 0
-    }
-
-    #[inline]
-    pub fn live_added_count(&self) -> usize {
-        self.live_added_count
-    }
-
-    #[inline]
-    pub fn mutation_seq(&self) -> u64 {
-        self.mutation_seq
-    }
-
-    pub fn deleted_count(&self) -> usize {
-        self.tombstones.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     pub fn contains_live_path(&self, engine: &HybridEngine, full_path: &Path) -> bool {
@@ -225,21 +313,46 @@ impl DeltaOverlay {
         let clean = normalize_win_path(&s);
         let key = clean.to_lowercase();
         if let Some(&idx) = self.added_by_path.get(&key) {
-            return self.added.get(idx).is_some_and(|e| !e.deleted);
+            return self.snap.added.get(idx).is_some_and(|e| !e.deleted);
         }
         if let Some(base_id) = engine.find_entry_id_by_path(&clean) {
-            return !self.is_deleted(base_id as usize);
+            return !self.snap.is_deleted(base_id as usize);
         }
         false
     }
+}
 
-    pub fn memory_bytes(&self) -> usize {
-        self.tombstones.len() * 8
-            + self.added.len() * std::mem::size_of::<DeltaEntry>()
-            + self
-                .added
-                .iter()
-                .map(|e| e.name.capacity() + e.parent_path.capacity() + e.full_path.capacity())
-                .sum::<usize>()
+/// RCU publisher for `DeltaOverlay`:
+/// - Readers (`snapshot()`) clone an `Arc<DeltaSnapshot>` in ~20ns and hold ZERO locks during search/paint.
+/// - Writers (`mutate()`) update under a private writer mutex and atomically swap the published `Arc`.
+pub struct SharedOverlay {
+    writer: Mutex<DeltaOverlay>,
+    published: RwLock<Arc<DeltaSnapshot>>,
+}
+
+impl SharedOverlay {
+    pub fn new(overlay: DeltaOverlay) -> Self {
+        let snap = Arc::new(overlay.snapshot());
+        Self {
+            writer: Mutex::new(overlay),
+            published: RwLock::new(snap),
+        }
+    }
+
+    #[inline]
+    pub fn snapshot(&self) -> Arc<DeltaSnapshot> {
+        Arc::clone(&self.published.read().unwrap())
+    }
+
+    pub fn mutate<R>(&self, f: impl FnOnce(&mut DeltaOverlay) -> R) -> R {
+        let mut g = self.writer.lock().unwrap();
+        let res = f(&mut g);
+        let new_snap = Arc::new(g.snapshot());
+        *self.published.write().unwrap() = new_snap;
+        res
+    }
+
+    pub fn reset_for_base(&self, base_entries: usize) {
+        self.mutate(|ov| ov.reset_for_base(base_entries));
     }
 }

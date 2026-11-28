@@ -9,13 +9,17 @@ pub mod wal;
 
 pub use builder::{BuildSummary, IndexBuilder, RawInputEntry};
 pub use engine::{
-    HybridEngine, SearchHit, SearchStats, StorageMode, VirtualBacking, VirtualSearchResult,
+    HybridEngine, PreparedInRam, SearchHit, SearchStats, StorageMode, VirtualBacking,
+    VirtualSearchResult, DELTA_BIT,
 };
 pub use filter::{CompiledExclude, ExcludeConfig};
 pub use format::{crc32c, DirTable, ExtTable, FileHeader, ProcessMem};
-pub use overlay::{DeltaEntry, DeltaOverlay};
+pub use overlay::{DeltaEntry, DeltaOverlay, DeltaSnapshot, SharedOverlay};
 pub use pinyin::{find_pinyin_byte_spans, matches_pinyin};
-pub use query::{matches_path_query, matches_path_query_lazy, CompiledPathMatcher, SearchOptions, SortKey};
+pub use query::{
+    matches_path_query, matches_path_query_lazy, CompiledPathMatcher, FutureMtimeMode,
+    SearchOptions, SortKey,
+};
 pub use wal::{IndexWal, WalStats};
 
 /// Returns the canonical default index path (`%LOCALAPPDATA%\Lighthing\index.lthg`,

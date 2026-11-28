@@ -15,6 +15,15 @@ pub enum SortKey {
     Modified,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FutureMtimeMode {
+    #[default]
+    PushToEnd,
+    Exclude,
+    Normal,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchOptions {
@@ -30,6 +39,8 @@ pub struct SearchOptions {
     pub regex: bool,
     pub pinyin: bool,
     pub compute_total_size: bool,
+    pub future_mtime_mode: FutureMtimeMode,
+    pub now_unix_sec: Option<u32>,
 }
 
 impl Default for SearchOptions {
@@ -47,6 +58,8 @@ impl Default for SearchOptions {
             regex: false,
             pinyin: false,
             compute_total_size: false,
+            future_mtime_mode: FutureMtimeMode::PushToEnd,
+            now_unix_sec: None,
         }
     }
 }

@@ -84,6 +84,7 @@ fn build_search_opts(args: &Value, default_limit: usize, compute_total_size: boo
         regex: args.get("regex").and_then(Value::as_bool).unwrap_or(false),
         pinyin: args.get("pinyin").and_then(Value::as_bool).unwrap_or(false),
         compute_total_size,
+        ..Default::default()
     }
 }
 

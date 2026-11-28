@@ -1,52 +1,107 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
-use lighthing_core::{DeltaOverlay, HybridEngine, ProcessMem};
+use lighthing_core::{DeltaSnapshot, HybridEngine, ProcessMem};
 use lighthing_ntfs::{SyncPhase, SyncSnapshot};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, InvalidateRect, SetBkColor, SetTextColor,
-    COLOR_WINDOW, HBRUSH, HDC, HFONT,
+    CreateSolidBrush, DeleteObject, DrawTextW, FillRect, InvalidateRect, RestoreDC, SaveDC,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMTEXTW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
-    WC_LISTVIEWW,
+    HDF_CENTER, HDF_RIGHT, HDI_FORMAT, HDI_TEXT, HDITEMW, HDM_GETITEMW, LVCF_FMT, LVCF_TEXT,
+    LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR,
+    NMLVCUSTOMDRAW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
     VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_CENTER, ES_READONLY,
-    GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MSG, SWP_NOSIZE,
-    SWP_NOZORDER, SW_SHOW, WNDCLASSEXW, WNDPROC, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SIZE, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
-    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClientRect,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
+    IsWindow, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_CENTER, ES_MULTILINE, ES_READONLY, GA_ROOT,
+    GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW, MSG, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_NOTIFY,
+    WM_SETFONT, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW, WNDPROC, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::config::{AppConfig, KeyChord};
+use crate::config::{AppConfig, HighlightStyle, KeyChord};
 use crate::history::{RunHistory, RunRecord};
 use crate::i18n::I18n;
 use crate::shell::{open_in_explorer, open_item};
 use crate::theme::{
-    apply_control_theme, apply_window_dark_mode, create_ui_font, create_ui_font_bold,
-    load_app_icon, rgb, scale, wide, window_dpi,
+    apply_control_theme, apply_listview_theme, apply_window_dark_mode, create_ui_font,
+    create_ui_font_bold, load_app_icon, scale, wide, window_dpi, ThemePalette,
 };
+
+pub const WM_RUN_HISTORY_CHANGED: u32 = WM_APP + 5;
+pub const WM_HOTKEY_DIALOG_DONE: u32 = WM_APP + 6;
+pub const WM_CONFIRM_SCAN_REBUILD: u32 = WM_APP + 7;
+pub const WM_CONFIRM_WSL_DELETE: u32 = WM_APP + 8;
+pub const WM_RENAME_APPLY: u32 = WM_APP + 10;
+
+pub struct PendingWslDelete {
+    pub targets: Vec<(String, bool)>,
+}
+
+pub struct RenameApplyPayload {
+    pub old_path: String,
+    pub new_name: String,
+    pub is_dir: bool,
+}
+
+const WM_NCDESTROY: u32 = 0x0082;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORBTN: u32 = 0x0135;
+const WM_CTLCOLORDLG: u32 = 0x0136;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_GETDLGCODE: u32 = 0x0087;
+const DLGC_WANTALLKEYS: LRESULT = 0x0004;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_UNCHECKED: WPARAM = 0;
+const BST_CHECKED: WPARAM = 1;
+const EM_SETSEL: u32 = 0x00B1;
+const LVM_SETBKCOLOR: u32 = 0x1001;
+const LVM_GETNEXTITEM: u32 = 0x100C;
+const LVM_GETHEADER: u32 = 0x101F;
+const LVM_SETTEXTCOLOR: u32 = 0x1024;
+const LVM_SETTEXTBKCOLOR: u32 = 0x1026;
+const LVM_GETITEMSTATE: u32 = 0x102C;
+const LVIS_SELECTED: u32 = 0x0002;
+const LVNI_SELECTED: usize = 0x0002;
+const NM_DBLCLK: u32 = (-3i32) as u32;
+const NM_CUSTOMDRAW: u32 = (-12i32) as u32;
+const CDDS_PREPAINT: u32 = 0x0000_0001;
+const CDDS_ITEM: u32 = 0x0001_0000;
+const CDDS_SUBITEM: u32 = 0x0002_0000;
+const CDDS_ITEMPREPAINT: u32 = CDDS_ITEM | CDDS_PREPAINT;
+const CDRF_DODEFAULT: LRESULT = 0x0000_0000;
+const CDRF_NOTIFYITEMDRAW: LRESULT = 0x0000_0020;
+const CDRF_NOTIFYSUBITEMDRAW: LRESULT = 0x0000_0020;
+const CDIS_SELECTED: u32 = 0x0001;
+const CDIS_HOT: u32 = 0x0040;
+const CDRF_SKIPDEFAULT: LRESULT = 0x0000_0004;
+const WM_SETREDRAW: u32 = 0x000B;
+const COLOR_WINDOW: i32 = 5;
+
+const ID_INFO_EDIT: usize = 101;
+const ID_INFO_OK: usize = 102;
 
 const ID_DLG_EDIT: usize = 201;
 const ID_DLG_LIST: usize = 202;
@@ -67,58 +122,138 @@ const ID_HK_DEFAULT: usize = 307;
 const ID_HK_OK: usize = 308;
 const ID_HK_CANCEL: usize = 309;
 
-const BM_GETCHECK: u32 = 0x00F0;
-const BM_SETCHECK: u32 = 0x00F1;
-const BST_UNCHECKED: WPARAM = 0;
-const BST_CHECKED: WPARAM = 1;
-const WM_CTLCOLORBTN: u32 = 0x0135;
-const WM_CTLCOLORDLG: u32 = 0x0136;
-const WM_CTLCOLOREDIT: u32 = 0x0133;
-const WM_CTLCOLORSTATIC: u32 = 0x0138;
-const WM_GETDLGCODE: u32 = 0x0087;
-const DLGC_WANTALLKEYS: LRESULT = 0x0004;
+const ID_CONF_YES: usize = 401;
+const ID_CONF_NO: usize = 402;
 
-const LVM_GETNEXTITEM: u32 = 0x100C;
-const LVNI_SELECTED: usize = 0x0002;
-const NM_DBLCLK: u32 = (-3i32) as u32;
-const WM_SETREDRAW: u32 = 0x000B;
+const ID_REN_EDIT: usize = 501;
+const ID_REN_OK: usize = 502;
+const ID_REN_CANCEL: usize = 503;
 
+static REG_INFO_CLS: Once = Once::new();
+static REG_CONFIRM_CLS: Once = Once::new();
 static REG_HISTORY_CLS: Once = Once::new();
 static REG_HOTKEY_CLS: Once = Once::new();
-static ORIG_HK_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
+static REG_RENAME_CLS: Once = Once::new();
 
-struct HistoryDlgStrings {
-    col_name: String,
-    col_path: String,
-    col_count: String,
-    col_date: String,
-    btn_open: String,
-    btn_path: String,
-    btn_remove: String,
-    btn_clear: String,
-    btn_import: String,
-    btn_close: String,
-    import_title: String,
-    import_ok: String,
-    import_fail: String,
-    import_msg_title: String,
+static ORIG_HK_EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static ORIG_HIST_LIST_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static ORIG_REN_EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+static OPEN_DIALOGS: Mutex<Option<HashMap<String, isize>>> = Mutex::new(None);
+static HOTKEY_CAPTURE_EDITS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+fn register_modeless_hwnd(key: &str, hwnd: HWND) {
+    if let Ok(mut g) = OPEN_DIALOGS.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        map.insert(key.to_string(), hwnd as isize);
+    }
 }
 
-struct RunHistoryDlgState {
-    hwnd: HWND,
-    hwnd_edit: HWND,
-    hwnd_list: HWND,
-    btn_open: HWND,
-    btn_path: HWND,
-    btn_remove: HWND,
-    btn_clear: HWND,
-    btn_import: HWND,
-    btn_close: HWND,
-    font: HFONT,
-    dark: bool,
-    history: Arc<Mutex<RunHistory>>,
-    rows: Vec<RunRecord>,
-    strings: HistoryDlgStrings,
+fn unregister_modeless_hwnd(hwnd: HWND) {
+    let val = hwnd as isize;
+    if let Ok(mut g) = OPEN_DIALOGS.lock() {
+        if let Some(map) = g.as_mut() {
+            map.retain(|_, v| *v != val);
+        }
+    }
+}
+
+fn find_existing_dialog(key: &str) -> Option<HWND> {
+    let h_raw = {
+        let g = OPEN_DIALOGS.lock().ok()?;
+        g.as_ref()?.get(key).copied()?
+    };
+    let h = h_raw as HWND;
+    if !h.is_null() && unsafe { IsWindow(h) != 0 } {
+        Some(h)
+    } else {
+        unregister_modeless_hwnd(h);
+        None
+    }
+}
+
+pub fn close_all_open_dialogs() {
+    let hwnds: Vec<HWND> = {
+        let Ok(mut g) = OPEN_DIALOGS.lock() else {
+            return;
+        };
+        g.as_mut()
+            .map(|m| m.drain().map(|(_, v)| v as HWND).collect())
+            .unwrap_or_default()
+    };
+    for h in hwnds {
+        if !h.is_null() && unsafe { IsWindow(h) != 0 } {
+            unsafe {
+                DestroyWindow(h);
+            }
+        }
+    }
+}
+
+/// Dispatch keyboard navigation (`Esc`, `Tab`, `Enter`) for any active modeless window
+/// without using nested modal loops or disabling the main Lighthing window.
+pub fn handle_modeless_key(msg: &MSG) -> bool {
+    if msg.hwnd.is_null() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
+    let root_id = if !root.is_null() {
+        root as isize
+    } else {
+        msg.hwnd as isize
+    };
+    let is_modeless = OPEN_DIALOGS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|m| m.values().any(|&v| v == root_id)))
+        .unwrap_or(false);
+    if !is_modeless {
+        return false;
+    }
+
+    let root_hwnd = root_id as HWND;
+    let is_hk_edit = HOTKEY_CAPTURE_EDITS
+        .lock()
+        .map(|v| v.contains(&(msg.hwnd as isize)))
+        .unwrap_or(false);
+    if is_hk_edit {
+        // Hotkey capture edit inspects raw WM_KEYDOWN/WM_SYSKEYDOWN in its own subclass.
+        return false;
+    }
+
+    if msg.message == WM_KEYDOWN && msg.wParam as u16 == VK_ESCAPE {
+        unsafe {
+            PostMessageW(root_hwnd, WM_CLOSE, 0, 0);
+        }
+        return true;
+    }
+
+    unsafe { IsDialogMessageW(root_hwnd, msg) != 0 }
+}
+
+fn center_on_parent(hwnd: HWND, parent: HWND, w: i32, h: i32) {
+    unsafe {
+        if !parent.is_null() && IsWindow(parent) != 0 {
+            let mut prc: RECT = std::mem::zeroed();
+            if GetWindowRect(parent, &mut prc) != 0 {
+                let x = prc.left + ((prc.right - prc.left - w) / 2);
+                let y = prc.top + ((prc.bottom - prc.top - h) / 2);
+                SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+            }
+        }
+    }
+}
+
+fn edit_text(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
+        String::from_utf16_lossy(&buf[..got as usize])
+    }
 }
 
 fn format_ts(sec: u64) -> String {
@@ -143,15 +278,859 @@ fn format_ts(sec: u64) -> String {
     format!("{yr:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
-fn edit_text(hwnd: HWND) -> String {
-    unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return String::new();
+fn normalize_crlf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
-        String::from_utf16_lossy(&buf[..got as usize])
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
+}
+
+// =========================================================================
+// 1. Modeless Dark/Light Info Window (Index Info, Shortcuts, About, Notices)
+// =========================================================================
+
+struct InfoWndState {
+    hwnd: HWND,
+    hwnd_edit: HWND,
+    hwnd_ok: HWND,
+    font: HFONT,
+    pal: ThemePalette,
+    brush_bg: HBRUSH,
+    brush_edit: HBRUSH,
+    body_text: String,
+    ok_label: String,
+    dark: bool,
+}
+
+fn layout_info_wnd(st: &InfoWndState) {
+    unsafe {
+        let dpi = window_dpi(st.hwnd);
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(st.hwnd, &mut rc);
+        let w = (rc.right - rc.left).max(scale(280, dpi));
+        let h = (rc.bottom - rc.top).max(scale(140, dpi));
+        let pad = scale(12, dpi);
+        let btn_w = scale(92, dpi);
+        let btn_h = scale(28, dpi);
+
+        let edit_h = (h - pad * 3 - btn_h).max(scale(60, dpi));
+        MoveWindow(st.hwnd_edit, pad, pad, w - pad * 2, edit_h, 1);
+        MoveWindow(
+            st.hwnd_ok,
+            w - pad - btn_w,
+            h - pad - btn_h,
+            btn_w,
+            btn_h,
+            1,
+        );
+    }
+}
+
+unsafe extern "system" fn info_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        let st_ptr = cs.lpCreateParams as *mut InfoWndState;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+        let st = &mut *st_ptr;
+        st.hwnd = hwnd;
+
+        let dpi = window_dpi(hwnd);
+        let hinst = cs.hInstance;
+        st.font = create_ui_font(dpi);
+        apply_window_dark_mode(hwnd, st.dark);
+
+        let crlf = normalize_crlf(&st.body_text);
+        st.hwnd_edit = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide(&crlf).as_ptr(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_READONLY as u32
+                | ES_AUTOVSCROLL as u32,
+            0,
+            0,
+            100,
+            100,
+            hwnd,
+            ID_INFO_EDIT as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_edit, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_edit, st.dark);
+
+        st.hwnd_ok = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(&st.ok_label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            0,
+            0,
+            90,
+            28,
+            hwnd,
+            ID_INFO_OK as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_ok, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_ok, st.dark);
+
+        layout_info_wnd(st);
+        SetFocus(st.hwnd_ok);
+        return 0;
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InfoWndState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_SIZE => {
+            layout_info_wnd(st);
+            0
+        }
+        WM_ERASEBKGND => {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            FillRect(wparam as HDC, &rc, st.brush_bg);
+            1
+        }
+        WM_CTLCOLORDLG => st.brush_bg as LRESULT,
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            SetTextColor(hdc, st.pal.edit_fg);
+            SetBkColor(hdc, st.pal.win_bg);
+            st.brush_bg as LRESULT
+        }
+        WM_CTLCOLORBTN => {
+            let hdc = wparam as HDC;
+            SetTextColor(hdc, st.pal.edit_fg);
+            SetBkColor(hdc, st.pal.win_bg);
+            st.brush_bg as LRESULT
+        }
+        WM_COMMAND => {
+            if (wparam & 0xFFFF) == ID_INFO_OK {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            if wparam as u16 == VK_ESCAPE || wparam as u16 == VK_RETURN {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
+            unregister_modeless_hwnd(hwnd);
+            if !st.font.is_null() {
+                DeleteObject(st.font);
+            }
+            if !st.brush_bg.is_null() {
+                DeleteObject(st.brush_bg);
+            }
+            if !st.brush_edit.is_null() {
+                DeleteObject(st.brush_edit);
+            }
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn show_info_window(
+    parent: HWND,
+    singleton_key: &str,
+    title: &str,
+    body: &str,
+    dark: bool,
+    ok_label: &str,
+) {
+    if let Some(existing) = find_existing_dialog(singleton_key) {
+        unsafe {
+            SetWindowTextW(existing, wide(title).as_ptr());
+            let ptr = GetWindowLongPtrW(existing, GWLP_USERDATA) as *mut InfoWndState;
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.body_text = body.to_string();
+                SetWindowTextW(st.hwnd_edit, wide(&normalize_crlf(body)).as_ptr());
+            }
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+        }
+        return;
+    }
+
+    let cls_name = wide("LighthingInfoWnd");
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        REG_INFO_CLS.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(info_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: load_app_icon(hinst, 32),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: (COLOR_WINDOW + 1) as _,
+                lpszMenuName: null(),
+                lpszClassName: cls_name.as_ptr(),
+                hIconSm: load_app_icon(hinst, 16),
+            };
+            RegisterClassExW(&wc);
+        });
+
+        let pal = ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle);
+        let dpi = window_dpi(parent);
+        let lines = body.lines().count().clamp(6, 28) as i32;
+        let max_line = body
+            .lines()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(48)
+            .clamp(48, 96) as i32;
+        let w = scale((max_line * 8 + 70).clamp(440, 740), dpi);
+        let h = scale((lines * 19 + 108).clamp(220, 600), dpi);
+
+        let state = Box::new(InfoWndState {
+            hwnd: null_mut(),
+            hwnd_edit: null_mut(),
+            hwnd_ok: null_mut(),
+            font: null_mut(),
+            pal,
+            brush_bg: CreateSolidBrush(pal.win_bg),
+            brush_edit: CreateSolidBrush(pal.edit_bg),
+            body_text: body.to_string(),
+            ok_label: ok_label.to_string(),
+            dark,
+        });
+        let raw = Box::into_raw(state);
+        let hwnd = CreateWindowExW(
+            0,
+            cls_name.as_ptr(),
+            wide(title).as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            100,
+            100,
+            w,
+            h,
+            parent,
+            null_mut(),
+            hinst,
+            raw as *const _,
+        );
+        if hwnd.is_null() {
+            let boxed = Box::from_raw(raw);
+            if !boxed.brush_bg.is_null() {
+                DeleteObject(boxed.brush_bg);
+            }
+            if !boxed.brush_edit.is_null() {
+                DeleteObject(boxed.brush_edit);
+            }
+            return;
+        }
+        register_modeless_hwnd(singleton_key, hwnd);
+        center_on_parent(hwnd, parent, w, h);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        InvalidateRect(hwnd, null(), 1);
+    }
+}
+
+pub fn show_shortcuts_window(parent: HWND, cfg: &AppConfig, dark: bool, i18n: &I18n) {
+    let sc = &cfg.shortcuts;
+    let sort_keys = format!(
+        "{}/{}/{}/{}",
+        sc.sort_name, sc.sort_path, sc.sort_size, sc.sort_modified
+    );
+    let pad = |s: &str| format!("{s:<19}");
+    let text = i18n.tf(
+        "dlg.shortcuts.body",
+        &[
+            ("open_path", &pad(&sc.open_path)),
+            ("properties", &pad(&sc.properties)),
+            ("open_terminal", &pad(&sc.open_terminal)),
+            ("copy_file", &pad(&sc.copy_file)),
+            ("copy_path", &pad(&sc.copy_path)),
+            ("copy_name", &pad(&sc.copy_name)),
+            ("copy_wsl_path", &pad(&sc.copy_wsl_path)),
+            ("toggle_pinyin", &pad(&sc.toggle_pinyin)),
+            ("focus_filter", &pad(&sc.focus_filter)),
+            ("toggle_folder_only", &pad(&sc.toggle_folder_only)),
+            ("toggle_match_path", &pad(&sc.toggle_match_path)),
+            ("toggle_whole_word", &pad(&sc.toggle_whole_word)),
+            ("toggle_match_case", &pad(&sc.toggle_match_case)),
+            ("toggle_regex", &pad(&sc.toggle_regex)),
+            ("new_window", &sc.new_window),
+            ("export_results", &sc.export_results),
+            ("close_window", &sc.close_window),
+            ("exit_app", &sc.exit_app),
+            ("sort_keys", &sort_keys),
+            ("run_history", &sc.run_history),
+            ("index_info", &sc.index_info),
+            ("open_index", &sc.open_index),
+            ("focus_search", &sc.focus_search),
+            ("refresh", &sc.refresh),
+            ("global_hotkey", &pad(&cfg.global_hotkey)),
+        ],
+    );
+    show_info_window(
+        parent,
+        "shortcuts",
+        i18n.t("dlg.shortcuts.title"),
+        &text,
+        dark,
+        i18n.t("dlg.btn.ok"),
+    );
+}
+
+pub fn show_about_window(parent: HWND, dark: bool, i18n: &I18n) {
+    show_info_window(
+        parent,
+        "about",
+        i18n.t("dlg.about.title"),
+        i18n.t("dlg.about.body"),
+        dark,
+        i18n.t("dlg.btn.ok"),
+    );
+}
+
+// =========================================================================
+// 2. Modeless Confirmation Window (Scan Rebuild, Delete by WSL)
+// =========================================================================
+
+struct ConfirmWndState {
+    hwnd: HWND,
+    owner: HWND,
+    hwnd_edit: HWND,
+    hwnd_yes: HWND,
+    hwnd_no: HWND,
+    font: HFONT,
+    pal: ThemePalette,
+    brush_bg: HBRUSH,
+    body_text: String,
+    yes_label: String,
+    no_label: String,
+    confirm_msg: u32,
+    payload_raw: isize,
+    payload_drop: Option<unsafe fn(isize)>,
+    dark: bool,
+}
+
+unsafe fn drop_pending_wsl_delete(raw: isize) {
+    if raw != 0 {
+        let _ = Box::from_raw(raw as *mut PendingWslDelete);
+    }
+}
+
+fn layout_confirm_wnd(st: &ConfirmWndState) {
+    unsafe {
+        let dpi = window_dpi(st.hwnd);
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(st.hwnd, &mut rc);
+        let w = (rc.right - rc.left).max(scale(320, dpi));
+        let h = (rc.bottom - rc.top).max(scale(140, dpi));
+        let pad = scale(14, dpi);
+        let btn_w = scale(92, dpi);
+        let btn_h = scale(28, dpi);
+
+        let edit_h = (h - pad * 3 - btn_h).max(scale(60, dpi));
+        MoveWindow(st.hwnd_edit, pad, pad, w - pad * 2, edit_h, 1);
+        MoveWindow(
+            st.hwnd_yes,
+            w - pad - btn_w * 2 - scale(10, dpi),
+            h - pad - btn_h,
+            btn_w,
+            btn_h,
+            1,
+        );
+        MoveWindow(
+            st.hwnd_no,
+            w - pad - btn_w,
+            h - pad - btn_h,
+            btn_w,
+            btn_h,
+            1,
+        );
+    }
+}
+
+unsafe extern "system" fn confirm_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        let st_ptr = cs.lpCreateParams as *mut ConfirmWndState;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+        let st = &mut *st_ptr;
+        st.hwnd = hwnd;
+
+        let dpi = window_dpi(hwnd);
+        let hinst = cs.hInstance;
+        st.font = create_ui_font(dpi);
+        apply_window_dark_mode(hwnd, st.dark);
+
+        st.hwnd_edit = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide(&normalize_crlf(&st.body_text)).as_ptr(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_READONLY as u32
+                | ES_AUTOVSCROLL as u32,
+            0,
+            0,
+            100,
+            80,
+            hwnd,
+            0 as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_edit, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_edit, st.dark);
+
+        st.hwnd_yes = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(&st.yes_label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            0,
+            0,
+            90,
+            28,
+            hwnd,
+            ID_CONF_YES as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_yes, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_yes, st.dark);
+
+        st.hwnd_no = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(&st.no_label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            0,
+            0,
+            90,
+            28,
+            hwnd,
+            ID_CONF_NO as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_no, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_no, st.dark);
+
+        layout_confirm_wnd(st);
+        SetFocus(st.hwnd_no);
+        return 0;
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ConfirmWndState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_SIZE => {
+            layout_confirm_wnd(st);
+            0
+        }
+        WM_ERASEBKGND => {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            FillRect(wparam as HDC, &rc, st.brush_bg);
+            1
+        }
+        WM_CTLCOLORDLG => st.brush_bg as LRESULT,
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+            let hdc = wparam as HDC;
+            SetTextColor(hdc, st.pal.edit_fg);
+            SetBkColor(hdc, st.pal.win_bg);
+            st.brush_bg as LRESULT
+        }
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            if id == ID_CONF_YES {
+                let p = st.payload_raw;
+                st.payload_raw = 0;
+                PostMessageW(st.owner, st.confirm_msg, 1, p);
+                DestroyWindow(hwnd);
+            } else if id == ID_CONF_NO {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
+            unregister_modeless_hwnd(hwnd);
+            if st.payload_raw != 0 {
+                if let Some(drop_fn) = st.payload_drop {
+                    drop_fn(st.payload_raw);
+                }
+                st.payload_raw = 0;
+            }
+            if !st.font.is_null() {
+                DeleteObject(st.font);
+            }
+            if !st.brush_bg.is_null() {
+                DeleteObject(st.brush_bg);
+            }
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_confirm_window_internal(
+    owner: HWND,
+    singleton_key: &str,
+    title: &str,
+    body: &str,
+    dark: bool,
+    yes_label: &str,
+    no_label: &str,
+    confirm_msg: u32,
+    payload_raw: isize,
+    payload_drop: Option<unsafe fn(isize)>,
+) {
+    if let Some(existing) = find_existing_dialog(singleton_key) {
+        unsafe {
+            DestroyWindow(existing);
+        }
+    }
+    let cls_name = wide("LighthingConfirmWnd");
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        REG_CONFIRM_CLS.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(confirm_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: load_app_icon(hinst, 32),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: (COLOR_WINDOW + 1) as _,
+                lpszMenuName: null(),
+                lpszClassName: cls_name.as_ptr(),
+                hIconSm: load_app_icon(hinst, 16),
+            };
+            RegisterClassExW(&wc);
+        });
+
+        let pal = ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle);
+        let dpi = window_dpi(owner);
+        let lines = body.lines().count().clamp(5, 16) as i32;
+        let w = scale(520, dpi);
+        let h = scale((lines * 20 + 116).clamp(210, 440), dpi);
+
+        let state = Box::new(ConfirmWndState {
+            hwnd: null_mut(),
+            owner,
+            hwnd_edit: null_mut(),
+            hwnd_yes: null_mut(),
+            hwnd_no: null_mut(),
+            font: null_mut(),
+            pal,
+            brush_bg: CreateSolidBrush(pal.win_bg),
+            body_text: body.to_string(),
+            yes_label: yes_label.to_string(),
+            no_label: no_label.to_string(),
+            confirm_msg,
+            payload_raw,
+            payload_drop,
+            dark,
+        });
+        let raw = Box::into_raw(state);
+        let hwnd = CreateWindowExW(
+            0,
+            cls_name.as_ptr(),
+            wide(title).as_ptr(),
+            WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
+            120,
+            120,
+            w,
+            h,
+            owner,
+            null_mut(),
+            hinst,
+            raw as *const _,
+        );
+        if hwnd.is_null() {
+            let mut boxed = Box::from_raw(raw);
+            if boxed.payload_raw != 0 {
+                if let Some(df) = boxed.payload_drop {
+                    df(boxed.payload_raw);
+                }
+                boxed.payload_raw = 0;
+            }
+            if !boxed.brush_bg.is_null() {
+                DeleteObject(boxed.brush_bg);
+            }
+            return;
+        }
+        register_modeless_hwnd(singleton_key, hwnd);
+        center_on_parent(hwnd, owner, w, h);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        InvalidateRect(hwnd, null(), 1);
+    }
+}
+
+pub fn open_scan_rebuild_confirm(owner: HWND, dark: bool, i18n: &I18n) {
+    open_confirm_window_internal(
+        owner,
+        "scan_confirm",
+        i18n.t("dlg.rebuild.confirm_title"),
+        i18n.t("dlg.rebuild.confirm_scan"),
+        dark,
+        i18n.t("dlg.btn.yes"),
+        i18n.t("dlg.btn.no"),
+        WM_CONFIRM_SCAN_REBUILD,
+        0,
+        None,
+    );
+}
+
+pub fn open_wsl_delete_confirm(
+    owner: HWND,
+    targets: Vec<(String, bool)>,
+    dark: bool,
+    i18n: &I18n,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let preview_lines: Vec<String> = targets
+        .iter()
+        .take(8)
+        .map(|(p, is_dir)| {
+            if *is_dir {
+                format!("• [DIR] {p}")
+            } else {
+                format!("• {p}")
+            }
+        })
+        .collect();
+    let mut preview = preview_lines.join("\n");
+    if targets.len() > 8 {
+        preview.push_str(&format!("\n... (+{} more)", targets.len() - 8));
+    }
+    let body = i18n.tf(
+        "dlg.wsl_delete.confirm",
+        &[("count", &targets.len().to_string()), ("preview", &preview)],
+    );
+    let payload = Box::into_raw(Box::new(PendingWslDelete { targets })) as isize;
+    open_confirm_window_internal(
+        owner,
+        "wsl_delete_confirm",
+        i18n.t("dlg.wsl_delete.title"),
+        &body,
+        dark,
+        i18n.t("dlg.btn.yes"),
+        i18n.t("dlg.btn.no"),
+        WM_CONFIRM_WSL_DELETE,
+        payload,
+        Some(drop_pending_wsl_delete),
+    );
+}
+
+// =========================================================================
+// 3. Modeless Full-Dark-Theme Run History Window
+// =========================================================================
+
+struct HistoryDlgStrings {
+    col_name: String,
+    col_path: String,
+    col_count: String,
+    col_date: String,
+    btn_open: String,
+    btn_path: String,
+    btn_remove: String,
+    btn_clear: String,
+    btn_import: String,
+    btn_close: String,
+    import_title: String,
+    import_ok: String,
+    import_fail: String,
+    import_msg_title: String,
+    ok_btn: String,
+}
+
+struct RunHistoryDlgState {
+    hwnd: HWND,
+    owner: HWND,
+    hwnd_edit: HWND,
+    hwnd_list: HWND,
+    hwnd_header: HWND,
+    btn_open: HWND,
+    btn_path: HWND,
+    btn_remove: HWND,
+    btn_clear: HWND,
+    btn_import: HWND,
+    btn_close: HWND,
+    font: HFONT,
+    pal: ThemePalette,
+    brush_bg: HBRUSH,
+    brush_edit: HBRUSH,
+    brush_hdr_bg: HBRUSH,
+    brush_hdr_hot_bg: HBRUSH,
+    brush_hdr_border: HBRUSH,
+    dark: bool,
+    history: Arc<Mutex<RunHistory>>,
+    rows: Vec<RunRecord>,
+    strings: HistoryDlgStrings,
+}
+
+unsafe extern "system" fn hist_list_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_NOTIFY => {
+            let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RunHistoryDlgState;
+            if !st_ptr.is_null() {
+                let st = &*st_ptr;
+                let hdr = &*(lparam as *const NMHDR);
+                if hdr.hwndFrom == st.hwnd_header
+                    && !st.hwnd_header.is_null()
+                    && hdr.code == NM_CUSTOMDRAW
+                    && st.dark
+                {
+                    let cd = &*(lparam as *const NMCUSTOMDRAW);
+                    match cd.dwDrawStage {
+                        CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW,
+                        CDDS_ITEMPREPAINT => {
+                            let hdc = cd.hdc;
+                            let rc = cd.rc;
+                            let saved = SaveDC(hdc);
+                            let is_hot = (cd.uItemState & CDIS_HOT) != 0;
+                            FillRect(
+                                hdc,
+                                &rc,
+                                if is_hot { st.brush_hdr_hot_bg } else { st.brush_hdr_bg },
+                            );
+                            let border_r = RECT {
+                                left: (rc.right - 1).max(rc.left),
+                                top: rc.top + 3,
+                                right: rc.right,
+                                bottom: (rc.bottom - 3).max(rc.top + 3),
+                            };
+                            FillRect(hdc, &border_r, st.brush_hdr_border);
+                            let border_b = RECT {
+                                left: rc.left,
+                                top: (rc.bottom - 1).max(rc.top),
+                                right: rc.right,
+                                bottom: rc.bottom,
+                            };
+                            FillRect(hdc, &border_b, st.brush_hdr_border);
+
+                            let mut text_buf = [0u16; 128];
+                            let mut item: HDITEMW = std::mem::zeroed();
+                            item.mask = HDI_TEXT | HDI_FORMAT;
+                            item.pszText = text_buf.as_mut_ptr();
+                            item.cchTextMax = text_buf.len() as i32;
+                            SendMessageW(
+                                st.hwnd_header,
+                                HDM_GETITEMW,
+                                cd.dwItemSpec,
+                                &mut item as *mut _ as LPARAM,
+                            );
+                            let text_len = text_buf
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(text_buf.len());
+
+                            SelectObject(hdc, st.font);
+                            SetBkMode(hdc, TRANSPARENT as i32);
+                            SetTextColor(hdc, st.pal.header_fg);
+
+                            let pad_x = scale(6, window_dpi(st.hwnd));
+                            let mut text_rc = RECT {
+                                left: rc.left + pad_x,
+                                top: rc.top,
+                                right: (rc.right - pad_x).max(rc.left + pad_x),
+                                bottom: rc.bottom,
+                            };
+                            let align = if (item.fmt & HDF_CENTER) != 0 {
+                                DT_CENTER
+                            } else if (item.fmt & HDF_RIGHT) != 0 {
+                                DT_RIGHT
+                            } else {
+                                DT_LEFT
+                            };
+                            if text_len > 0 {
+                                DrawTextW(
+                                    hdc,
+                                    text_buf.as_ptr(),
+                                    text_len as i32,
+                                    &mut text_rc,
+                                    align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                );
+                            }
+                            RestoreDC(hdc, saved);
+                            return CDRF_SKIPDEFAULT;
+                        }
+                        _ => return CDRF_DODEFAULT,
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let orig_ptr = ORIG_HIST_LIST_PROC.load(std::sync::atomic::Ordering::Acquire);
+    if orig_ptr != 0 {
+        let orig = std::mem::transmute::<isize, WNDPROC>(orig_ptr);
+        CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 }
 
@@ -208,7 +1187,7 @@ fn selected_record(st: &RunHistoryDlgState) -> Option<RunRecord> {
     st.rows.get(idx as usize).cloned()
 }
 
-fn layout_dlg(st: &RunHistoryDlgState) {
+fn layout_history_dlg(st: &RunHistoryDlgState) {
     unsafe {
         let dpi = window_dpi(st.hwnd);
         let mut rc: RECT = std::mem::zeroed();
@@ -277,12 +1256,19 @@ unsafe extern "system" fn run_history_wnd_proc(
                 null(),
             );
             SendMessageW(st.hwnd_edit, WM_SETFONT, st.font as WPARAM, 1);
+            apply_control_theme(st.hwnd_edit, st.dark);
 
             st.hwnd_list = CreateWindowExW(
                 0,
                 WC_LISTVIEWW,
                 wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LVS_REPORT | LVS_SHOWSELALWAYS,
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | LVS_REPORT
+                    | LVS_SHOWSELALWAYS,
                 0,
                 0,
                 100,
@@ -299,7 +1285,28 @@ unsafe extern "system" fn run_history_wnd_proc(
                 0,
                 (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM,
             );
-            apply_control_theme(st.hwnd_list, st.dark);
+            apply_listview_theme(st.hwnd_list, st.dark, &st.pal);
+            SendMessageW(st.hwnd_list, LVM_SETBKCOLOR, 0, st.pal.list_bg as LPARAM);
+            SendMessageW(st.hwnd_list, LVM_SETTEXTBKCOLOR, 0, st.pal.list_bg as LPARAM);
+            SendMessageW(st.hwnd_list, LVM_SETTEXTCOLOR, 0, st.pal.list_fg as LPARAM);
+            st.hwnd_header = SendMessageW(st.hwnd_list, LVM_GETHEADER, 0, 0) as HWND;
+            if !st.hwnd_header.is_null() {
+                apply_control_theme(st.hwnd_header, st.dark);
+            }
+            SetWindowLongPtrW(st.hwnd_list, GWLP_USERDATA, st_ptr as isize);
+            let old_lp = SetWindowLongPtrW(
+                st.hwnd_list,
+                GWLP_WNDPROC,
+                hist_list_subclass_proc as *const () as isize,
+            );
+            if old_lp != 0 {
+                let _ = ORIG_HIST_LIST_PROC.compare_exchange(
+                    0,
+                    old_lp,
+                    std::sync::atomic::Ordering::Release,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
 
             for (idx, (title, width, fmt)) in [
                 (st.strings.col_name.as_str(), scale(200, dpi), LVCFMT_LEFT),
@@ -343,19 +1350,56 @@ unsafe extern "system" fn run_history_wnd_proc(
                     null(),
                 );
                 SendMessageW(h, WM_SETFONT, st.font as WPARAM, 1);
+                apply_control_theme(h, st.dark);
                 *slot = h;
             }
 
-            layout_dlg(st);
+            layout_history_dlg(st);
             populate_history_list(st);
             SetFocus(st.hwnd_edit);
             0
         }
         WM_SIZE => {
             if !ptr.is_null() {
-                layout_dlg(&*ptr);
+                layout_history_dlg(&*ptr);
             }
             0
+        }
+        WM_ERASEBKGND => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                FillRect(wparam as HDC, &rc, st.brush_bg);
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORDLG => {
+            if !ptr.is_null() {
+                return (*ptr).brush_bg as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let hdc = wparam as HDC;
+                SetTextColor(hdc, st.pal.edit_fg);
+                SetBkColor(hdc, st.pal.edit_bg);
+                return st.brush_edit as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORBTN | WM_CTLCOLORSTATIC => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let hdc = wparam as HDC;
+                SetTextColor(hdc, st.pal.edit_fg);
+                SetBkColor(hdc, st.pal.win_bg);
+                return st.brush_bg as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_KEYDOWN => {
             if wparam as u16 == VK_ESCAPE {
@@ -375,6 +1419,7 @@ unsafe extern "system" fn run_history_wnd_proc(
                         open_item(hwnd, &rec.full_path);
                         st.history.lock().unwrap().record_run(&rec.full_path);
                         populate_history_list(st);
+                        PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
                     }
                 } else if id == ID_BTN_PATH {
                     if let Some(rec) = selected_record(st) {
@@ -384,10 +1429,12 @@ unsafe extern "system" fn run_history_wnd_proc(
                     if let Some(rec) = selected_record(st) {
                         st.history.lock().unwrap().remove(&rec.full_path);
                         populate_history_list(st);
+                        PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
                     }
                 } else if id == ID_BTN_CLEAR {
                     st.history.lock().unwrap().clear();
                     populate_history_list(st);
+                    PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
                 } else if id == ID_BTN_IMPORT {
                     let mut filter: Vec<u16> =
                         "Everything Run History (*.csv)\0*.csv\0All Files (*.*)\0*.*\0\0"
@@ -424,11 +1471,14 @@ unsafe extern "system" fn run_history_wnd_proc(
                                 .replace("{err}", &e.to_string()),
                         };
                         populate_history_list(st);
-                        MessageBoxW(
+                        PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
+                        show_info_window(
                             hwnd,
-                            wide(&msg).as_ptr(),
-                            wide(&st.strings.import_msg_title).as_ptr(),
-                            MB_OK | MB_ICONINFORMATION,
+                            "history_import",
+                            &st.strings.import_msg_title,
+                            &msg,
+                            st.dark,
+                            &st.strings.ok_btn,
                         );
                     }
                 } else if id == ID_BTN_CLOSE {
@@ -440,12 +1490,77 @@ unsafe extern "system" fn run_history_wnd_proc(
         WM_NOTIFY => {
             if !ptr.is_null() {
                 let st = &mut *ptr;
-                let hdr = &*(lparam as *const windows_sys::Win32::UI::Controls::NMHDR);
+                let hdr = &*(lparam as *const NMHDR);
                 if hdr.idFrom == ID_DLG_LIST && hdr.code == NM_DBLCLK {
                     if let Some(rec) = selected_record(st) {
                         open_item(hwnd, &rec.full_path);
                         st.history.lock().unwrap().record_run(&rec.full_path);
                         populate_history_list(st);
+                        PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
+                    }
+                    return 0;
+                }
+                if hdr.idFrom == ID_DLG_LIST && hdr.code == NM_CUSTOMDRAW {
+                    let cd = &mut *(lparam as *mut NMLVCUSTOMDRAW);
+                    match cd.nmcd.dwDrawStage {
+                        CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW,
+                        CDDS_ITEMPREPAINT => {
+                            let selected = SendMessageW(
+                                st.hwnd_list,
+                                LVM_GETITEMSTATE,
+                                cd.nmcd.dwItemSpec,
+                                LVIS_SELECTED as LPARAM,
+                            ) != 0;
+                            let hot = (cd.nmcd.uItemState & CDIS_HOT) != 0;
+                            cd.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_HOT);
+                            if selected {
+                                cd.clrTextBk = if GetFocus() == st.hwnd_list {
+                                    st.pal.sel_bg
+                                } else {
+                                    st.pal.sel_unfocused_bg
+                                };
+                                cd.clrText = st.pal.sel_fg;
+                            } else {
+                                cd.clrTextBk = if hot && st.dark {
+                                    crate::theme::rgb(26, 36, 54)
+                                } else if hot {
+                                    crate::theme::rgb(235, 243, 252)
+                                } else {
+                                    st.pal.list_bg
+                                };
+                                cd.clrText = st.pal.list_fg;
+                            }
+                            return CDRF_NOTIFYSUBITEMDRAW;
+                        }
+                        s if s == (CDDS_ITEMPREPAINT | CDDS_SUBITEM) => {
+                            let selected = SendMessageW(
+                                st.hwnd_list,
+                                LVM_GETITEMSTATE,
+                                cd.nmcd.dwItemSpec,
+                                LVIS_SELECTED as LPARAM,
+                            ) != 0;
+                            let hot = (cd.nmcd.uItemState & CDIS_HOT) != 0;
+                            cd.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_HOT);
+                            if selected {
+                                cd.clrTextBk = if GetFocus() == st.hwnd_list {
+                                    st.pal.sel_bg
+                                } else {
+                                    st.pal.sel_unfocused_bg
+                                };
+                                cd.clrText = st.pal.sel_fg;
+                            } else {
+                                cd.clrTextBk = if hot && st.dark {
+                                    crate::theme::rgb(26, 36, 54)
+                                } else if hot {
+                                    crate::theme::rgb(235, 243, 252)
+                                } else {
+                                    st.pal.list_bg
+                                };
+                                cd.clrText = st.pal.list_fg;
+                            }
+                            return CDRF_DODEFAULT;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -455,27 +1570,55 @@ unsafe extern "system" fn run_history_wnd_proc(
             DestroyWindow(hwnd);
             0
         }
-        WM_DESTROY => {
+        WM_NCDESTROY => {
+            unregister_modeless_hwnd(hwnd);
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 if !st.font.is_null() {
                     DeleteObject(st.font);
-                    st.font = null_mut();
                 }
+                if !st.brush_bg.is_null() {
+                    DeleteObject(st.brush_bg);
+                }
+                if !st.brush_edit.is_null() {
+                    DeleteObject(st.brush_edit);
+                }
+                if !st.brush_hdr_bg.is_null() {
+                    DeleteObject(st.brush_hdr_bg);
+                }
+                if !st.brush_hdr_hot_bg.is_null() {
+                    DeleteObject(st.brush_hdr_hot_bg);
+                }
+                if !st.brush_hdr_border.is_null() {
+                    DeleteObject(st.brush_hdr_border);
+                }
+                let _ = Box::from_raw(ptr);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
-            PostQuitMessage(0);
-            0
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-pub fn show_run_history_dialog(
+pub fn open_run_history_window(
     parent: HWND,
     history: Arc<Mutex<RunHistory>>,
     dark: bool,
     i18n: &I18n,
 ) {
+    if let Some(existing) = find_existing_dialog("run_history") {
+        unsafe {
+            let ptr = GetWindowLongPtrW(existing, GWLP_USERDATA) as *mut RunHistoryDlgState;
+            if !ptr.is_null() {
+                populate_history_list(&mut *ptr);
+            }
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+        }
+        return;
+    }
+
     let cls_name = wide("LighthingRunHistoryDlg");
     unsafe {
         let hinst = GetModuleHandleW(null());
@@ -497,10 +1640,17 @@ pub fn show_run_history_dialog(
             RegisterClassExW(&wc);
         });
 
-        let mut state = Box::new(RunHistoryDlgState {
+        let pal = ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle);
+        let dpi = window_dpi(parent);
+        let w = scale(780, dpi);
+        let h = scale(470, dpi);
+
+        let state = Box::new(RunHistoryDlgState {
             hwnd: null_mut(),
+            owner: parent,
             hwnd_edit: null_mut(),
             hwnd_list: null_mut(),
+            hwnd_header: null_mut(),
             btn_open: null_mut(),
             btn_path: null_mut(),
             btn_remove: null_mut(),
@@ -508,6 +1658,12 @@ pub fn show_run_history_dialog(
             btn_import: null_mut(),
             btn_close: null_mut(),
             font: null_mut(),
+            pal,
+            brush_bg: CreateSolidBrush(pal.win_bg),
+            brush_edit: CreateSolidBrush(pal.edit_bg),
+            brush_hdr_bg: CreateSolidBrush(pal.header_bg),
+            brush_hdr_hot_bg: CreateSolidBrush(pal.header_hot_bg),
+            brush_hdr_border: CreateSolidBrush(pal.header_border),
             dark,
             history,
             rows: Vec::new(),
@@ -526,95 +1682,60 @@ pub fn show_run_history_dialog(
                 import_ok: i18n.t("dlg.history.import_ok").to_string(),
                 import_fail: i18n.t("dlg.history.import_fail").to_string(),
                 import_msg_title: i18n.t("dlg.history.import_msg_title").to_string(),
+                ok_btn: i18n.t("dlg.btn.ok").to_string(),
             },
         });
-
-        EnableWindow(parent, 0);
-        let st_ptr = &mut *state as *mut RunHistoryDlgState;
+        let raw = Box::into_raw(state);
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
             wide(i18n.t("dlg.history.title")).as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             180,
             150,
-            780,
-            470,
+            w,
+            h,
             parent,
             null_mut(),
             hinst,
-            st_ptr as *const _,
+            raw as *const _,
         );
-        if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_SHOW);
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                if msg.hwnd == hwnd && msg.message == WM_KEYDOWN && msg.wParam as u16 == VK_ESCAPE
-                {
-                    DestroyWindow(hwnd);
-                    continue;
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        if hwnd.is_null() {
+            let boxed = Box::from_raw(raw);
+            if !boxed.brush_bg.is_null() {
+                DeleteObject(boxed.brush_bg);
             }
+            if !boxed.brush_edit.is_null() {
+                DeleteObject(boxed.brush_edit);
+            }
+            if !boxed.brush_hdr_bg.is_null() {
+                DeleteObject(boxed.brush_hdr_bg);
+            }
+            if !boxed.brush_hdr_hot_bg.is_null() {
+                DeleteObject(boxed.brush_hdr_hot_bg);
+            }
+            if !boxed.brush_hdr_border.is_null() {
+                DeleteObject(boxed.brush_hdr_border);
+            }
+            return;
         }
-        EnableWindow(parent, 1);
-        SetForegroundWindow(parent);
+        register_modeless_hwnd("run_history", hwnd);
+        center_on_parent(hwnd, parent, w, h);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        InvalidateRect(hwnd, null(), 1);
     }
 }
 
-pub fn show_shortcuts_dialog(hwnd: HWND, cfg: &AppConfig, i18n: &I18n) {
-    let sc = &cfg.shortcuts;
-    let sort_keys = format!(
-        "{}/{}/{}/{}",
-        sc.sort_name, sc.sort_path, sc.sort_size, sc.sort_modified
-    );
-    let pad = |s: &str| format!("{s:<19}");
-    let text = i18n.tf(
-        "dlg.shortcuts.body",
-        &[
-            ("open_path", &pad(&sc.open_path)),
-            ("properties", &pad(&sc.properties)),
-            ("open_terminal", &pad(&sc.open_terminal)),
-            ("copy_file", &pad(&sc.copy_file)),
-            ("copy_path", &pad(&sc.copy_path)),
-            ("copy_name", &pad(&sc.copy_name)),
-            ("copy_wsl_path", &pad(&sc.copy_wsl_path)),
-            ("toggle_pinyin", &pad(&sc.toggle_pinyin)),
-            ("focus_filter", &pad(&sc.focus_filter)),
-            ("toggle_folder_only", &pad(&sc.toggle_folder_only)),
-            ("toggle_match_path", &pad(&sc.toggle_match_path)),
-            ("toggle_whole_word", &pad(&sc.toggle_whole_word)),
-            ("toggle_match_case", &pad(&sc.toggle_match_case)),
-            ("toggle_regex", &pad(&sc.toggle_regex)),
-            ("new_window", &sc.new_window),
-            ("export_results", &sc.export_results),
-            ("close_window", &sc.close_window),
-            ("exit_app", &sc.exit_app),
-            ("sort_keys", &sort_keys),
-            ("run_history", &sc.run_history),
-            ("index_info", &sc.index_info),
-            ("open_index", &sc.open_index),
-            ("focus_search", &sc.focus_search),
-            ("refresh", &sc.refresh),
-            ("global_hotkey", &pad(&cfg.global_hotkey)),
-        ],
-    );
-    unsafe {
-        MessageBoxW(
-            hwnd,
-            wide(&text).as_ptr(),
-            wide(i18n.t("dlg.shortcuts.title")).as_ptr(),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
-}
+// =========================================================================
+// 4. Modeless Global Hotkey Window
+// =========================================================================
 
 struct HotkeyDlgState {
-    result: Option<String>,
-    closed: bool,
+    submitted: bool,
     chord: Option<KeyChord>,
     hwnd: HWND,
+    owner: HWND,
     hwnd_edit: HWND,
     hwnd_ctrl: HWND,
     hwnd_alt: HWND,
@@ -622,10 +1743,7 @@ struct HotkeyDlgState {
     hwnd_win: HWND,
     font: HFONT,
     font_bold: HFONT,
-    bg_color: u32,
-    fg_color: u32,
-    edit_bg: u32,
-    edit_fg: u32,
+    pal: ThemePalette,
     brush_bg: HBRUSH,
     brush_edit: HBRUSH,
     prompt_text: String,
@@ -663,11 +1781,7 @@ unsafe extern "system" fn hotkey_edit_wnd_proc(
         WM_CHAR | WM_SYSCHAR => return 0,
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam as u16;
-            // Pure modifier key press: let the user combine with a primary key without mutating chord yet.
-            if matches!(
-                vk,
-                0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5
-            ) {
+            if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
                 return 0;
             }
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
@@ -680,7 +1794,6 @@ unsafe extern "system" fn hotkey_edit_wnd_proc(
                 if !st_ptr.is_null() {
                     let st = &mut *st_ptr;
                     if vk == VK_ESCAPE && !ctrl && !alt && !shift && !win {
-                        st.closed = true;
                         DestroyWindow(dlg_hwnd);
                         return 0;
                     }
@@ -698,7 +1811,7 @@ unsafe extern "system" fn hotkey_edit_wnd_proc(
         }
         _ => {}
     }
-    let orig_ptr = ORIG_HK_EDIT_PROC.load(Ordering::Acquire);
+    let orig_ptr = ORIG_HK_EDIT_PROC.load(std::sync::atomic::Ordering::Acquire);
     if orig_ptr != 0 {
         let orig = std::mem::transmute::<isize, WNDPROC>(orig_ptr);
         CallWindowProcW(orig, hwnd, msg, wparam, lparam)
@@ -766,6 +1879,9 @@ unsafe extern "system" fn hotkey_dlg_wnd_proc(
         SendMessageW(st.hwnd_edit, WM_SETFONT, st.font_bold as WPARAM, 1);
         apply_control_theme(st.hwnd_edit, st.dark);
         SetWindowLongPtrW(st.hwnd_edit, GWLP_USERDATA, hwnd as isize);
+        if let Ok(mut v) = HOTKEY_CAPTURE_EDITS.lock() {
+            v.push(st.hwnd_edit as isize);
+        }
         let orig = SetWindowLongPtrW(
             st.hwnd_edit,
             GWLP_WNDPROC,
@@ -775,8 +1891,8 @@ unsafe extern "system" fn hotkey_dlg_wnd_proc(
             let _ = ORIG_HK_EDIT_PROC.compare_exchange(
                 0,
                 orig,
-                Ordering::Release,
-                Ordering::Relaxed,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
             );
         }
 
@@ -862,14 +1978,14 @@ unsafe extern "system" fn hotkey_dlg_wnd_proc(
         WM_CTLCOLORDLG => st.brush_bg as LRESULT,
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let hdc = wparam as HDC;
-            SetTextColor(hdc, st.fg_color);
-            SetBkColor(hdc, st.bg_color);
+            SetTextColor(hdc, st.pal.edit_fg);
+            SetBkColor(hdc, st.pal.win_bg);
             st.brush_bg as LRESULT
         }
         WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
-            SetTextColor(hdc, st.edit_fg);
-            SetBkColor(hdc, st.edit_bg);
+            SetTextColor(hdc, st.pal.edit_fg);
+            SetBkColor(hdc, st.pal.edit_bg);
             st.brush_edit as LRESULT
         }
         WM_COMMAND => {
@@ -902,15 +2018,15 @@ unsafe extern "system" fn hotkey_dlg_wnd_proc(
                     SetFocus(st.hwnd_edit);
                 }
                 ID_HK_OK => {
-                    st.result = Some(
-                        st.chord
-                            .map_or_else(|| String::from("none"), |c| c.format()),
-                    );
-                    st.closed = true;
+                    st.submitted = true;
+                    let chosen = st
+                        .chord
+                        .map_or_else(|| String::from("none"), |c| c.format());
+                    let boxed = Box::into_raw(Box::new(chosen)) as isize;
+                    PostMessageW(st.owner, WM_HOTKEY_DIALOG_DONE, 1, boxed);
                     DestroyWindow(hwnd);
                 }
                 ID_HK_CANCEL => {
-                    st.closed = true;
                     DestroyWindow(hwnd);
                 }
                 _ => {}
@@ -918,11 +2034,17 @@ unsafe extern "system" fn hotkey_dlg_wnd_proc(
             0
         }
         WM_CLOSE => {
-            st.closed = true;
             DestroyWindow(hwnd);
             0
         }
-        WM_DESTROY => {
+        WM_NCDESTROY => {
+            unregister_modeless_hwnd(hwnd);
+            if !st.submitted {
+                PostMessageW(st.owner, WM_HOTKEY_DIALOG_DONE, 0, 0);
+            }
+            if let Ok(mut v) = HOTKEY_CAPTURE_EDITS.lock() {
+                v.retain(|&h| h != st.hwnd_edit as isize);
+            }
             if !st.font.is_null() {
                 DeleteObject(st.font);
             }
@@ -935,20 +2057,23 @@ unsafe extern "system" fn hotkey_dlg_wnd_proc(
             if !st.brush_edit.is_null() {
                 DeleteObject(st.brush_edit);
             }
-            st.closed = true;
-            PostQuitMessage(0);
-            0
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-pub fn show_global_hotkey_dialog(
-    parent: HWND,
-    current: &str,
-    dark: bool,
-    i18n: &I18n,
-) -> Option<String> {
+pub fn open_global_hotkey_window(parent: HWND, current: &str, dark: bool, i18n: &I18n) {
+    if let Some(existing) = find_existing_dialog("hotkey") {
+        unsafe {
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+        }
+        return;
+    }
+
     let cls_name = wide("LighthingHotkeyDlg");
     let hinst = unsafe { GetModuleHandleW(null()) };
     REG_HOTKEY_CLS.call_once(|| unsafe {
@@ -962,7 +2087,7 @@ pub fn show_global_hotkey_dialog(
             hInstance: hinst,
             hIcon: icon,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: COLOR_WINDOW as _,
+            hbrBackground: (COLOR_WINDOW + 1) as _,
             lpszMenuName: null(),
             lpszClassName: cls_name.as_ptr(),
             hIconSm: icon,
@@ -970,27 +2095,12 @@ pub fn show_global_hotkey_dialog(
         RegisterClassExW(&wc);
     });
 
-    let (bg_color, fg_color, edit_bg, edit_fg) = if dark {
-        (
-            rgb(30, 34, 42),
-            rgb(232, 236, 242),
-            rgb(20, 23, 29),
-            rgb(245, 247, 250),
-        )
-    } else {
-        (
-            rgb(245, 246, 248),
-            rgb(24, 30, 41),
-            rgb(255, 255, 255),
-            rgb(15, 23, 42),
-        )
-    };
-
-    let mut state = Box::new(HotkeyDlgState {
-        result: None,
-        closed: false,
+    let pal = ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle);
+    let state = Box::new(HotkeyDlgState {
+        submitted: false,
         chord: KeyChord::parse(current),
         hwnd: null_mut(),
+        owner: parent,
         hwnd_edit: null_mut(),
         hwnd_ctrl: null_mut(),
         hwnd_alt: null_mut(),
@@ -998,12 +2108,9 @@ pub fn show_global_hotkey_dialog(
         hwnd_win: null_mut(),
         font: null_mut(),
         font_bold: null_mut(),
-        bg_color,
-        fg_color,
-        edit_bg,
-        edit_fg,
-        brush_bg: unsafe { CreateSolidBrush(bg_color) },
-        brush_edit: unsafe { CreateSolidBrush(edit_bg) },
+        pal,
+        brush_bg: unsafe { CreateSolidBrush(pal.win_bg) },
+        brush_edit: unsafe { CreateSolidBrush(pal.edit_bg) },
         prompt_text: i18n.t("dlg.hotkey.prompt").to_string(),
         btn_disable: i18n.t("dlg.hotkey.btn.clear").to_string(),
         btn_default: i18n.t("dlg.hotkey.btn.reset").to_string(),
@@ -1016,8 +2123,9 @@ pub fn show_global_hotkey_dialog(
         let dpi = window_dpi(parent);
         let win_w = scale(446, dpi);
         let win_h = scale(214, dpi);
+        let raw = Box::into_raw(state);
         let hwnd = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
+            0,
             cls_name.as_ptr(),
             wide(i18n.t("dlg.hotkey.title")).as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
@@ -1028,40 +2136,358 @@ pub fn show_global_hotkey_dialog(
             parent,
             null_mut(),
             hinst,
-            &mut *state as *mut HotkeyDlgState as *const _,
+            raw as *const _,
         );
         if hwnd.is_null() {
-            return None;
+            let boxed = Box::from_raw(raw);
+            if !boxed.brush_bg.is_null() {
+                DeleteObject(boxed.brush_bg);
+            }
+            if !boxed.brush_edit.is_null() {
+                DeleteObject(boxed.brush_edit);
+            }
+            return;
         }
-        let mut prc: RECT = std::mem::zeroed();
-        GetWindowRect(parent, &mut prc);
-        let x = prc.left + ((prc.right - prc.left - win_w) / 2);
-        let y = prc.top + ((prc.bottom - prc.top - win_h) / 2);
-        SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-
-        EnableWindow(parent, 0);
+        register_modeless_hwnd("hotkey", hwnd);
+        center_on_parent(hwnd, parent, win_w, win_h);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         InvalidateRect(hwnd, null(), 1);
-
-        let mut msg: MSG = std::mem::zeroed();
-        while !state.closed && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        EnableWindow(parent, 1);
-        SetForegroundWindow(parent);
     }
-
-    state.result
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn show_index_info_dialog(
+// =========================================================================
+// 5. Modeless Explorer-Style F2 Rename Window
+// =========================================================================
+
+struct RenameWndState {
     hwnd: HWND,
+    owner: HWND,
+    hwnd_edit: HWND,
+    hwnd_ok: HWND,
+    hwnd_cancel: HWND,
+    font: HFONT,
+    pal: ThemePalette,
+    brush_bg: HBRUSH,
+    brush_edit: HBRUSH,
+    old_path: String,
+    init_name: String,
+    is_dir: bool,
+    prompt_text: String,
+    ok_label: String,
+    cancel_label: String,
+    dark: bool,
+}
+
+unsafe extern "system" fn rename_edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_KEYDOWN && wparam as u16 == VK_RETURN {
+        let dlg = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+        if !dlg.is_null() {
+            SendMessageW(dlg, WM_COMMAND, ID_REN_OK, 0);
+        }
+        return 0;
+    }
+    let orig_ptr = ORIG_REN_EDIT_PROC.load(std::sync::atomic::Ordering::Acquire);
+    if orig_ptr != 0 {
+        let orig = std::mem::transmute::<isize, WNDPROC>(orig_ptr);
+        CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn rename_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        let st_ptr = cs.lpCreateParams as *mut RenameWndState;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+        let st = &mut *st_ptr;
+        st.hwnd = hwnd;
+
+        let dpi = window_dpi(hwnd);
+        let hinst = cs.hInstance;
+        st.font = create_ui_font(dpi);
+        apply_window_dark_mode(hwnd, st.dark);
+
+        let pad = scale(14, dpi);
+        let cw = scale(420, dpi);
+        let lbl = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            wide(&st.prompt_text).as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            pad,
+            pad,
+            cw,
+            scale(20, dpi),
+            hwnd,
+            null_mut(),
+            hinst,
+            null(),
+        );
+        SendMessageW(lbl, WM_SETFONT, st.font as WPARAM, 1);
+
+        st.hwnd_edit = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            wide("EDIT").as_ptr(),
+            wide(&st.init_name).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            pad,
+            scale(38, dpi),
+            cw,
+            scale(28, dpi),
+            hwnd,
+            ID_REN_EDIT as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_edit, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_edit, st.dark);
+        SetWindowLongPtrW(st.hwnd_edit, GWLP_USERDATA, hwnd as isize);
+        let orig = SetWindowLongPtrW(
+            st.hwnd_edit,
+            GWLP_WNDPROC,
+            rename_edit_subclass_proc as *const () as isize,
+        );
+        if orig != 0 {
+            let _ = ORIG_REN_EDIT_PROC.compare_exchange(
+                0,
+                orig,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+
+        let by = scale(78, dpi);
+        let bw = scale(90, dpi);
+        let bh = scale(28, dpi);
+        st.hwnd_ok = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(&st.ok_label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            pad + cw - bw * 2 - scale(10, dpi),
+            by,
+            bw,
+            bh,
+            hwnd,
+            ID_REN_OK as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_ok, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_ok, st.dark);
+
+        st.hwnd_cancel = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(&st.cancel_label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            pad + cw - bw,
+            by,
+            bw,
+            bh,
+            hwnd,
+            ID_REN_CANCEL as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_cancel, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_cancel, st.dark);
+
+        SetFocus(st.hwnd_edit);
+        // Explorer convention: for files with an extension, pre-select stem only; for dirs, select all.
+        let sel_end = if !st.is_dir {
+            if let Some(dot) = st.init_name.rfind('.') {
+                if dot > 0 {
+                    st.init_name[..dot].encode_utf16().count() as isize
+                } else {
+                    -1
+                }
+            } else {
+                -1
+            }
+        } else {
+            -1
+        };
+        SendMessageW(st.hwnd_edit, EM_SETSEL, 0, sel_end);
+        return 0;
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameWndState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            FillRect(wparam as HDC, &rc, st.brush_bg);
+            1
+        }
+        WM_CTLCOLORDLG => st.brush_bg as LRESULT,
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = wparam as HDC;
+            SetTextColor(hdc, st.pal.edit_fg);
+            SetBkColor(hdc, st.pal.win_bg);
+            st.brush_bg as LRESULT
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            SetTextColor(hdc, st.pal.edit_fg);
+            SetBkColor(hdc, st.pal.edit_bg);
+            st.brush_edit as LRESULT
+        }
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            if id == ID_REN_OK {
+                let new_name = edit_text(st.hwnd_edit);
+                let payload = Box::into_raw(Box::new(RenameApplyPayload {
+                    old_path: st.old_path.clone(),
+                    new_name,
+                    is_dir: st.is_dir,
+                })) as isize;
+                PostMessageW(st.owner, WM_RENAME_APPLY, 1, payload);
+                DestroyWindow(hwnd);
+            } else if id == ID_REN_CANCEL {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
+            unregister_modeless_hwnd(hwnd);
+            if !st.font.is_null() {
+                DeleteObject(st.font);
+            }
+            if !st.brush_bg.is_null() {
+                DeleteObject(st.brush_bg);
+            }
+            if !st.brush_edit.is_null() {
+                DeleteObject(st.brush_edit);
+            }
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn open_rename_window(
+    parent: HWND,
+    full_path: &str,
+    name: &str,
+    is_dir: bool,
+    dark: bool,
+    i18n: &I18n,
+) {
+    if let Some(existing) = find_existing_dialog("rename") {
+        unsafe {
+            DestroyWindow(existing);
+        }
+    }
+    let cls_name = wide("LighthingRenameDlg");
+    let hinst = unsafe { GetModuleHandleW(null()) };
+    REG_RENAME_CLS.call_once(|| unsafe {
+        let icon = load_app_icon(hinst, 16);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(rename_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: icon,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_WINDOW + 1) as _,
+            lpszMenuName: null(),
+            lpszClassName: cls_name.as_ptr(),
+            hIconSm: icon,
+        };
+        RegisterClassExW(&wc);
+    });
+
+    let pal = ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle);
+    let state = Box::new(RenameWndState {
+        hwnd: null_mut(),
+        owner: parent,
+        hwnd_edit: null_mut(),
+        hwnd_ok: null_mut(),
+        hwnd_cancel: null_mut(),
+        font: null_mut(),
+        pal,
+        brush_bg: unsafe { CreateSolidBrush(pal.win_bg) },
+        brush_edit: unsafe { CreateSolidBrush(pal.edit_bg) },
+        old_path: full_path.to_string(),
+        init_name: name.to_string(),
+        is_dir,
+        prompt_text: i18n.t("dlg.rename.prompt").to_string(),
+        ok_label: i18n.t("dlg.btn.ok").to_string(),
+        cancel_label: i18n.t("dlg.hotkey.btn.cancel").to_string(),
+        dark,
+    });
+
+    unsafe {
+        let dpi = window_dpi(parent);
+        let win_w = scale(466, dpi);
+        let win_h = scale(160, dpi);
+        let raw = Box::into_raw(state);
+        let hwnd = CreateWindowExW(
+            0,
+            cls_name.as_ptr(),
+            wide(i18n.t("dlg.rename.title")).as_ptr(),
+            WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            0,
+            0,
+            win_w,
+            win_h,
+            parent,
+            null_mut(),
+            hinst,
+            raw as *const _,
+        );
+        if hwnd.is_null() {
+            let boxed = Box::from_raw(raw);
+            if !boxed.brush_bg.is_null() {
+                DeleteObject(boxed.brush_bg);
+            }
+            if !boxed.brush_edit.is_null() {
+                DeleteObject(boxed.brush_edit);
+            }
+            return;
+        }
+        register_modeless_hwnd("rename", hwnd);
+        center_on_parent(hwnd, parent, win_w, win_h);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        InvalidateRect(hwnd, null(), 1);
+    }
+}
+
+// =========================================================================
+// 6. Pure Lock-Free Index Stats Formatter
+// =========================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_index_info_body(
     engine: &HybridEngine,
-    overlay: &DeltaOverlay,
+    overlay: &DeltaSnapshot,
     sync_snap: Option<&SyncSnapshot>,
     wal_frames: u64,
     wal_bytes: u64,
@@ -1070,7 +2496,7 @@ pub fn show_index_info_dialog(
     index_path: &Path,
     cfg: &AppConfig,
     i18n: &I18n,
-) {
+) -> String {
     let h = engine.header();
     let mem = ProcessMem::current();
     let py_status = match engine.pinyin_indexed_entries() {
@@ -1078,7 +2504,10 @@ pub fn show_index_info_dialog(
             "dlg.index_info.py_active",
             &[
                 ("count", &cnt.to_string()),
-                ("mib", &format!("{:.2}", engine.pinyin_memory_bytes() as f64 / 1048576.0)),
+                (
+                    "mib",
+                    &format!("{:.2}", engine.pinyin_memory_bytes() as f64 / 1048576.0),
+                ),
             ],
         ),
         None => i18n.t("dlg.index_info.py_lazy").to_string(),
@@ -1096,7 +2525,11 @@ pub fn show_index_info_dialog(
         ""
     };
     let phase_str = match sync_snap.map_or(
-        if cfg.auto_refresh { SyncPhase::Live } else { SyncPhase::Off },
+        if cfg.auto_refresh {
+            SyncPhase::Live
+        } else {
+            SyncPhase::Off
+        },
         |s| s.phase,
     ) {
         SyncPhase::Live => "Live",
@@ -1120,7 +2553,7 @@ pub fn show_index_info_dialog(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("-"));
 
-    let msg = i18n.tf(
+    i18n.tf(
         "dlg.index_info.body",
         &[
             ("path", &index_path.display().to_string()),
@@ -1162,24 +2595,5 @@ pub fn show_index_info_dialog(
             ("excl_on", if cfg.exclude.enable_exclude { "ON" } else { "OFF" }),
             ("excl_files", &cfg.exclude.exclude_files),
         ],
-    );
-    unsafe {
-        MessageBoxW(
-            hwnd,
-            wide(&msg).as_ptr(),
-            wide(i18n.t("dlg.index_info.title")).as_ptr(),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
-}
-
-pub fn show_about_dialog(hwnd: HWND, i18n: &I18n) {
-    unsafe {
-        MessageBoxW(
-            hwnd,
-            wide(i18n.t("dlg.about.body")).as_ptr(),
-            wide(i18n.t("dlg.about.title")).as_ptr(),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
+    )
 }

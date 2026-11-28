@@ -19,6 +19,7 @@
   "menu.edit.open": "打开(&O)",
   "menu.edit.open_path": "打开所在目录(&P)",
   "menu.edit.open_terminal": "在此处打开终端(&T)",
+  "menu.edit.rename": "重命名(&M)\tF2",
   "menu.edit.properties": "属性(&R)",
   "menu.edit.copy_file": "复制文件实体(&C)",
   "menu.edit.copy_path": "复制完整路径(&P)",
@@ -36,6 +37,9 @@
   "menu.view.sort.size": "大小(&S)",
   "menu.view.sort.modified": "修改日期(&M)",
   "menu.view.sort.folders_first": "文件夹置顶(&F)",
+  "menu.view.sort.future_end": "未来修改时间：排到末尾(&E)",
+  "menu.view.sort.future_exclude": "未来修改时间：自动排除(&X)",
+  "menu.view.sort.future_normal": "未来修改时间：按时间正常排(&N)",
   "menu.view.refresh": "刷新(&R)",
   "menu.view.theme": "外观主题(&T)",
   "menu.view.theme.system": "跟随系统(&S)",
@@ -149,8 +153,10 @@
   "ctx.copy_path": "复制完整路径",
   "ctx.copy_wsl": "复制 WSL 路径 (/mnt/...)",
   "ctx.copy_file": "复制文件实体",
+  "ctx.rename": "重命名 (F2)",
   "ctx.properties": "属性",
   "ctx.delete": "移至回收站",
+  "ctx.delete_wsl": "通过 WSL 强制删除 (rm -rf)",
   "ctx.explorer_more": "系统资源管理器菜单 (Shift+右键)...",
 
   "dlg.open_index.title": "打开 Lighthing 索引文件 (.lthg)",
@@ -204,5 +210,15 @@
   "dlg.index_info.body": "索引文件：{path}\n文件大小：{file_mib} MiB (.lthg v1，CRC32C {crc_ok}，.bak {bak_ok}{recovered})\n存储模式：{mode}\n总条目：{entries}（含目录 {dirs}）  |  实时增量：+{ov_add} / -{ov_del}\n分块数量：{blocks} 块（512 条/块）  |  扩展名：{exts}  |  Trigram：{trigrams}\n原始文件名：{raw_mib} MiB -> Zstd-3：{comp_mib} MiB（压缩率 {ratio}x）\n拼音索引：{pinyin}\n\n进程私有内存：{priv_mib} MiB  |  工作集：{ws_mib} MiB\n\n实时自动索引监控：\n  运行档位：{sync_phase}（{sync_backend}）\n  监听根目录：{watched_roots}\n  已处理事件：{events} 条  |  折叠去重：{coalesced} 条  |  结构变更：{ops_sec}/s  |  修改频率：{mod_ops}/s  |  CPU：{cpu_pct}%\n  WAL 日志：{wal_frames} 帧（{wal_kb} KiB）\n\n同步与高变更保护策略（lighthing.ini [SyncThrottle]）：\n  高频增删改名冷却：{burst_on}（>{burst_ops} ops/s -> 回落稳定 {burst_sec}s，上限 {burst_max}s）\n  文件大小更新防抖：{track_sz}（写入停顿 {mod_ms} ms 后更新大小）  |  生命周期折叠：{coal_on}\n  排除规则：{excl_on}（{excl_files}）",
 
   "dlg.about.title": "关于 Lighthing",
-  "dlg.about.body": "Lighthing v0.3.0\n\n纯 Win32 + Rust 打造的高并发实时混合索引工具。\n• 零管理员实时自动更新（高频增删冷却 + Size 写入防抖 + CRC32C WAL）\n• 原子压缩热替换与 .bak 自动回滚 + 规则排除（*.lnk;~$*）\n• Hybrid / In-RAM 双存储模式 + 可定制全局呼出快捷键\n\n项目主页：https://github.com/frankfoxy/lighthing\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini"
+  "dlg.about.body": "Lighthing v0.3.0\n\n纯 Win32 + Rust 打造的高并发实时混合索引工具。\n• 零管理员实时自动更新（高频增删冷却 + Size 写入防抖 + CRC32C WAL）\n• 原子压缩热替换与 .bak 自动回滚 + 规则排除（*.lnk;~$*）\n• Hybrid / In-RAM 双存储模式 + 可定制全局呼出快捷键\n\n项目主页：https://github.com/frankfoxy/lighthing\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+
+  "dlg.btn.ok": "确定",
+  "dlg.btn.yes": "确定",
+  "dlg.btn.no": "取消",
+  "dlg.wsl_delete.title": "Delete by WSL (rm -rf) — Lighthing",
+  "dlg.wsl_delete.confirm": "确定要通过 WSL `rm -rf` 强制删除选中的 {count} 个路径吗？\n该操作会直接永久删除（不经回收站），可用于清理特殊空格/畸形目录：\n\n{preview}",
+  "dlg.wsl_delete.fail_msg": "以下 {count} 项 WSL 删除失败：\n\n{errors}",
+  "dlg.rename.title": "重命名 — Lighthing",
+  "dlg.rename.prompt": "请输入新名称：",
+  "dlg.rename.fail_msg": "重命名失败：\n{err}"
 }

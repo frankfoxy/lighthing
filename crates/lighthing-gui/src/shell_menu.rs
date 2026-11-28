@@ -29,6 +29,7 @@ pub const CTX_TOP_TERMINAL: u32 = 2;
 pub const CTX_TOP_COPY_NAME: u32 = 3;
 pub const CTX_TOP_COPY_PATH: u32 = 4;
 pub const CTX_TOP_COPY_WSL: u32 = 5;
+pub const CTX_TOP_DELETE_WSL: u32 = 6;
 
 const SHELL_ID_FIRST: u32 = 100;
 const SHELL_ID_LAST: u32 = 0x7FFF;
@@ -37,6 +38,28 @@ const IID_ISHELLFOLDER: GUID = GUID::from_u128(0x000214E6_0000_0000_C000_0000000
 const IID_ICONTEXTMENU: GUID = GUID::from_u128(0x000214E4_0000_0000_C000_000000000046);
 const IID_ICONTEXTMENU2: GUID = GUID::from_u128(0x000214F4_0000_0000_C000_000000000046);
 const IID_ICONTEXTMENU3: GUID = GUID::from_u128(0xBCFCE0A0_EC17_11D0_8D10_00A0C90F2719);
+const BHID_SFUIOBJECT: GUID = GUID::from_u128(0x3981e225_f559_11d3_8e3a_00c04f6837d5);
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHCreateShellItemArrayFromIDLists(
+        cidl: u32,
+        rgpidl: *const *const ITEMIDLIST,
+        ppsi_item_array: *mut *mut c_void,
+    ) -> HRESULT;
+}
+
+#[repr(C)]
+struct IShellItemArrayVtbl {
+    base: IUnknownVtbl,
+    bind_to_handler: unsafe extern "system" fn(
+        this: *mut c_void,
+        pbc: *mut c_void,
+        bhid: *const GUID,
+        riid: *const GUID,
+        ppv_out: *mut *mut c_void,
+    ) -> HRESULT,
+}
 
 #[repr(C)]
 struct IUnknownVtbl {
@@ -213,7 +236,24 @@ unsafe fn path_to_pidl(path: &str) -> *mut ITEMIDLIST {
     if hr >= 0 && !pidl.is_null() {
         return pidl;
     }
-    ILCreateFromPathW(wp.as_ptr())
+    let il = ILCreateFromPathW(wp.as_ptr());
+    if !il.is_null() {
+        return il;
+    }
+    if path.len() > 248 && !path.starts_with(r"\\?\") {
+        let ext = if let Some(unc) = path.strip_prefix(r"\\") {
+            format!(r"\\?\UNC\{unc}")
+        } else {
+            format!(r"\\?\{path}")
+        };
+        let we = wide(&ext);
+        let hr_ext = SHParseDisplayName(we.as_ptr(), null_mut(), &mut pidl, 0, null_mut());
+        if hr_ext >= 0 && !pidl.is_null() {
+            return pidl;
+        }
+        return ILCreateFromPathW(we.as_ptr());
+    }
+    null_mut()
 }
 
 unsafe fn resolve_context_menu(
@@ -222,6 +262,46 @@ unsafe fn resolve_context_menu(
     first_parent: &str,
     use_cache: bool,
 ) -> *mut c_void {
+    let all_same_parent = abs_pidls.items.len() <= 1
+        || abs_pidls.items[1..].iter().all(|(item_path, _)| {
+            Path::new(item_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default()
+                == first_parent
+        });
+
+    // Multi-selection across different directories uses IShellItemArray::BindToHandler(BHID_SFUIObject)
+    // so Explorer shows the unified native context menu for all selected items.
+    if !all_same_parent && abs_pidls.items.len() > 1 {
+        let raw_pidls: Vec<*const ITEMIDLIST> = abs_pidls
+            .items
+            .iter()
+            .map(|(_, p)| *p as *const ITEMIDLIST)
+            .collect();
+        let mut item_array: *mut c_void = null_mut();
+        let hr_arr = SHCreateShellItemArrayFromIDLists(
+            raw_pidls.len() as u32,
+            raw_pidls.as_ptr(),
+            &mut item_array,
+        );
+        if hr_arr >= 0 && !item_array.is_null() {
+            let vtbl = *(item_array as *const *const IShellItemArrayVtbl);
+            let mut icm: *mut c_void = null_mut();
+            let hr_bind = ((*vtbl).bind_to_handler)(
+                item_array,
+                null_mut(),
+                &BHID_SFUIOBJECT,
+                &IID_ICONTEXTMENU,
+                &mut icm,
+            );
+            com_release(item_array);
+            if hr_bind >= 0 && !icm.is_null() {
+                return icm;
+            }
+        }
+    }
+
     let mut parent_folder: *mut c_void = null_mut();
     let mut used_cached = false;
 
@@ -475,6 +555,7 @@ pub struct ShellTopLabels<'a> {
     pub copy_name: &'a str,
     pub copy_path: &'a str,
     pub copy_wsl: &'a str,
+    pub delete_wsl: &'a str,
 }
 
 pub enum ShellMenuOutcome {
@@ -501,13 +582,14 @@ pub fn show_explorer_context_menu(
         };
 
         // Prepend Lighthing quick actions at the top of the native Explorer menu
-        let top_items: [(u32, u32, &str); 6] = [
+        let top_items: [(u32, u32, &str); 7] = [
             (0, CTX_TOP_OPEN_PATH, top_labels.open_path),
             (1, CTX_TOP_TERMINAL, top_labels.terminal),
             (2, CTX_TOP_COPY_NAME, top_labels.copy_name),
             (3, CTX_TOP_COPY_PATH, top_labels.copy_path),
             (4, CTX_TOP_COPY_WSL, top_labels.copy_wsl),
-            (5, 0, ""),
+            (5, CTX_TOP_DELETE_WSL, top_labels.delete_wsl),
+            (6, 0, ""),
         ];
         for (pos, cid, label) in top_items {
             if label.is_empty() {
@@ -574,10 +656,14 @@ pub fn show_explorer_context_menu(
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Mutex;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetMenuItemCount;
+
+    static SHELL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn explorer_context_menu_resolves_for_dirs_files_and_drive_root() {
+        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let co_ok = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
 
@@ -620,6 +706,58 @@ mod tests {
             );
 
             let _ = fs::remove_file(&test_file);
+            release_shell_cache();
+            if co_ok {
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn explorer_context_menu_resolves_for_multi_select_same_and_cross_folder() {
+        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let co_ok = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+            let base = std::env::temp_dir().join("lighthing_multi_menu_test");
+            let sub_a = base.join("a");
+            let sub_b = base.join("b");
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&sub_a).unwrap();
+            fs::create_dir_all(&sub_b).unwrap();
+            let f1 = sub_a.join("one.txt");
+            let f2 = sub_a.join("two.txt");
+            let f3 = sub_b.join("three.txt");
+            fs::write(&f1, b"1").unwrap();
+            fs::write(&f2, b"2").unwrap();
+            fs::write(&f3, b"3").unwrap();
+
+            // Same folder multi-select
+            let same_paths = vec![
+                f1.to_string_lossy().into_owned(),
+                f2.to_string_lossy().into_owned(),
+            ];
+            let same_res = build_native_shell_menu(null_mut(), &same_paths, false);
+            assert!(same_res.is_some(), "Expected same-folder multi-select menu");
+            let (icm1, hm1) = same_res.unwrap();
+            let c1 = GetMenuItemCount(hm1);
+            DestroyMenu(hm1);
+            com_release(icm1);
+            assert!(c1 >= 3, "Expected >= 3 items for same-folder multi-select, got {c1}");
+
+            // Cross-folder multi-select via SHCreateShellItemArrayFromIDLists + BHID_SFUIObject
+            let cross_paths = vec![
+                f1.to_string_lossy().into_owned(),
+                f3.to_string_lossy().into_owned(),
+            ];
+            let cross_res = build_native_shell_menu(null_mut(), &cross_paths, false);
+            assert!(cross_res.is_some(), "Expected cross-folder multi-select menu");
+            let (icm2, hm2) = cross_res.unwrap();
+            let c2 = GetMenuItemCount(hm2);
+            DestroyMenu(hm2);
+            com_release(icm2);
+            assert!(c2 >= 2, "Expected >= 2 items for cross-folder multi-select, got {c2}");
+
+            let _ = fs::remove_dir_all(&base);
             release_shell_cache();
             if co_ok {
                 CoUninitialize();

@@ -453,6 +453,7 @@ fn main() {
                 regex,
                 pinyin,
                 compute_total_size,
+                ..Default::default()
             };
 
             let use_ipc = !(no_ipc || (mode_explicit && mode == StorageMode::SsdDirectCold));
