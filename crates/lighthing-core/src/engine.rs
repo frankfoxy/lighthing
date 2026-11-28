@@ -34,9 +34,9 @@ pub enum StorageMode {
 impl StorageMode {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::SsdMmap => "Hybrid: SSD-mmap",
-            Self::InMemory => "Hybrid: In-Memory",
-            Self::SsdDirectCold => "Hybrid: SSD-Cold",
+            Self::SsdMmap => "Hybrid",
+            Self::InMemory => "In-RAM",
+            Self::SsdDirectCold => "Direct-Disk",
         }
     }
 }

@@ -55,14 +55,14 @@ impl TrayHandle {
         }
     }
 
-    pub fn show_context_menu(&self) {
+    pub fn show_context_menu(&self, show_label: &str, exit_label: &str) {
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
-            AppendMenuW(menu, MF_STRING, CMD_TRAY_SHOW, wide("Show / Hide Window").as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_TRAY_EXIT, wide("Exit Lighthing").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_TRAY_SHOW, wide(show_label).as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_TRAY_EXIT, wide(exit_label).as_ptr());
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             SetForegroundWindow(self.hwnd);

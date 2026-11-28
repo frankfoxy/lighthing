@@ -31,6 +31,31 @@ pub enum OnTopMode {
     WhileSearching,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusBarStyle {
+    #[default]
+    Underline,
+    Blue,
+    Orange,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilterIndicatorStyle {
+    #[default]
+    Compact,
+    Chip,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextMenuMode {
+    #[default]
+    Full,
+    Fast,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncThrottleConfig {
@@ -86,6 +111,12 @@ pub struct AppConfig {
     pub terminal_cmd: String,
     pub storage_mode: StorageMode,
     pub always_on_top: OnTopMode,
+    pub language: String,
+    pub status_bar_style: StatusBarStyle,
+    pub filter_indicator: FilterIndicatorStyle,
+    pub context_menu_mode: ContextMenuMode,
+    pub shell_menu_warmup: bool,
+    pub recent_indexes: Vec<String>,
     pub shortcuts: ShortcutConfig,
     pub sync_throttle: SyncThrottleConfig,
 }
@@ -204,6 +235,10 @@ pub struct ShortcutConfig {
     pub sort_size: String,
     pub sort_modified: String,
     pub refresh: String,
+    pub new_window: String,
+    pub export_results: String,
+    pub close_window: String,
+    pub exit_app: String,
 }
 
 impl Default for ShortcutConfig {
@@ -232,6 +267,10 @@ impl Default for ShortcutConfig {
             sort_size: String::from("Ctrl+3"),
             sort_modified: String::from("Ctrl+4"),
             refresh: String::from("F5"),
+            new_window: String::from("Ctrl+N"),
+            export_results: String::from("Ctrl+S"),
+            close_window: String::from("Ctrl+Shift+W"),
+            exit_app: String::from("Ctrl+Shift+Q"),
         }
     }
 }
@@ -255,6 +294,12 @@ impl Default for AppConfig {
             terminal_cmd: String::from("wt -d \"{dir}\""),
             storage_mode: StorageMode::SsdMmap,
             always_on_top: OnTopMode::Never,
+            language: String::from("auto"),
+            status_bar_style: StatusBarStyle::Underline,
+            filter_indicator: FilterIndicatorStyle::Compact,
+            context_menu_mode: ContextMenuMode::Full,
+            shell_menu_warmup: true,
+            recent_indexes: Vec::new(),
             shortcuts: ShortcutConfig::default(),
             sync_throttle: SyncThrottleConfig::default(),
         }
@@ -424,9 +469,14 @@ impl AppConfig {
                 }
             }
             "storage_mode" => match val.to_ascii_lowercase().as_str() {
-                "ssd-mmap" | "ssd_mmap" | "mmap" => self.storage_mode = StorageMode::SsdMmap,
-                "in-memory" | "in_memory" | "memory" => self.storage_mode = StorageMode::InMemory,
-                "ssd-direct-cold" | "ssd_direct_cold" | "direct" => {
+                "hybrid" | "ssd-mmap" | "ssd_mmap" | "mmap" => {
+                    self.storage_mode = StorageMode::SsdMmap;
+                }
+                "in-ram" | "in_ram" | "in-memory" | "in_memory" | "memory" => {
+                    self.storage_mode = StorageMode::InMemory;
+                }
+                "direct-disk" | "direct_disk" | "ssd-direct-cold" | "ssd_direct_cold"
+                | "direct" => {
                     self.storage_mode = StorageMode::SsdDirectCold;
                 }
                 _ => {}
@@ -439,8 +489,55 @@ impl AppConfig {
                 }
                 _ => {}
             },
+            "language" => {
+                if !val.is_empty() {
+                    self.language = val.to_string();
+                }
+            }
+            "status_bar_style" => match val.to_ascii_lowercase().as_str() {
+                "underline" | "line" | "bottom" => {
+                    self.status_bar_style = StatusBarStyle::Underline;
+                }
+                "blue" => self.status_bar_style = StatusBarStyle::Blue,
+                "orange" => self.status_bar_style = StatusBarStyle::Orange,
+                _ => {}
+            },
+            "filter_indicator" => match val.to_ascii_lowercase().as_str() {
+                "compact" | "c" => self.filter_indicator = FilterIndicatorStyle::Compact,
+                "chip" | "a" => self.filter_indicator = FilterIndicatorStyle::Chip,
+                _ => {}
+            },
+            "context_menu_mode" => match val.to_ascii_lowercase().as_str() {
+                "full" => self.context_menu_mode = ContextMenuMode::Full,
+                "fast" => self.context_menu_mode = ContextMenuMode::Fast,
+                _ => {}
+            },
+            "shell_menu_warmup" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.shell_menu_warmup = b;
+                }
+            }
+            "recent_indexes" => {
+                self.recent_indexes = val
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(8)
+                    .map(str::to_string)
+                    .collect();
+            }
             _ => {}
         }
+    }
+
+    pub fn push_recent_index(&mut self, path: &Path) {
+        let s = path.to_string_lossy().into_owned();
+        if s.is_empty() {
+            return;
+        }
+        self.recent_indexes.retain(|x| !x.eq_ignore_ascii_case(&s));
+        self.recent_indexes.insert(0, s);
+        self.recent_indexes.truncate(8);
     }
 
     fn apply_shortcut_kv(&mut self, key: &str, val: &str) {
@@ -469,6 +566,10 @@ impl AppConfig {
             "sort_size" => &mut s.sort_size,
             "sort_modified" => &mut s.sort_modified,
             "refresh" => &mut s.refresh,
+            "new_window" => &mut s.new_window,
+            "export_results" => &mut s.export_results,
+            "close_window" => &mut s.close_window,
+            "exit_app" => &mut s.exit_app,
             _ => return,
         };
         *dst = val.to_string();
@@ -552,15 +653,29 @@ impl AppConfig {
             HighlightStyle::AmberBlock => "amber-block",
         };
         let storage = match self.storage_mode {
-            StorageMode::SsdMmap => "ssd-mmap",
-            StorageMode::InMemory => "in-memory",
-            StorageMode::SsdDirectCold => "ssd-direct-cold",
+            StorageMode::SsdMmap => "hybrid",
+            StorageMode::InMemory => "in-ram",
+            StorageMode::SsdDirectCold => "direct-disk",
         };
         let ontop = match self.always_on_top {
             OnTopMode::Never => "never",
             OnTopMode::Always => "always",
             OnTopMode::WhileSearching => "while-searching",
         };
+        let sb_style = match self.status_bar_style {
+            StatusBarStyle::Underline => "underline",
+            StatusBarStyle::Blue => "blue",
+            StatusBarStyle::Orange => "orange",
+        };
+        let filter_ind = match self.filter_indicator {
+            FilterIndicatorStyle::Compact => "compact",
+            FilterIndicatorStyle::Chip => "chip",
+        };
+        let ctx_mode = match self.context_menu_mode {
+            ContextMenuMode::Full => "full",
+            ContextMenuMode::Fast => "fast",
+        };
+        let recent_joined = self.recent_indexes.join("|");
         let sc = &self.shortcuts;
         let st = &self.sync_throttle;
 
@@ -570,10 +685,16 @@ impl AppConfig {
 ; Edit while closed or reload on next launch. Set a shortcut to 'none' to disable.
 
 [General]
+; auto | en-US | zh-CN
+language = {}
 ; system | dark | light
 theme = {theme}
 ; bold-subtle | amber-block
 highlight_style = {hl}
+; underline | blue | orange
+status_bar_style = {sb_style}
+; compact | chip
+filter_indicator = {filter_ind}
 show_menu_bar = {}
 show_filter_bar = {}
 show_status_bar = {}
@@ -587,10 +708,14 @@ enable_run_history = {}
 ; 10 = Alt+0..9, 36 = Alt+0..9 + A..Z
 quick_select_alt_mode = {}
 terminal_cmd = {}
-; ssd-mmap | in-memory
+; hybrid | in-ram | direct-disk
 storage_mode = {storage}
 ; never | always | while-searching
 always_on_top = {ontop}
+; full | fast
+context_menu_mode = {ctx_mode}
+shell_menu_warmup = {}
+recent_indexes = {recent_joined}
 
 [Shortcuts]
 toggle_folder_only = {}
@@ -616,6 +741,10 @@ sort_path = {}
 sort_size = {}
 sort_modified = {}
 refresh = {}
+new_window = {}
+export_results = {}
+close_window = {}
+exit_app = {}
 
 [SyncThrottle]
 enable_burst_cooldown = {}
@@ -631,6 +760,7 @@ cpu_throttle_pct = {}
 cpu_defer_pct = {}
 idle_compact_secs = {}
 ",
+            self.language,
             self.show_menu_bar,
             self.show_filter_bar,
             self.show_status_bar,
@@ -643,6 +773,7 @@ idle_compact_secs = {}
             self.enable_run_history,
             self.quick_select_alt_mode,
             self.terminal_cmd,
+            self.shell_menu_warmup,
             sc.toggle_folder_only,
             sc.toggle_match_path,
             sc.toggle_whole_word,
@@ -666,6 +797,10 @@ idle_compact_secs = {}
             sc.sort_size,
             sc.sort_modified,
             sc.refresh,
+            sc.new_window,
+            sc.export_results,
+            sc.close_window,
+            sc.exit_app,
             st.enable_burst_cooldown,
             st.burst_ops_per_sec_threshold,
             st.burst_settle_secs,
@@ -709,15 +844,28 @@ mod tests {
         let mut cfg = AppConfig {
             theme: ThemeMode::Dark,
             highlight_style: HighlightStyle::AmberBlock,
+            status_bar_style: StatusBarStyle::Blue,
+            filter_indicator: FilterIndicatorStyle::Chip,
+            context_menu_mode: ContextMenuMode::Fast,
+            shell_menu_warmup: false,
+            language: "zh-CN".into(),
+            storage_mode: StorageMode::InMemory,
             quick_select_alt_mode: 36,
             terminal_cmd: "cmd.exe /K cd /d \"{dir}\"".into(),
             ..Default::default()
         };
+        cfg.push_recent_index(Path::new(r"C:\test\a.lthg"));
+        cfg.push_recent_index(Path::new(r"D:\test\b.lthg"));
         assert_eq!(cfg.shortcuts.toggle_regex, "Alt+R");
         cfg.shortcuts.toggle_regex = "Ctrl+Alt+R".into();
+        cfg.shortcuts.export_results = "Ctrl+Shift+E".into();
         cfg.save_to(&path).unwrap();
         let loaded = AppConfig::load_from(&path);
         assert_eq!(loaded, cfg);
+
+        // Legacy storage_mode spelling still parses cleanly
+        let legacy_ini = "[General]\nstorage_mode = ssd-mmap\n";
+        assert_eq!(AppConfig::from_ini(legacy_ini).storage_mode, StorageMode::SsdMmap);
 
         // Legacy JSON still parses seamlessly when loaded explicitly
         let json_path = dir.join("config.json");

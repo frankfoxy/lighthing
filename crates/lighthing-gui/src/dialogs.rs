@@ -29,6 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::AppConfig;
 use crate::history::{RunHistory, RunRecord};
+use crate::i18n::I18n;
 use crate::shell::{open_in_explorer, open_item};
 use crate::theme::{
     apply_control_theme, apply_window_dark_mode, create_ui_font, load_app_icon, scale, wide,
@@ -51,6 +52,23 @@ const WM_SETREDRAW: u32 = 0x000B;
 
 static REG_HISTORY_CLS: Once = Once::new();
 
+struct HistoryDlgStrings {
+    col_name: String,
+    col_path: String,
+    col_count: String,
+    col_date: String,
+    btn_open: String,
+    btn_path: String,
+    btn_remove: String,
+    btn_clear: String,
+    btn_import: String,
+    btn_close: String,
+    import_title: String,
+    import_ok: String,
+    import_fail: String,
+    import_msg_title: String,
+}
+
 struct RunHistoryDlgState {
     hwnd: HWND,
     hwnd_edit: HWND,
@@ -65,6 +83,7 @@ struct RunHistoryDlgState {
     dark: bool,
     history: Arc<Mutex<RunHistory>>,
     rows: Vec<RunRecord>,
+    strings: HistoryDlgStrings,
 }
 
 fn format_ts(sec: u64) -> String {
@@ -248,10 +267,10 @@ unsafe extern "system" fn run_history_wnd_proc(
             apply_control_theme(st.hwnd_list, st.dark);
 
             for (idx, (title, width, fmt)) in [
-                ("Name", scale(200, dpi), LVCFMT_LEFT),
-                ("Path", scale(260, dpi), LVCFMT_LEFT),
-                ("Run Count", scale(80, dpi), LVCFMT_RIGHT),
-                ("Date Run", scale(125, dpi), LVCFMT_LEFT),
+                (st.strings.col_name.as_str(), scale(200, dpi), LVCFMT_LEFT),
+                (st.strings.col_path.as_str(), scale(260, dpi), LVCFMT_LEFT),
+                (st.strings.col_count.as_str(), scale(80, dpi), LVCFMT_RIGHT),
+                (st.strings.col_date.as_str(), scale(125, dpi), LVCFMT_LEFT),
             ]
             .iter()
             .enumerate()
@@ -265,18 +284,19 @@ unsafe extern "system" fn run_history_wnd_proc(
                 SendMessageW(st.hwnd_list, LVM_INSERTCOLUMNW, idx, &col as *const _ as LPARAM);
             }
 
-            for (id, label, slot) in [
-                (ID_BTN_OPEN, "Open", &mut st.btn_open),
-                (ID_BTN_PATH, "Open Path", &mut st.btn_path),
-                (ID_BTN_REMOVE, "Remove", &mut st.btn_remove),
-                (ID_BTN_CLEAR, "Remove All", &mut st.btn_clear),
-                (ID_BTN_IMPORT, "Import CSV...", &mut st.btn_import),
-                (ID_BTN_CLOSE, "Close", &mut st.btn_close),
-            ] {
+            let btn_defs: [(usize, String, &mut HWND); 6] = [
+                (ID_BTN_OPEN, st.strings.btn_open.clone(), &mut st.btn_open),
+                (ID_BTN_PATH, st.strings.btn_path.clone(), &mut st.btn_path),
+                (ID_BTN_REMOVE, st.strings.btn_remove.clone(), &mut st.btn_remove),
+                (ID_BTN_CLEAR, st.strings.btn_clear.clone(), &mut st.btn_clear),
+                (ID_BTN_IMPORT, st.strings.btn_import.clone(), &mut st.btn_import),
+                (ID_BTN_CLOSE, st.strings.btn_close.clone(), &mut st.btn_close),
+            ];
+            for (id, label, slot) in btn_defs {
                 let h = CreateWindowExW(
                     0,
                     wide("BUTTON").as_ptr(),
-                    wide(label).as_ptr(),
+                    wide(&label).as_ptr(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
                     0,
                     0,
@@ -342,7 +362,7 @@ unsafe extern "system" fn run_history_wnd_proc(
                         filter.push(0);
                         filter.push(0);
                     }
-                    let title = wide("Import Everything Run History CSV");
+                    let title = wide(&st.strings.import_title);
                     let mut file_buf = vec![0u16; 32768];
                     let mut ofn: OPENFILENAMEW = std::mem::zeroed();
                     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -355,12 +375,26 @@ unsafe extern "system" fn run_history_wnd_proc(
                     if GetOpenFileNameW(&mut ofn) != 0 {
                         let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
                         let p = std::path::PathBuf::from(String::from_utf16_lossy(&file_buf[..nul]));
+                        let p_str = p.display().to_string();
                         let msg = match st.history.lock().unwrap().import_everything_csv(&p) {
-                            Ok(n) => format!("Imported/merged {n} Run History records from:\n{}", p.display()),
-                            Err(e) => format!("Failed to import {}:\n{e}", p.display()),
+                            Ok(n) => st
+                                .strings
+                                .import_ok
+                                .replace("{count}", &n.to_string())
+                                .replace("{path}", &p_str),
+                            Err(e) => st
+                                .strings
+                                .import_fail
+                                .replace("{path}", &p_str)
+                                .replace("{err}", &e.to_string()),
                         };
                         populate_history_list(st);
-                        MessageBoxW(hwnd, wide(&msg).as_ptr(), wide("Import Run History").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                        MessageBoxW(
+                            hwnd,
+                            wide(&msg).as_ptr(),
+                            wide(&st.strings.import_msg_title).as_ptr(),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
                     }
                 } else if id == ID_BTN_CLOSE {
                     DestroyWindow(hwnd);
@@ -401,7 +435,12 @@ unsafe extern "system" fn run_history_wnd_proc(
     }
 }
 
-pub fn show_run_history_dialog(parent: HWND, history: Arc<Mutex<RunHistory>>, dark: bool) {
+pub fn show_run_history_dialog(
+    parent: HWND,
+    history: Arc<Mutex<RunHistory>>,
+    dark: bool,
+    i18n: &I18n,
+) {
     let cls_name = wide("LighthingRunHistoryDlg");
     unsafe {
         let hinst = GetModuleHandleW(null());
@@ -437,6 +476,22 @@ pub fn show_run_history_dialog(parent: HWND, history: Arc<Mutex<RunHistory>>, da
             dark,
             history,
             rows: Vec::new(),
+            strings: HistoryDlgStrings {
+                col_name: i18n.t("dlg.history.col.name").to_string(),
+                col_path: i18n.t("dlg.history.col.path").to_string(),
+                col_count: i18n.t("dlg.history.col.count").to_string(),
+                col_date: i18n.t("dlg.history.col.date").to_string(),
+                btn_open: i18n.t("dlg.history.btn.open").to_string(),
+                btn_path: i18n.t("dlg.history.btn.path").to_string(),
+                btn_remove: i18n.t("dlg.history.btn.remove").to_string(),
+                btn_clear: i18n.t("dlg.history.btn.clear").to_string(),
+                btn_import: i18n.t("dlg.history.btn.import").to_string(),
+                btn_close: i18n.t("dlg.history.btn.close").to_string(),
+                import_title: i18n.t("dlg.history.import_title").to_string(),
+                import_ok: i18n.t("dlg.history.import_ok").to_string(),
+                import_fail: i18n.t("dlg.history.import_fail").to_string(),
+                import_msg_title: i18n.t("dlg.history.import_msg_title").to_string(),
+            },
         });
 
         EnableWindow(parent, 0);
@@ -444,7 +499,7 @@ pub fn show_run_history_dialog(parent: HWND, history: Arc<Mutex<RunHistory>>, da
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
-            wide("Run History — Lighthing").as_ptr(),
+            wide(i18n.t("dlg.history.title")).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
             180,
             150,
@@ -473,72 +528,47 @@ pub fn show_run_history_dialog(parent: HWND, history: Arc<Mutex<RunHistory>>, da
     }
 }
 
-pub fn show_shortcuts_dialog(hwnd: HWND, cfg: &AppConfig) {
+pub fn show_shortcuts_dialog(hwnd: HWND, cfg: &AppConfig, i18n: &I18n) {
     let sc = &cfg.shortcuts;
-    let text = format!(
-        "\
-Navigation & Two-Step Enter:
-  Up / Down           Move highlighted selection
-  Enter               Unselected: select highest Run Count item; Selected: open it
-  Alt+1..9 / Alt+0    Quick-select & open top 1..10 items
-  {:<19} Open folder in Explorer
-  {:<19} Properties
-  {:<19} Open terminal in directory (wt -d)
-
-Clipboard Copy (Left-Hand):
-  {:<19} Copy file(s) (CF_HDROP)
-  {:<19} Copy full Windows path(s)
-  {:<19} Copy file name(s)
-  {:<19} Copy WSL path(s) (/mnt/...)
-
-Filters & Search Modifiers (Left-Hand):
-  {:<19} Toggle Chinese Pinyin + English search
-  {:<19} Focus & open Filter dropdown
-  {:<19} Toggle Folder-only search
-  {:<19} Toggle Match Path
-  {:<19} Toggle Match Whole Words
-  {:<19} Toggle Match Case
-  {:<19} Toggle Regular Expressions
-
-Window & Tools:
-  {}/{}/{}/{}  Sort by Name / Path / Size / Date Modified
-  {:<19} Run History manager (alias Ctrl+J)
-  {:<19} Index Statistics & Health (alias Ctrl+Shift+I)
-  {:<19} Open / switch .lthg index file
-  {:<19} Focus & select search box (aliases Ctrl+L / Alt+D)
-  {} / Esc          Refresh / Clear search or hide to tray
-  Alt+Shift+Space     Global show/hide hotkey
-
-Config File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini",
-        sc.open_path,
-        sc.properties,
-        sc.open_terminal,
-        sc.copy_file,
-        sc.copy_path,
-        sc.copy_name,
-        sc.copy_wsl_path,
-        sc.toggle_pinyin,
-        sc.focus_filter,
-        sc.toggle_folder_only,
-        sc.toggle_match_path,
-        sc.toggle_whole_word,
-        sc.toggle_match_case,
-        sc.toggle_regex,
-        sc.sort_name,
-        sc.sort_path,
-        sc.sort_size,
-        sc.sort_modified,
-        sc.run_history,
-        sc.index_info,
-        sc.open_index,
-        sc.focus_search,
-        sc.refresh,
+    let sort_keys = format!(
+        "{}/{}/{}/{}",
+        sc.sort_name, sc.sort_path, sc.sort_size, sc.sort_modified
+    );
+    let pad = |s: &str| format!("{s:<19}");
+    let text = i18n.tf(
+        "dlg.shortcuts.body",
+        &[
+            ("open_path", &pad(&sc.open_path)),
+            ("properties", &pad(&sc.properties)),
+            ("open_terminal", &pad(&sc.open_terminal)),
+            ("copy_file", &pad(&sc.copy_file)),
+            ("copy_path", &pad(&sc.copy_path)),
+            ("copy_name", &pad(&sc.copy_name)),
+            ("copy_wsl_path", &pad(&sc.copy_wsl_path)),
+            ("toggle_pinyin", &pad(&sc.toggle_pinyin)),
+            ("focus_filter", &pad(&sc.focus_filter)),
+            ("toggle_folder_only", &pad(&sc.toggle_folder_only)),
+            ("toggle_match_path", &pad(&sc.toggle_match_path)),
+            ("toggle_whole_word", &pad(&sc.toggle_whole_word)),
+            ("toggle_match_case", &pad(&sc.toggle_match_case)),
+            ("toggle_regex", &pad(&sc.toggle_regex)),
+            ("new_window", &sc.new_window),
+            ("export_results", &sc.export_results),
+            ("close_window", &sc.close_window),
+            ("exit_app", &sc.exit_app),
+            ("sort_keys", &sort_keys),
+            ("run_history", &sc.run_history),
+            ("index_info", &sc.index_info),
+            ("open_index", &sc.open_index),
+            ("focus_search", &sc.focus_search),
+            ("refresh", &sc.refresh),
+        ],
     );
     unsafe {
         MessageBoxW(
             hwnd,
             wide(&text).as_ptr(),
-            wide("Lighthing — Keyboard Shortcuts").as_ptr(),
+            wide(i18n.t("dlg.shortcuts.title")).as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
     }
@@ -549,64 +579,62 @@ pub fn show_index_info_dialog(
     engine: &HybridEngine,
     index_path: &Path,
     cfg: &AppConfig,
+    i18n: &I18n,
 ) {
     let h = engine.header();
     let mem = ProcessMem::current();
     let py_status = match engine.pinyin_indexed_entries() {
-        Some(cnt) => format!(
-            "Active ({cnt} non-ASCII entries, {:.2} MiB)",
-            engine.pinyin_memory_bytes() as f64 / 1048576.0
+        Some(cnt) => i18n.tf(
+            "dlg.index_info.py_active",
+            &[
+                ("count", &cnt.to_string()),
+                ("mib", &format!("{:.2}", engine.pinyin_memory_bytes() as f64 / 1048576.0)),
+            ],
         ),
-        None => String::from("Lazy (0 B until first Pinyin query)"),
+        None => i18n.t("dlg.index_info.py_lazy").to_string(),
     };
-    let msg = format!(
-        "Index File: {}\nFile Size: {:.2} MiB (.lthg v1, +0 B for Pinyin)\nStorage Mode: {}\nEntries: {} ({} folders)\nBlocks: {} (512 entries/block)\nExtensions: {}  |  Trigrams: {}\nRaw Names: {:.2} MiB -> Zstd-3: {:.2} MiB ({:.2}x)\nPinyin Index: {}\n\nProcess Private RAM: {:.2} MiB\nWorking Set: {:.2} MiB\n\nSync & I/O Policy Defaults (Phase B Ready):\n  Burst Storm Cooldown: {} (>{} ops/s -> wait {}s)\n  Disk-Busy Defer: {} (>{}% busy -> wait {}s)",
-        index_path.display(),
-        engine.file_len() as f64 / 1048576.0,
-        engine.mode().label(),
-        h.num_entries(),
-        h.num_dirs(),
-        h.num_blocks(),
-        h.num_exts(),
-        h.num_trigrams(),
-        h.raw_names_bytes() as f64 / 1048576.0,
-        h.names_blob_len() as f64 / 1048576.0,
-        h.raw_names_bytes() as f64 / h.names_blob_len().max(1) as f64,
-        py_status,
-        mem.private_mib(),
-        mem.working_set_mib(),
-        if cfg.sync_throttle.enable_burst_cooldown { "ON" } else { "OFF" },
-        cfg.sync_throttle.burst_ops_per_sec_threshold,
-        cfg.sync_throttle.burst_settle_secs,
-        if cfg.sync_throttle.enable_disk_busy_defer { "ON" } else { "OFF" },
-        cfg.sync_throttle.disk_busy_pct_threshold,
-        cfg.sync_throttle.disk_settle_secs,
+    let ratio = h.raw_names_bytes() as f64 / h.names_blob_len().max(1) as f64;
+    let msg = i18n.tf(
+        "dlg.index_info.body",
+        &[
+            ("path", &index_path.display().to_string()),
+            ("file_mib", &format!("{:.2}", engine.file_len() as f64 / 1048576.0)),
+            ("mode", engine.mode().label()),
+            ("entries", &h.num_entries().to_string()),
+            ("dirs", &h.num_dirs().to_string()),
+            ("blocks", &h.num_blocks().to_string()),
+            ("exts", &h.num_exts().to_string()),
+            ("trigrams", &h.num_trigrams().to_string()),
+            ("raw_mib", &format!("{:.2}", h.raw_names_bytes() as f64 / 1048576.0)),
+            ("comp_mib", &format!("{:.2}", h.names_blob_len() as f64 / 1048576.0)),
+            ("ratio", &format!("{ratio:.2}")),
+            ("pinyin", &py_status),
+            ("priv_mib", &format!("{:.2}", mem.private_mib())),
+            ("ws_mib", &format!("{:.2}", mem.working_set_mib())),
+            ("burst_on", if cfg.sync_throttle.enable_burst_cooldown { "ON" } else { "OFF" }),
+            ("burst_ops", &cfg.sync_throttle.burst_ops_per_sec_threshold.to_string()),
+            ("burst_sec", &cfg.sync_throttle.burst_settle_secs.to_string()),
+            ("disk_on", if cfg.sync_throttle.enable_disk_busy_defer { "ON" } else { "OFF" }),
+            ("disk_pct", &cfg.sync_throttle.disk_busy_pct_threshold.to_string()),
+            ("disk_sec", &cfg.sync_throttle.disk_settle_secs.to_string()),
+        ],
     );
     unsafe {
         MessageBoxW(
             hwnd,
             wide(&msg).as_ptr(),
-            wide("Lighthing — Index & Sync Status").as_ptr(),
+            wide(i18n.t("dlg.index_info.title")).as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
     }
 }
 
-pub fn show_about_dialog(hwnd: HWND) {
-    let msg = concat!(
-        "Lighthing v0.2.4 (Phase 1)\n\n",
-        "Ultra-lightweight hybrid NTFS/file search engine in pure Win32 + Rust.\n",
-        "• Zstd-compressed 512-entry blocks + delta-varint trigram & ext pruning\n",
-        "• Two-stage progressive Top-K sorting + lazy non-ASCII Pinyin mixed search\n",
-        "• Native Windows Explorer IContextMenu + two-step Run Count Enter + Named Pipe IPC\n\n",
-        "Repository: https://github.com/frankfoxy/lighthing\n",
-        "Config File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini"
-    );
+pub fn show_about_dialog(hwnd: HWND, i18n: &I18n) {
     unsafe {
         MessageBoxW(
             hwnd,
-            wide(msg).as_ptr(),
-            wide("About Lighthing").as_ptr(),
+            wide(i18n.t("dlg.about.body")).as_ptr(),
+            wide(i18n.t("dlg.about.title")).as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
     }
