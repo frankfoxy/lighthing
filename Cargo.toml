@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lighthing-core",
+    "crates/lighthing-ntfs",
+    "crates/lighthing-cli",
+    "crates/lighthing-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/frankfoxy/lighthing"
+authors = ["Zou Yao <frank.yaoyao@gmail.com>"]
+
+[workspace.dependencies]
+memchr = "2.8"
+rayon = "1.12"
+zstd = "0.13"
+hashbrown = "0.17"
+windows-sys = "0.61"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

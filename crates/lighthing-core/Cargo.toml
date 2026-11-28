@@ -1,0 +1,23 @@
+[package]
+name = "lighthing-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Core columnar Zstd + block-trigram hybrid search index for Lighthing"
+
+[dependencies]
+memchr.workspace = true
+rayon.workspace = true
+zstd.workspace = true
+hashbrown.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

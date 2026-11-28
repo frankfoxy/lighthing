@@ -1,0 +1,809 @@
+use std::alloc::{alloc, dealloc, Layout};
+use std::fs::File;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::ptr::{copy_nonoverlapping, null_mut};
+
+use rayon::prelude::*;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileSizeEx, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
+    FILE_FLAG_NO_BUFFERING, FILE_FLAG_RANDOM_ACCESS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
+    PAGE_READONLY,
+};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+pub const BLOCK_SIZE: usize = 512;
+pub const SECTION_ALIGN: usize = 4096;
+pub const HEADER_U64_COUNT: usize = 40;
+
+pub const LTHG_MAGIC: u64 = 0x4C54_4847_3030_3031; // "LTHG0001"
+pub const FORMAT_VERSION: u64 = 1;
+
+pub const PARENT_MASK: u32 = 0x00FF_FFFF;
+pub const FLAG_IS_DIR: u32 = 1 << 24;
+pub const FLAG_SIZE_OVERFLOW: u32 = 1 << 25;
+pub const FLAG_NON_ASCII: u32 = 1 << 26;
+pub const FLAG_SIZE_UNKNOWN: u32 = 1 << 27;
+
+#[derive(Clone, Copy, Debug)]
+pub struct FileHeader {
+    pub raw: [u64; HEADER_U64_COUNT],
+}
+
+impl Default for FileHeader {
+    fn default() -> Self {
+        Self {
+            raw: [0u64; HEADER_U64_COUNT],
+        }
+    }
+}
+
+impl FileHeader {
+    pub fn magic(&self) -> u64 { self.raw[0] }
+    pub fn version(&self) -> u64 { self.raw[1] }
+    pub fn num_entries(&self) -> usize { self.raw[2] as usize }
+    pub fn num_dirs(&self) -> usize { self.raw[3] as usize }
+    pub fn num_exts(&self) -> usize { self.raw[4] as usize }
+    pub fn num_blocks(&self) -> usize { self.raw[5] as usize }
+    pub fn num_overflow_sizes(&self) -> usize { self.raw[6] as usize }
+    pub fn num_trigrams(&self) -> usize { self.raw[7] as usize }
+    pub fn raw_names_bytes(&self) -> u64 { self.raw[8] }
+
+    pub fn ext_offsets_off(&self) -> u64 { self.raw[9] }
+    pub fn ext_bytes_off(&self) -> u64 { self.raw[10] }
+    pub fn ext_bytes_len(&self) -> usize { self.raw[11] as usize }
+
+    pub fn dir_parent_off(&self) -> u64 { self.raw[12] }
+    pub fn dir_name_offsets_off(&self) -> u64 { self.raw[13] }
+    pub fn dir_name_bytes_off(&self) -> u64 { self.raw[14] }
+    pub fn dir_name_bytes_len(&self) -> usize { self.raw[15] as usize }
+    pub fn dir_sizes_off(&self) -> u64 { self.raw[16] }
+
+    pub fn parent_and_flags_off(&self) -> u64 { self.raw[17] }
+    pub fn ext_id_off(&self) -> u64 { self.raw[18] }
+    pub fn size_compact_off(&self) -> u64 { self.raw[19] }
+    pub fn size_overflow_off(&self) -> u64 { self.raw[20] }
+    pub fn mtime_sec_off(&self) -> u64 { self.raw[21] }
+
+    pub fn block_offsets_off(&self) -> u64 { self.raw[22] }
+    pub fn raw_block_lens_off(&self) -> u64 { self.raw[23] }
+    pub fn names_blob_off(&self) -> u64 { self.raw[24] }
+    pub fn names_blob_len(&self) -> u64 { self.raw[25] }
+
+    pub fn trigram_keys_off(&self) -> u64 { self.raw[26] }
+    pub fn trigram_spans_off(&self) -> u64 { self.raw[27] }
+    pub fn trigram_postings_off(&self) -> u64 { self.raw[28] }
+    pub fn trigram_postings_len(&self) -> u64 { self.raw[29] }
+
+    pub fn ext_post_spans_off(&self) -> u64 { self.raw[30] }
+    pub fn ext_post_blob_off(&self) -> u64 { self.raw[31] }
+    pub fn ext_post_blob_len(&self) -> u64 { self.raw[32] }
+
+    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() < HEADER_U64_COUNT * 8 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "header too small"));
+        }
+        let mut raw = [0u64; HEADER_U64_COUNT];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let s = i * 8;
+            *slot = u64::from_le_bytes(bytes[s..s + 8].try_into().unwrap());
+        }
+        Ok(Self { raw })
+    }
+}
+
+pub struct AlignedWriter {
+    w: BufWriter<File>,
+    pos: u64,
+}
+
+impl AlignedWriter {
+    pub fn create(path: &Path) -> io::Result<Self> {
+        let f = File::create(path)?;
+        Ok(Self {
+            w: BufWriter::with_capacity(4 * 1024 * 1024, f),
+            pos: 0,
+        })
+    }
+
+    pub fn align(&mut self) -> io::Result<u64> {
+        let rem = (self.pos as usize) % SECTION_ALIGN;
+        if rem != 0 {
+            let pad = SECTION_ALIGN - rem;
+            let zeros = [0u8; SECTION_ALIGN];
+            self.w.write_all(&zeros[..pad])?;
+            self.pos += pad as u64;
+        }
+        Ok(self.pos)
+    }
+
+    pub fn write_bytes(&mut self, data: &[u8]) -> io::Result<u64> {
+        let start = self.align()?;
+        self.w.write_all(data)?;
+        self.pos += data.len() as u64;
+        Ok(start)
+    }
+
+    pub fn append_raw(&mut self, data: &[u8]) -> io::Result<()> {
+        self.w.write_all(data)?;
+        self.pos += data.len() as u64;
+        Ok(())
+    }
+
+    pub fn write_u16_slice(&mut self, data: &[u16]) -> io::Result<u64> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+        };
+        self.write_bytes(bytes)
+    }
+
+    pub fn write_u32_slice(&mut self, data: &[u32]) -> io::Result<u64> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+        };
+        self.write_bytes(bytes)
+    }
+
+    pub fn write_u64_slice(&mut self, data: &[u64]) -> io::Result<u64> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+        };
+        self.write_bytes(bytes)
+    }
+
+    pub fn finish(mut self, header: &FileHeader) -> io::Result<u64> {
+        self.align()?;
+        let final_len = self.pos;
+        self.w.flush()?;
+        let mut f = self.w.into_inner().map_err(|e| e.into_error())?;
+        f.seek(SeekFrom::Start(0))?;
+        let mut hbytes = [0u8; HEADER_U64_COUNT * 8];
+        for i in 0..HEADER_U64_COUNT {
+            hbytes[i * 8..(i + 1) * 8].copy_from_slice(&header.raw[i].to_le_bytes());
+        }
+        f.write_all(&hbytes)?;
+        f.flush()?;
+        Ok(final_len)
+    }
+}
+
+#[derive(Clone)]
+pub struct DirTable {
+    pub dir_parent: Vec<u32>,
+    pub dir_name_offsets: Vec<u32>,
+    pub dir_name_bytes: Vec<u8>,
+    pub dir_sizes: Vec<u64>,
+}
+
+impl DirTable {
+    pub fn len(&self) -> usize {
+        self.dir_parent.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dir_parent.is_empty()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.dir_parent.len() * 4
+            + self.dir_name_offsets.len() * 4
+            + self.dir_name_bytes.len()
+            + self.dir_sizes.len() * 8
+    }
+
+    #[inline]
+    pub fn dir_name(&self, dir_id: u32) -> &str {
+        let i = dir_id as usize;
+        if i >= self.dir_parent.len() {
+            return "";
+        }
+        let s = self.dir_name_offsets[i] as usize;
+        let e = self.dir_name_offsets[i + 1] as usize;
+        unsafe { std::str::from_utf8_unchecked(&self.dir_name_bytes[s..e]) }
+    }
+
+    pub fn reconstruct_dir_path(&self, dir_id: u32, out: &mut String) {
+        out.clear();
+        if dir_id as usize >= self.dir_parent.len() {
+            return;
+        }
+        let mut stack = [0u32; 256];
+        let mut depth = 0usize;
+        let mut cur = dir_id;
+        while (cur as usize) < self.dir_parent.len() && depth < stack.len() {
+            stack[depth] = cur;
+            depth += 1;
+            let p = self.dir_parent[cur as usize];
+            if p == u32::MAX || p == cur {
+                break;
+            }
+            cur = p;
+        }
+        for idx in (0..depth).rev() {
+            if !out.is_empty() {
+                out.push('\\');
+            }
+            out.push_str(self.dir_name(stack[idx]));
+        }
+    }
+
+    pub fn build_path_match_bitset(&self, needle_lower: &str) -> Vec<u64> {
+        let m = self.dir_parent.len();
+        let words = m.div_ceil(64);
+        let mut bits = vec![0u64; words];
+        if m == 0 || needle_lower.is_empty() {
+            return bits;
+        }
+        let needle_bytes = needle_lower.as_bytes();
+        let is_ascii = needle_lower.is_ascii();
+        let chunk_words = 1024usize;
+        bits.par_chunks_mut(chunk_words)
+            .enumerate()
+            .for_each(|(cw_idx, chunk)| {
+                let mut path_buf = String::with_capacity(260);
+                let mut lower_buf = String::with_capacity(260);
+                let base_dir = cw_idx * chunk_words * 64;
+                for (w_off, word) in chunk.iter_mut().enumerate() {
+                    let w_dir = base_dir + w_off * 64;
+                    let mut mask = 0u64;
+                    let limit = (m - w_dir).min(64);
+                    for bit in 0..limit {
+                        let d = (w_dir + bit) as u32;
+                        self.reconstruct_dir_path(d, &mut path_buf);
+                        let matched = if is_ascii {
+                            contains_ascii_ci(path_buf.as_bytes(), needle_bytes)
+                        } else {
+                            lower_buf.clear();
+                            for ch in path_buf.chars() {
+                                for lc in ch.to_lowercase() {
+                                    lower_buf.push(lc);
+                                }
+                            }
+                            lower_buf.contains(needle_lower)
+                        };
+                        if matched {
+                            mask |= 1u64 << bit;
+                        }
+                    }
+                    *word = mask;
+                }
+            });
+        bits
+    }
+}
+
+#[derive(Clone)]
+pub struct ExtTable {
+    pub offsets: Vec<u32>,
+    pub bytes: Vec<u8>,
+}
+
+impl ExtTable {
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.offsets.len() * 4 + self.bytes.len()
+    }
+
+    pub fn find_id(&self, ext_lower: &str) -> Option<u16> {
+        let b = ext_lower.as_bytes();
+        for id in 1..self.len() {
+            let s = self.offsets[id] as usize;
+            let e = self.offsets[id + 1] as usize;
+            if &self.bytes[s..e] == b {
+                return Some(id as u16);
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+pub fn pack_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
+    (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16)
+}
+
+#[inline]
+pub fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    if nlen == 1 {
+        let b = needle_lower[0];
+        let u = b.to_ascii_uppercase();
+        return if b == u {
+            memchr::memchr(b, haystack).is_some()
+        } else {
+            memchr::memchr2(b, u, haystack).is_some()
+        };
+    }
+    let first = needle_lower[0];
+    let first_u = first.to_ascii_uppercase();
+    let end = haystack.len() - nlen + 1;
+    let mut i = 0usize;
+    while i < end {
+        let pos = if first == first_u {
+            memchr::memchr(first, &haystack[i..end])
+        } else {
+            memchr::memchr2(first, first_u, &haystack[i..end])
+        };
+        match pos {
+            Some(off) => {
+                let p = i + off;
+                if haystack[p..p + nlen].eq_ignore_ascii_case(needle_lower) {
+                    return true;
+                }
+                i = p + 1;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+pub fn encode_delta_u16(ids: &[u16], out: &mut Vec<u8>) {
+    let mut prev: u32 = 0;
+    for (idx, &id) in ids.iter().enumerate() {
+        let mut v = if idx == 0 {
+            id as u32
+        } else {
+            (id as u32) - prev - 1
+        };
+        prev = id as u32;
+        while v >= 0x80 {
+            out.push(((v & 0x7F) as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+}
+
+pub fn decode_delta_u16(blob: &[u8], out: &mut Vec<u16>) {
+    out.clear();
+    let mut i = 0usize;
+    let mut first = true;
+    let mut cur: u32 = 0;
+    while i < blob.len() {
+        let mut v: u32 = 0;
+        let mut shift = 0u32;
+        loop {
+            let b = blob[i];
+            i += 1;
+            v |= ((b & 0x7F) as u32) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        if first {
+            cur = v;
+            first = false;
+        } else {
+            cur += 1 + v;
+        }
+        out.push(cur as u16);
+    }
+}
+
+pub fn intersect_sorted_u16(a: &[u16], b: &[u16], out: &mut Vec<u16>) {
+    out.clear();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() && j < b.len() {
+        let va = a[i];
+        let vb = b[j];
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => {
+                out.push(va);
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+}
+
+pub fn union_sorted_u16(a: &[u16], b: &[u16], out: &mut Vec<u16>) {
+    out.clear();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() && j < b.len() {
+        let va = a[i];
+        let vb = b[j];
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => {
+                out.push(va);
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                out.push(va);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(vb);
+                j += 1;
+            }
+        }
+    }
+    if i < a.len() {
+        out.extend_from_slice(&a[i..]);
+    }
+    if j < b.len() {
+        out.extend_from_slice(&b[j..]);
+    }
+}
+
+pub fn to_wide_null(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut v: Vec<u16> = path.as_os_str().encode_wide().collect();
+    v.push(0);
+    v
+}
+
+pub struct MmapFile {
+    file_handle: HANDLE,
+    map_handle: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+}
+
+unsafe impl Send for MmapFile {}
+unsafe impl Sync for MmapFile {}
+
+impl MmapFile {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let wide = to_wide_null(path);
+        unsafe {
+            let file_handle = CreateFileW(
+                wide.as_ptr(),
+                0x8000_0000,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
+                null_mut(),
+            );
+            if file_handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::from_raw_os_error(GetLastError() as i32));
+            }
+            let mut size: i64 = 0;
+            if GetFileSizeEx(file_handle, &mut size) == 0 {
+                let err = GetLastError() as i32;
+                CloseHandle(file_handle);
+                return Err(io::Error::from_raw_os_error(err));
+            }
+            if size <= 0 {
+                CloseHandle(file_handle);
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "empty file"));
+            }
+            let map_handle = CreateFileMappingW(
+                file_handle,
+                null_mut(),
+                PAGE_READONLY,
+                0,
+                0,
+                null_mut(),
+            );
+            if map_handle.is_null() {
+                let err = GetLastError() as i32;
+                CloseHandle(file_handle);
+                return Err(io::Error::from_raw_os_error(err));
+            }
+            let view = MapViewOfFile(map_handle, FILE_MAP_READ, 0, 0, 0);
+            if view.Value.is_null() {
+                let err = GetLastError() as i32;
+                CloseHandle(map_handle);
+                CloseHandle(file_handle);
+                return Err(io::Error::from_raw_os_error(err));
+            }
+            Ok(Self {
+                file_handle,
+                map_handle,
+                view,
+                len: size as usize,
+            })
+        }
+    }
+
+    pub fn file_len(&self) -> usize {
+        self.len
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.view.Value as *const u8, self.len) }
+    }
+
+    pub fn slice_bytes(&self, offset: u64, len: usize) -> &[u8] {
+        let start = offset as usize;
+        &self.as_bytes()[start..start + len]
+    }
+
+    pub fn slice_u16(&self, offset: u64, count: usize) -> &[u16] {
+        let start = offset as usize;
+        debug_assert!(start.is_multiple_of(2) && start + count * 2 <= self.len);
+        unsafe {
+            std::slice::from_raw_parts((self.view.Value as *const u8).add(start) as *const u16, count)
+        }
+    }
+
+    pub fn slice_u32(&self, offset: u64, count: usize) -> &[u32] {
+        let start = offset as usize;
+        debug_assert!(start.is_multiple_of(4) && start + count * 4 <= self.len);
+        unsafe {
+            std::slice::from_raw_parts((self.view.Value as *const u8).add(start) as *const u32, count)
+        }
+    }
+
+    pub fn slice_u64(&self, offset: u64, count: usize) -> &[u64] {
+        let start = offset as usize;
+        debug_assert!(start.is_multiple_of(8) && start + count * 8 <= self.len);
+        unsafe {
+            std::slice::from_raw_parts((self.view.Value as *const u8).add(start) as *const u64, count)
+        }
+    }
+}
+
+impl Drop for MmapFile {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.view.Value.is_null() {
+                UnmapViewOfFile(self.view);
+            }
+            if !self.map_handle.is_null() {
+                CloseHandle(self.map_handle);
+            }
+            if self.file_handle != INVALID_HANDLE_VALUE && !self.file_handle.is_null() {
+                CloseHandle(self.file_handle);
+            }
+        }
+    }
+}
+
+pub struct AlignedBuf {
+    ptr: *mut u8,
+    cap: usize,
+}
+
+unsafe impl Send for AlignedBuf {}
+
+impl AlignedBuf {
+    pub fn new(cap: usize) -> Self {
+        let cap = cap.max(SECTION_ALIGN).next_multiple_of(SECTION_ALIGN);
+        let layout = Layout::from_size_align(cap, SECTION_ALIGN).unwrap();
+        let ptr = unsafe { alloc(layout) };
+        assert!(!ptr.is_null(), "aligned alloc failed");
+        Self { ptr, cap }
+    }
+
+    pub fn ensure(&mut self, needed: usize) {
+        if needed <= self.cap {
+            return;
+        }
+        let new_cap = needed.next_multiple_of(SECTION_ALIGN).max(self.cap * 2);
+        let old_layout = Layout::from_size_align(self.cap, SECTION_ALIGN).unwrap();
+        let new_layout = Layout::from_size_align(new_cap, SECTION_ALIGN).unwrap();
+        unsafe {
+            let np = alloc(new_layout);
+            assert!(!np.is_null(), "aligned realloc failed");
+            dealloc(self.ptr, old_layout);
+            self.ptr = np;
+            self.cap = new_cap;
+        }
+    }
+
+    pub fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        assert!(len <= self.cap);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, len) }
+    }
+
+    pub fn as_slice(&self, len: usize) -> &[u8] {
+        assert!(len <= self.cap);
+        unsafe { std::slice::from_raw_parts(self.ptr, len) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        let layout = Layout::from_size_align(self.cap, SECTION_ALIGN).unwrap();
+        unsafe { dealloc(self.ptr, layout) };
+    }
+}
+
+pub struct DirectHandle {
+    handle: HANDLE,
+    file_size: u64,
+}
+
+unsafe impl Send for DirectHandle {}
+
+impl DirectHandle {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let wide = to_wide_null(path);
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                0x8000_0000,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS,
+                null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::from_raw_os_error(GetLastError() as i32));
+            }
+            let mut size: i64 = 0;
+            if GetFileSizeEx(handle, &mut size) == 0 {
+                let err = GetLastError() as i32;
+                CloseHandle(handle);
+                return Err(io::Error::from_raw_os_error(err));
+            }
+            Ok(Self {
+                handle,
+                file_size: size as u64,
+            })
+        }
+    }
+
+    pub fn read_unbuffered<'a>(
+        &self,
+        offset: u64,
+        len: usize,
+        buf: &'a mut AlignedBuf,
+    ) -> io::Result<(&'a [u8], u64)> {
+        if len == 0 {
+            return Ok((&[], 0));
+        }
+        let align = SECTION_ALIGN as u64;
+        let aligned_start = (offset / align) * align;
+        let end = offset + len as u64;
+        let aligned_end = end.next_multiple_of(align);
+        let to_read = (aligned_end - aligned_start) as usize;
+        buf.ensure(to_read);
+
+        unsafe {
+            let mut new_pos: i64 = 0;
+            if SetFilePointerEx(self.handle, aligned_start as i64, &mut new_pos, FILE_BEGIN) == 0 {
+                return Err(io::Error::from_raw_os_error(GetLastError() as i32));
+            }
+            let mut total_read = 0usize;
+            let dst = buf.as_mut_slice(to_read);
+            while total_read < to_read {
+                let want = (to_read - total_read).min(32 * 1024 * 1024) as u32;
+                let mut got: u32 = 0;
+                if ReadFile(
+                    self.handle,
+                    dst[total_read..].as_mut_ptr(),
+                    want,
+                    &mut got,
+                    null_mut(),
+                ) == 0
+                {
+                    return Err(io::Error::from_raw_os_error(GetLastError() as i32));
+                }
+                if got == 0 {
+                    break;
+                }
+                total_read += got as usize;
+            }
+            let head = (offset - aligned_start) as usize;
+            let max_avail = self.file_size.saturating_sub(offset) as usize;
+            let actual_len = len.min(max_avail);
+            if head + actual_len > total_read {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short direct read"));
+            }
+            Ok((&buf.as_slice(total_read)[head..head + actual_len], total_read as u64))
+        }
+    }
+}
+
+impl Drop for DirectHandle {
+    fn drop(&mut self) {
+        unsafe {
+            if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessMem {
+    pub private_bytes: u64,
+    pub working_set_bytes: u64,
+    pub peak_working_set_bytes: u64,
+}
+
+impl ProcessMem {
+    pub fn current() -> Self {
+        unsafe {
+            let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            if K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+                pmc.cb,
+            ) != 0
+            {
+                Self {
+                    private_bytes: pmc.PrivateUsage as u64,
+                    working_set_bytes: pmc.WorkingSetSize as u64,
+                    peak_working_set_bytes: pmc.PeakWorkingSetSize as u64,
+                }
+            } else {
+                Self::default()
+            }
+        }
+    }
+
+    pub fn private_mib(&self) -> f64 {
+        self.private_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn working_set_mib(&self) -> f64 {
+        self.working_set_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+#[inline]
+pub fn cmp_ascii_ci(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let min_len = a.len().min(b.len());
+    for i in 0..min_len {
+        let ca = a[i].to_ascii_lowercase();
+        let cb = b[i].to_ascii_lowercase();
+        if ca != cb {
+            return ca.cmp(&cb);
+        }
+    }
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+#[inline]
+pub fn read_u64_slice_copy(src: &[u8]) -> Vec<u64> {
+    let n = src.len() / 8;
+    let mut out = vec![0u64; n];
+    unsafe {
+        copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, n * 8);
+    }
+    out
+}
+
+#[inline]
+pub fn read_u32_slice_copy(src: &[u8]) -> Vec<u32> {
+    let n = src.len() / 4;
+    let mut out = vec![0u32; n];
+    unsafe {
+        copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, n * 4);
+    }
+    out
+}
+
+#[inline]
+pub fn read_u16_slice_copy(src: &[u8]) -> Vec<u16> {
+    let n = src.len() / 2;
+    let mut out = vec![0u16; n];
+    unsafe {
+        copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, n * 2);
+    }
+    out
+}

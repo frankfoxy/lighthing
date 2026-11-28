@@ -1,0 +1,12 @@
+[package]
+name = "lighthing-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "CLI tool for building, inspecting, and querying Lighthing indexes"
+
+[dependencies]
+lighthing-core = { path = "../lighthing-core" }
+lighthing-ntfs = { path = "../lighthing-ntfs" }

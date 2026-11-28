@@ -1,0 +1,704 @@
+use crate::format::{contains_ascii_ci, pack_trigram, DirTable, ExtTable, FLAG_IS_DIR, FLAG_NON_ASCII, PARENT_MASK};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Path,
+    Size,
+    Modified,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchOptions {
+    pub query: String,
+    pub limit: usize,
+    pub sort: SortKey,
+    pub ascending: bool,
+    pub folders_first: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            limit: 50,
+            sort: SortKey::Name,
+            ascending: true,
+            folders_first: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    All,
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    Not(Box<Expr>),
+    Text { lower: String, is_ascii: bool },
+    PathText { lower: String },
+    Ext(Vec<String>),
+    FileOnly,
+    FolderOnly,
+    SizeRange { min: Option<u64>, max: Option<u64> },
+    ModifiedRange { min_sec: Option<u32>, max_sec: Option<u32> },
+    Never,
+}
+
+#[derive(Clone, Debug)]
+pub enum CompiledPred {
+    Text { lower: String, is_ascii: bool },
+    PathMask { bitset: Vec<u64> },
+    ExtIds { ids: Vec<u16> },
+    FileOnly,
+    FolderOnly,
+    SizeRange { min: Option<u64>, max: Option<u64> },
+    ModifiedRange { min_sec: Option<u32>, max_sec: Option<u32> },
+    Never,
+}
+
+#[derive(Clone, Debug)]
+pub enum CompiledExpr {
+    All,
+    And(Vec<CompiledExpr>),
+    Or(Vec<CompiledExpr>),
+    Not(Box<CompiledExpr>),
+    Pred(CompiledPred),
+}
+
+#[derive(Clone, Debug)]
+pub enum TrigramPlan {
+    FullScan,
+    Empty,
+    And(Vec<TrigramPlan>),
+    Or(Vec<TrigramPlan>),
+    Trigrams(Vec<u32>),
+    ExtIds(Vec<u16>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Phrase(String),
+    Or,
+    Not,
+    LParen,
+    RParen,
+}
+
+fn tokenize(input: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'|' => {
+                out.push(Token::Or);
+                i += 1;
+            }
+            b'!' => {
+                out.push(Token::Not);
+                i += 1;
+            }
+            b'(' => {
+                out.push(Token::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(Token::RParen);
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                let s = &input[start..i];
+                if !s.is_empty() {
+                    out.push(Token::Phrase(s.to_string()));
+                }
+                if i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                }
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'|' | b'(' | b')')
+                {
+                    i += 1;
+                }
+                let word = &input[start..i];
+                if !word.is_empty() {
+                    out.push(Token::Word(word.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_query(input: &str) -> Expr {
+    let tokens = tokenize(input);
+    if tokens.is_empty() {
+        return Expr::All;
+    }
+    let mut pos = 0usize;
+    parse_or(&tokens, &mut pos)
+}
+
+fn parse_or(tokens: &[Token], pos: &mut usize) -> Expr {
+    let mut branches = vec![parse_and(tokens, pos)];
+    while *pos < tokens.len() && tokens[*pos] == Token::Or {
+        *pos += 1;
+        branches.push(parse_and(tokens, pos));
+    }
+    if branches.len() == 1 {
+        branches.pop().unwrap()
+    } else {
+        Expr::Or(branches)
+    }
+}
+
+fn parse_and(tokens: &[Token], pos: &mut usize) -> Expr {
+    let mut parts = Vec::new();
+    while *pos < tokens.len() {
+        match &tokens[*pos] {
+            Token::Or | Token::RParen => break,
+            _ => parts.push(parse_not(tokens, pos)),
+        }
+    }
+    if parts.is_empty() {
+        Expr::All
+    } else if parts.len() == 1 {
+        parts.pop().unwrap()
+    } else {
+        Expr::And(parts)
+    }
+}
+
+fn parse_not(tokens: &[Token], pos: &mut usize) -> Expr {
+    if *pos < tokens.len() && tokens[*pos] == Token::Not {
+        *pos += 1;
+        let inner = parse_not(tokens, pos);
+        Expr::Not(Box::new(inner))
+    } else {
+        parse_atom(tokens, pos)
+    }
+}
+
+fn parse_atom(tokens: &[Token], pos: &mut usize) -> Expr {
+    if *pos >= tokens.len() {
+        return Expr::All;
+    }
+    match &tokens[*pos] {
+        Token::LParen => {
+            *pos += 1;
+            let e = parse_or(tokens, pos);
+            if *pos < tokens.len() && tokens[*pos] == Token::RParen {
+                *pos += 1;
+            }
+            e
+        }
+        Token::Phrase(s) => {
+            *pos += 1;
+            let lower = s.to_lowercase();
+            let is_ascii = lower.is_ascii();
+            Expr::Text { lower, is_ascii }
+        }
+        Token::Word(w) => {
+            *pos += 1;
+            parse_word(w)
+        }
+        _ => {
+            *pos += 1;
+            Expr::All
+        }
+    }
+}
+
+fn parse_word(w: &str) -> Expr {
+    let wl = w.to_lowercase();
+    if wl == "file:" {
+        return Expr::FileOnly;
+    }
+    if wl == "folder:" {
+        return Expr::FolderOnly;
+    }
+    if let Some(rest) = wl.strip_prefix("ext:") {
+        let exts: Vec<String> = rest
+            .split(';')
+            .map(|s| s.trim_start_matches('.').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return if exts.is_empty() { Expr::Never } else { Expr::Ext(exts) };
+    }
+    if let Some(rest) = wl.strip_prefix("path:") {
+        return if rest.is_empty() {
+            Expr::All
+        } else {
+            Expr::PathText {
+                lower: rest.to_string(),
+            }
+        };
+    }
+    if let Some(rest) = wl.strip_prefix("size:") {
+        return parse_size_expr(rest);
+    }
+    if let Some(rest) = wl.strip_prefix("dm:") {
+        return parse_dm_expr(rest);
+    }
+    if wl.contains('\\') || wl.contains('/') {
+        let normalized = wl.replace('/', "\\");
+        return Expr::PathText { lower: normalized };
+    }
+    let is_ascii = wl.is_ascii();
+    Expr::Text {
+        lower: wl,
+        is_ascii,
+    }
+}
+
+fn parse_size_val(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let num: u64 = s[..split].parse().ok()?;
+    let unit = &s[split..];
+    let mult: u64 = match unit {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1024 * 1024,
+        "g" | "gb" => 1024 * 1024 * 1024,
+        "t" | "tb" => 1024 * 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    Some(num.saturating_mul(mult))
+}
+
+fn parse_size_expr(rest: &str) -> Expr {
+    if rest.is_empty() {
+        return Expr::Never;
+    }
+    if let Some((a, b)) = rest.split_once("..") {
+        let min = if a.is_empty() { None } else { parse_size_val(a) };
+        let max = if b.is_empty() { None } else { parse_size_val(b) };
+        if (!a.is_empty() && min.is_none()) || (!b.is_empty() && max.is_none()) {
+            return Expr::Never;
+        }
+        return Expr::SizeRange { min, max };
+    }
+    if let Some(v) = rest.strip_prefix(">=") {
+        return match parse_size_val(v) {
+            Some(n) => Expr::SizeRange { min: Some(n), max: None },
+            None => Expr::Never,
+        };
+    }
+    if let Some(v) = rest.strip_prefix("<=") {
+        return match parse_size_val(v) {
+            Some(n) => Expr::SizeRange { min: None, max: Some(n) },
+            None => Expr::Never,
+        };
+    }
+    if let Some(v) = rest.strip_prefix('>') {
+        return match parse_size_val(v) {
+            Some(n) => Expr::SizeRange { min: Some(n.saturating_add(1)), max: None },
+            None => Expr::Never,
+        };
+    }
+    if let Some(v) = rest.strip_prefix('<') {
+        return match parse_size_val(v) {
+            Some(n) if n > 0 => Expr::SizeRange { min: None, max: Some(n - 1) },
+            _ => Expr::Never,
+        };
+    }
+    match parse_size_val(rest) {
+        Some(n) => Expr::SizeRange { min: Some(n), max: Some(n) },
+        None => Expr::Never,
+    }
+}
+
+fn ymd_to_unix_sec(y: i64, m: i64, d: i64) -> Option<u32> {
+    if !(1970..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y2 = y - if m <= 2 { 1 } else { 0 };
+    let era = y2.div_euclid(400);
+    let yoe = y2.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    if days < 0 {
+        return Some(0);
+    }
+    Some((days as u64 * 86400).min(u32::MAX as u64) as u32)
+}
+
+fn parse_date_bounds(s: &str) -> Option<(u32, u32)> {
+    let parts: Vec<&str> = s.split('-').collect();
+    match parts.len() {
+        1 => {
+            let y: i64 = parts[0].parse().ok()?;
+            let a = ymd_to_unix_sec(y, 1, 1)?;
+            let b = ymd_to_unix_sec(y + 1, 1, 1)?.saturating_sub(1);
+            Some((a, b))
+        }
+        2 => {
+            let y: i64 = parts[0].parse().ok()?;
+            let m: i64 = parts[1].parse().ok()?;
+            let a = ymd_to_unix_sec(y, m, 1)?;
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            let b = ymd_to_unix_sec(ny, nm, 1)?.saturating_sub(1);
+            Some((a, b))
+        }
+        3 => {
+            let y: i64 = parts[0].parse().ok()?;
+            let m: i64 = parts[1].parse().ok()?;
+            let d: i64 = parts[2].parse().ok()?;
+            let a = ymd_to_unix_sec(y, m, d)?;
+            Some((a, a.saturating_add(86399)))
+        }
+        _ => None,
+    }
+}
+
+fn parse_dm_expr(rest: &str) -> Expr {
+    if rest.is_empty() {
+        return Expr::Never;
+    }
+    if let Some((a, b)) = rest.split_once("..") {
+        let min_sec = if a.is_empty() { None } else { parse_date_bounds(a).map(|x| x.0) };
+        let max_sec = if b.is_empty() { None } else { parse_date_bounds(b).map(|x| x.1) };
+        if (!a.is_empty() && min_sec.is_none()) || (!b.is_empty() && max_sec.is_none()) {
+            return Expr::Never;
+        }
+        return Expr::ModifiedRange { min_sec, max_sec };
+    }
+    if let Some(v) = rest.strip_prefix(">=") {
+        return match parse_date_bounds(v) {
+            Some((a, _)) => Expr::ModifiedRange { min_sec: Some(a), max_sec: None },
+            None => Expr::Never,
+        };
+    }
+    if let Some(v) = rest.strip_prefix("<=") {
+        return match parse_date_bounds(v) {
+            Some((_, b)) => Expr::ModifiedRange { min_sec: None, max_sec: Some(b) },
+            None => Expr::Never,
+        };
+    }
+    if let Some(v) = rest.strip_prefix('>') {
+        return match parse_date_bounds(v) {
+            Some((_, b)) => Expr::ModifiedRange { min_sec: Some(b.saturating_add(1)), max_sec: None },
+            None => Expr::Never,
+        };
+    }
+    if let Some(v) = rest.strip_prefix('<') {
+        return match parse_date_bounds(v) {
+            Some((a, _)) if a > 0 => Expr::ModifiedRange { min_sec: None, max_sec: Some(a - 1) },
+            _ => Expr::Never,
+        };
+    }
+    match parse_date_bounds(rest) {
+        Some((a, b)) => Expr::ModifiedRange { min_sec: Some(a), max_sec: Some(b) },
+        None => Expr::Never,
+    }
+}
+
+pub fn expr_needs_path(e: &Expr) -> bool {
+    match e {
+        Expr::PathText { .. } => true,
+        Expr::And(v) | Expr::Or(v) => v.iter().any(expr_needs_path),
+        Expr::Not(x) => expr_needs_path(x),
+        _ => false,
+    }
+}
+
+pub fn compile_expr(expr: &Expr, dirs: &DirTable, exts: &ExtTable) -> CompiledExpr {
+    match expr {
+        Expr::All => CompiledExpr::All,
+        Expr::And(parts) => {
+            CompiledExpr::And(parts.iter().map(|p| compile_expr(p, dirs, exts)).collect())
+        }
+        Expr::Or(parts) => {
+            CompiledExpr::Or(parts.iter().map(|p| compile_expr(p, dirs, exts)).collect())
+        }
+        Expr::Not(inner) => CompiledExpr::Not(Box::new(compile_expr(inner, dirs, exts))),
+        Expr::Text { lower, is_ascii } => CompiledExpr::Pred(CompiledPred::Text {
+            lower: lower.clone(),
+            is_ascii: *is_ascii,
+        }),
+        Expr::PathText { lower } => CompiledExpr::Pred(CompiledPred::PathMask {
+            bitset: dirs.build_path_match_bitset(lower),
+        }),
+        Expr::Ext(raw_exts) => {
+            let mut ids = Vec::new();
+            for e in raw_exts {
+                if let Some(id) = exts.find_id(e) {
+                    ids.push(id);
+                }
+            }
+            CompiledExpr::Pred(CompiledPred::ExtIds { ids })
+        }
+        Expr::FileOnly => CompiledExpr::Pred(CompiledPred::FileOnly),
+        Expr::FolderOnly => CompiledExpr::Pred(CompiledPred::FolderOnly),
+        Expr::SizeRange { min, max } => CompiledExpr::Pred(CompiledPred::SizeRange {
+            min: *min,
+            max: *max,
+        }),
+        Expr::ModifiedRange { min_sec, max_sec } => {
+            CompiledExpr::Pred(CompiledPred::ModifiedRange {
+                min_sec: *min_sec,
+                max_sec: *max_sec,
+            })
+        }
+        Expr::Never => CompiledExpr::Pred(CompiledPred::Never),
+    }
+}
+
+pub fn as_single_text_query(c: &CompiledExpr) -> Option<(&str, bool)> {
+    match c {
+        CompiledExpr::Pred(CompiledPred::Text { lower, is_ascii }) => {
+            Some((lower.as_str(), *is_ascii))
+        }
+        _ => None,
+    }
+}
+
+pub fn as_single_ext_query(c: &CompiledExpr) -> Option<&[u16]> {
+    match c {
+        CompiledExpr::Pred(CompiledPred::ExtIds { ids }) => Some(ids.as_slice()),
+        _ => None,
+    }
+}
+
+pub fn build_trigram_plan(c: &CompiledExpr) -> TrigramPlan {
+    match c {
+        CompiledExpr::All | CompiledExpr::Not(_) => TrigramPlan::FullScan,
+        CompiledExpr::Pred(pred) => match pred {
+            CompiledPred::Never => TrigramPlan::Empty,
+            CompiledPred::ExtIds { ids } => {
+                if ids.is_empty() {
+                    TrigramPlan::Empty
+                } else {
+                    TrigramPlan::ExtIds(ids.clone())
+                }
+            }
+            CompiledPred::Text { lower, is_ascii } => {
+                let bytes = lower.as_bytes();
+                if bytes.len() < 3 {
+                    TrigramPlan::FullScan
+                } else if *is_ascii
+                    || lower.chars().all(|ch| ch.to_uppercase().eq(std::iter::once(ch)))
+                {
+                    let mut trigs = Vec::with_capacity(bytes.len() - 2);
+                    for w in bytes.windows(3) {
+                        trigs.push(pack_trigram(w[0], w[1], w[2]));
+                    }
+                    trigs.sort_unstable();
+                    trigs.dedup();
+                    TrigramPlan::Trigrams(trigs)
+                } else {
+                    TrigramPlan::FullScan
+                }
+            }
+            _ => TrigramPlan::FullScan,
+        },
+        CompiledExpr::And(parts) => {
+            let mut sub = Vec::new();
+            for p in parts {
+                match build_trigram_plan(p) {
+                    TrigramPlan::Empty => return TrigramPlan::Empty,
+                    TrigramPlan::FullScan => {}
+                    other => sub.push(other),
+                }
+            }
+            if sub.is_empty() {
+                TrigramPlan::FullScan
+            } else if sub.len() == 1 {
+                sub.pop().unwrap()
+            } else {
+                TrigramPlan::And(sub)
+            }
+        }
+        CompiledExpr::Or(parts) => {
+            let mut sub = Vec::new();
+            for p in parts {
+                match build_trigram_plan(p) {
+                    TrigramPlan::FullScan => return TrigramPlan::FullScan,
+                    TrigramPlan::Empty => {}
+                    other => sub.push(other),
+                }
+            }
+            if sub.is_empty() {
+                TrigramPlan::Empty
+            } else if sub.len() == 1 {
+                sub.pop().unwrap()
+            } else {
+                TrigramPlan::Or(sub)
+            }
+        }
+    }
+}
+
+#[inline]
+fn byte_rarity_rank(b: u8) -> u8 {
+    match b {
+        b'z' | b'q' | b'x' | b'j' => 1,
+        b'k' | b'v' | b'b' | b'w' | b'y' => 2,
+        b'0'..=b'9' => 3,
+        b'_' | b'-' | b'.' | b'$' | b'@' => 4,
+        b'g' | b'p' | b'f' | b'h' | b'm' | b'u' | b'c' | b'd' | b'l' => 5,
+        b'r' | b's' | b'n' | b'i' | b'o' | b't' | b'a' | b'e' => 6,
+        _ => 0,
+    }
+}
+
+pub fn scan_block_substr(
+    block: &[u8],
+    needle_lower: &str,
+    is_ascii: bool,
+    out_local_ids: &mut Vec<u16>,
+) {
+    out_local_ids.clear();
+    if needle_lower.is_empty() || block.is_empty() {
+        return;
+    }
+    let needle = needle_lower.as_bytes();
+    let nlen = needle.len();
+
+    if is_ascii {
+        let mut rare_idx = 0usize;
+        let mut best_rank = byte_rarity_rank(needle[0]);
+        for (idx, &b) in needle.iter().enumerate().skip(1) {
+            let r = byte_rarity_rank(b);
+            if r < best_rank {
+                best_rank = r;
+                rare_idx = idx;
+            }
+        }
+        let rare_l = needle[rare_idx];
+        let rare_u = rare_l.to_ascii_uppercase();
+        let same_case = rare_l == rare_u;
+
+        let mut search_pos = rare_idx;
+        let mut zero_cursor = 0usize;
+        let mut local_idx: u16 = 0;
+
+        while search_pos < block.len() {
+            let rel = if same_case {
+                memchr::memchr(rare_l, &block[search_pos..])
+            } else {
+                memchr::memchr2(rare_l, rare_u, &block[search_pos..])
+            };
+            let Some(off) = rel else { break };
+            let hit_pos = search_pos + off;
+            let start = hit_pos - rare_idx;
+            if start + nlen <= block.len() {
+                let cand = &block[start..start + nlen];
+                if !cand.contains(&0) && cand.eq_ignore_ascii_case(needle) {
+                    if start > zero_cursor {
+                        local_idx += memchr::memchr_iter(0, &block[zero_cursor..start]).count() as u16;
+                    }
+                    out_local_ids.push(local_idx);
+                    if let Some(z_rel) = memchr::memchr(0, &block[start + nlen..]) {
+                        let next_entry_start = start + nlen + z_rel + 1;
+                        local_idx += 1;
+                        zero_cursor = next_entry_start;
+                        search_pos = next_entry_start + rare_idx;
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            search_pos = hit_pos + 1;
+        }
+    } else {
+        let finder = memchr::memmem::Finder::new(needle);
+        let mut search_pos = 0usize;
+        let mut zero_cursor = 0usize;
+        let mut local_idx: u16 = 0;
+        while search_pos + nlen <= block.len() {
+            let Some(off) = finder.find(&block[search_pos..]) else {
+                break;
+            };
+            let start = search_pos + off;
+            if start > zero_cursor {
+                local_idx += memchr::memchr_iter(0, &block[zero_cursor..start]).count() as u16;
+            }
+            out_local_ids.push(local_idx);
+            if let Some(z_rel) = memchr::memchr(0, &block[start + nlen..]) {
+                let next_entry_start = start + nlen + z_rel + 1;
+                local_idx += 1;
+                zero_cursor = next_entry_start;
+                search_pos = next_entry_start;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn eval_entry(
+    expr: &CompiledExpr,
+    name: &[u8],
+    parent_and_flags: u32,
+    ext_id: u16,
+    size_val: Option<u64>,
+    mtime_sec: u32,
+) -> bool {
+    match expr {
+        CompiledExpr::All => true,
+        CompiledExpr::Not(inner) => {
+            !eval_entry(inner, name, parent_and_flags, ext_id, size_val, mtime_sec)
+        }
+        CompiledExpr::And(parts) => parts
+            .iter()
+            .all(|p| eval_entry(p, name, parent_and_flags, ext_id, size_val, mtime_sec)),
+        CompiledExpr::Or(parts) => parts
+            .iter()
+            .any(|p| eval_entry(p, name, parent_and_flags, ext_id, size_val, mtime_sec)),
+        CompiledExpr::Pred(pred) => match pred {
+            CompiledPred::Never => false,
+            CompiledPred::FileOnly => (parent_and_flags & FLAG_IS_DIR) == 0,
+            CompiledPred::FolderOnly => (parent_and_flags & FLAG_IS_DIR) != 0,
+            CompiledPred::ExtIds { ids } => ext_id != 0 && ids.contains(&ext_id),
+            CompiledPred::PathMask { bitset } => {
+                let p = (parent_and_flags & PARENT_MASK) as usize;
+                let w = p >> 6;
+                w < bitset.len() && ((bitset[w] >> (p & 63)) & 1) != 0
+            }
+            CompiledPred::SizeRange { min, max } => {
+                let Some(sz) = size_val else { return false };
+                min.is_none_or(|m| sz >= m) && max.is_none_or(|m| sz <= m)
+            }
+            CompiledPred::ModifiedRange { min_sec, max_sec } => {
+                if mtime_sec == 0 {
+                    return false;
+                }
+                min_sec.is_none_or(|m| mtime_sec >= m) && max_sec.is_none_or(|m| mtime_sec <= m)
+            }
+            CompiledPred::Text { lower, is_ascii } => {
+                if *is_ascii {
+                    contains_ascii_ci(name, lower.as_bytes())
+                } else if (parent_and_flags & FLAG_NON_ASCII) == 0 {
+                    false
+                } else {
+                    let s = unsafe { std::str::from_utf8_unchecked(name) };
+                    s.to_lowercase().contains(lower.as_str())
+                }
+            }
+        },
+    }
+}
