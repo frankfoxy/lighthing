@@ -159,6 +159,9 @@ dependencies = [
  "hashbrown",
  "lighthing-core",
  "lighthing-ipc",
+ "regex",
+ "serde",
+ "serde_json",
  "windows-sys",
 ]
 

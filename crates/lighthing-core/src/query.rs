@@ -1041,3 +1041,172 @@ where
         },
     }
 }
+
+/// Evaluates `opts` directly against a single full path string (used by GUI Run History
+/// to pick the highest `run_count` item matching the active query).
+pub fn matches_path_query(
+    opts: &SearchOptions,
+    full_path: &str,
+    is_dir: bool,
+    size: Option<u64>,
+    mtime_sec: u32,
+) -> bool {
+    let expr = parse_query_with_opts(&opts.query, opts);
+    let trimmed = full_path.trim_end_matches('\\');
+    let name = match trimmed.rfind('\\') {
+        Some(pos) => &trimmed[pos + 1..],
+        None => trimmed,
+    };
+    eval_expr_on_path(&expr, name, trimmed, is_dir, size, mtime_sec, opts)
+}
+
+fn eval_expr_on_path(
+    expr: &Expr,
+    name: &str,
+    full_path: &str,
+    is_dir: bool,
+    size: Option<u64>,
+    mtime_sec: u32,
+    opts: &SearchOptions,
+) -> bool {
+    match expr {
+        Expr::All => true,
+        Expr::Never => false,
+        Expr::And(parts) => parts
+            .iter()
+            .all(|p| eval_expr_on_path(p, name, full_path, is_dir, size, mtime_sec, opts)),
+        Expr::Or(parts) => parts
+            .iter()
+            .any(|p| eval_expr_on_path(p, name, full_path, is_dir, size, mtime_sec, opts)),
+        Expr::Not(inner) => {
+            !eval_expr_on_path(inner, name, full_path, is_dir, size, mtime_sec, opts)
+        }
+        Expr::FileOnly => !is_dir,
+        Expr::FolderOnly => is_dir,
+        Expr::Ext(exts) => {
+            if is_dir {
+                return false;
+            }
+            let Some(dot) = name.rfind('.') else {
+                return false;
+            };
+            if dot == 0 || dot + 1 >= name.len() {
+                return false;
+            }
+            let ext = name[dot + 1..].to_ascii_lowercase();
+            exts.iter().any(|e| e == &ext)
+        }
+        Expr::SizeRange { min, max } => {
+            let Some(sz) = size else { return false };
+            min.is_none_or(|m| sz >= m) && max.is_none_or(|m| sz <= m)
+        }
+        Expr::ModifiedRange { min_sec, max_sec } => {
+            if mtime_sec == 0 {
+                return false;
+            }
+            min_sec.is_none_or(|m| mtime_sec >= m) && max_sec.is_none_or(|m| mtime_sec <= m)
+        }
+        Expr::PathText { raw, lower } => {
+            if opts.match_case {
+                full_path.contains(raw.as_str())
+            } else {
+                full_path.to_lowercase().contains(lower.as_str())
+            }
+        }
+        Expr::Regex {
+            pattern,
+            match_case,
+            match_path,
+        } => {
+            let Ok(re) = RegexBuilder::new(pattern)
+                .case_insensitive(!(*match_case || opts.match_case))
+                .build()
+            else {
+                return false;
+            };
+            let target = if *match_path || opts.match_path {
+                full_path
+            } else {
+                name
+            };
+            re.is_match(target)
+        }
+        Expr::Text { raw, lower, .. } => {
+            let target = if opts.match_path { full_path } else { name };
+            if opts.whole_word {
+                let pat = if opts.match_case {
+                    raw.as_bytes()
+                } else {
+                    lower.as_bytes()
+                };
+                contains_whole_word(target.as_bytes(), pat, opts.match_case)
+            } else if opts.match_case {
+                target.contains(raw.as_str())
+            } else {
+                target.to_lowercase().contains(lower.as_str())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_path_query_basics() {
+        let base = SearchOptions::default();
+        assert!(matches_path_query(
+            &SearchOptions {
+                query: "ext:v !old".into(),
+                ..base.clone()
+            },
+            r"C:\Projects\fpga_top.v",
+            false,
+            Some(1024),
+            1000
+        ));
+        assert!(!matches_path_query(
+            &SearchOptions {
+                query: "ext:v !old".into(),
+                ..base.clone()
+            },
+            r"C:\Projects\old_fpga.v",
+            false,
+            Some(1024),
+            1000
+        ));
+        assert!(matches_path_query(
+            &SearchOptions {
+                query: "folder: fpga".into(),
+                ..base.clone()
+            },
+            r"D:\FPGA_Work",
+            true,
+            None,
+            1000
+        ));
+        assert!(matches_path_query(
+            &SearchOptions {
+                query: "Specs".into(),
+                match_path: true,
+                ..base.clone()
+            },
+            r"D:\Specs\arch.pdf",
+            false,
+            Some(500),
+            1000
+        ));
+        assert!(!matches_path_query(
+            &SearchOptions {
+                query: "FpgaTop".into(),
+                match_case: true,
+                ..base
+            },
+            r"C:\Projects\fpgatop.v",
+            false,
+            Some(10),
+            1000
+        ));
+    }
+}
