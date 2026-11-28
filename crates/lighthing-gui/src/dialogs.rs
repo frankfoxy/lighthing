@@ -4,8 +4,11 @@ use std::sync::{Arc, Mutex, Once};
 
 use lighthing_core::{HybridEngine, ProcessMem};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT, COLOR_WINDOW};
+use windows_sys::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect, HFONT, COLOR_WINDOW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Controls::{
     LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVITEMW,
     LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -39,10 +42,12 @@ const ID_BTN_PATH: usize = 204;
 const ID_BTN_REMOVE: usize = 205;
 const ID_BTN_CLEAR: usize = 206;
 const ID_BTN_CLOSE: usize = 207;
+const ID_BTN_IMPORT: usize = 208;
 
 const LVM_GETNEXTITEM: u32 = 0x100C;
 const LVNI_SELECTED: usize = 0x0002;
 const NM_DBLCLK: u32 = (-3i32) as u32;
+const WM_SETREDRAW: u32 = 0x000B;
 
 static REG_HISTORY_CLS: Once = Once::new();
 
@@ -54,6 +59,7 @@ struct RunHistoryDlgState {
     btn_path: HWND,
     btn_remove: HWND,
     btn_clear: HWND,
+    btn_import: HWND,
     btn_close: HWND,
     font: HFONT,
     dark: bool,
@@ -99,6 +105,7 @@ fn populate_history_list(st: &mut RunHistoryDlgState) {
     let filter = edit_text(st.hwnd_edit);
     st.rows = st.history.lock().unwrap().sorted_entries(&filter);
     unsafe {
+        SendMessageW(st.hwnd_list, WM_SETREDRAW, 0, 0);
         SendMessageW(st.hwnd_list, LVM_DELETEALLITEMS, 0, 0);
         for (idx, rec) in st.rows.iter().enumerate() {
             let p = Path::new(&rec.full_path);
@@ -134,6 +141,8 @@ fn populate_history_list(st: &mut RunHistoryDlgState) {
                 );
             }
         }
+        SendMessageW(st.hwnd_list, WM_SETREDRAW, 1, 0);
+        InvalidateRect(st.hwnd_list, null(), 1);
     }
 }
 
@@ -170,6 +179,7 @@ fn layout_dlg(st: &RunHistoryDlgState) {
             st.btn_path,
             st.btn_remove,
             st.btn_clear,
+            st.btn_import,
             st.btn_close,
         ] {
             MoveWindow(b, bx, by, btn_w, btn_h, 1);
@@ -260,6 +270,7 @@ unsafe extern "system" fn run_history_wnd_proc(
                 (ID_BTN_PATH, "Open Path", &mut st.btn_path),
                 (ID_BTN_REMOVE, "Remove", &mut st.btn_remove),
                 (ID_BTN_CLEAR, "Remove All", &mut st.btn_clear),
+                (ID_BTN_IMPORT, "Import CSV...", &mut st.btn_import),
                 (ID_BTN_CLOSE, "Close", &mut st.btn_close),
             ] {
                 let h = CreateWindowExW(
@@ -322,6 +333,35 @@ unsafe extern "system" fn run_history_wnd_proc(
                 } else if id == ID_BTN_CLEAR {
                     st.history.lock().unwrap().clear();
                     populate_history_list(st);
+                } else if id == ID_BTN_IMPORT {
+                    let mut filter: Vec<u16> =
+                        "Everything Run History (*.csv)\0*.csv\0All Files (*.*)\0*.*\0\0"
+                            .encode_utf16()
+                            .collect();
+                    if !filter.ends_with(&[0, 0]) {
+                        filter.push(0);
+                        filter.push(0);
+                    }
+                    let title = wide("Import Everything Run History CSV");
+                    let mut file_buf = vec![0u16; 32768];
+                    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                    ofn.hwndOwner = hwnd;
+                    ofn.lpstrFilter = filter.as_ptr();
+                    ofn.lpstrFile = file_buf.as_mut_ptr();
+                    ofn.nMaxFile = file_buf.len() as u32;
+                    ofn.lpstrTitle = title.as_ptr();
+                    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                    if GetOpenFileNameW(&mut ofn) != 0 {
+                        let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+                        let p = std::path::PathBuf::from(String::from_utf16_lossy(&file_buf[..nul]));
+                        let msg = match st.history.lock().unwrap().import_everything_csv(&p) {
+                            Ok(n) => format!("Imported/merged {n} Run History records from:\n{}", p.display()),
+                            Err(e) => format!("Failed to import {}:\n{e}", p.display()),
+                        };
+                        populate_history_list(st);
+                        MessageBoxW(hwnd, wide(&msg).as_ptr(), wide("Import Run History").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                    }
                 } else if id == ID_BTN_CLOSE {
                     DestroyWindow(hwnd);
                 }
@@ -391,6 +431,7 @@ pub fn show_run_history_dialog(parent: HWND, history: Arc<Mutex<RunHistory>>, da
             btn_path: null_mut(),
             btn_remove: null_mut(),
             btn_clear: null_mut(),
+            btn_import: null_mut(),
             btn_close: null_mut(),
             font: null_mut(),
             dark,

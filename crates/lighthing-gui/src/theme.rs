@@ -133,6 +133,7 @@ pub fn is_system_dark_mode() -> bool {
     status == 0 && val == 0
 }
 
+#[allow(dead_code)]
 pub fn is_taskbar_dark_mode() -> bool {
     let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
     let value_name = wide("SystemUsesLightTheme");

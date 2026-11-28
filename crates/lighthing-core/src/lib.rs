@@ -12,7 +12,7 @@ pub use engine::{
 pub use format::{DirTable, ExtTable, FileHeader, ProcessMem};
 pub use overlay::{DeltaEntry, DeltaOverlay};
 pub use pinyin::{find_pinyin_byte_spans, matches_pinyin};
-pub use query::{matches_path_query, SearchOptions, SortKey};
+pub use query::{matches_path_query, matches_path_query_lazy, SearchOptions, SortKey};
 
 /// Returns the canonical default index path (`%LOCALAPPDATA%\Lighthing\index.lthg`,
 /// falling back to `index.lthg` in the current directory if `LOCALAPPDATA` is unset).

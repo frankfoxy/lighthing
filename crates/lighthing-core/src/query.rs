@@ -1097,39 +1097,88 @@ pub fn matches_path_query(
     size: Option<u64>,
     mtime_sec: u32,
 ) -> bool {
+    matches_path_query_lazy(opts, full_path, || Some((is_dir, size, mtime_sec)))
+}
+
+/// Evaluates `opts` against `full_path`, invoking `meta_fn` at most once and ONLY when
+/// non-metadata predicates already pass and a metadata predicate needs it.
+pub fn matches_path_query_lazy<F>(
+    opts: &SearchOptions,
+    full_path: &str,
+    mut meta_fn: F,
+) -> bool
+where
+    F: FnMut() -> Option<(bool, Option<u64>, u32)>,
+{
     let expr = parse_query_with_opts(&opts.query, opts);
     let trimmed = full_path.trim_end_matches('\\');
     let name = match trimmed.rfind('\\') {
         Some(pos) => &trimmed[pos + 1..],
         None => trimmed,
     };
-    eval_expr_on_path(&expr, name, trimmed, is_dir, size, mtime_sec, opts)
+    let mut cached_meta: Option<Option<(bool, Option<u64>, u32)>> = None;
+    let mut get_meta = || -> Option<(bool, Option<u64>, u32)> {
+        if let Some(m) = cached_meta {
+            m
+        } else {
+            let m = meta_fn();
+            cached_meta = Some(m);
+            m
+        }
+    };
+    eval_expr_on_path_lazy(&expr, name, trimmed, &mut get_meta, opts)
 }
 
-fn eval_expr_on_path(
+fn expr_needs_meta(expr: &Expr) -> bool {
+    match expr {
+        Expr::FileOnly
+        | Expr::FolderOnly
+        | Expr::Ext(_)
+        | Expr::SizeRange { .. }
+        | Expr::ModifiedRange { .. } => true,
+        Expr::And(parts) | Expr::Or(parts) => parts.iter().any(expr_needs_meta),
+        Expr::Not(inner) => expr_needs_meta(inner),
+        Expr::All
+        | Expr::Never
+        | Expr::Text { .. }
+        | Expr::PathText { .. }
+        | Expr::Regex { .. } => false,
+    }
+}
+
+fn eval_expr_on_path_lazy<G>(
     expr: &Expr,
     name: &str,
     full_path: &str,
-    is_dir: bool,
-    size: Option<u64>,
-    mtime_sec: u32,
+    get_meta: &mut G,
     opts: &SearchOptions,
-) -> bool {
+) -> bool
+where
+    G: FnMut() -> Option<(bool, Option<u64>, u32)>,
+{
     match expr {
         Expr::All => true,
         Expr::Never => false,
-        Expr::And(parts) => parts
-            .iter()
-            .all(|p| eval_expr_on_path(p, name, full_path, is_dir, size, mtime_sec, opts)),
+        Expr::And(parts) => {
+            parts
+                .iter()
+                .filter(|p| !expr_needs_meta(p))
+                .all(|p| eval_expr_on_path_lazy(p, name, full_path, get_meta, opts))
+                && parts
+                    .iter()
+                    .filter(|p| expr_needs_meta(p))
+                    .all(|p| eval_expr_on_path_lazy(p, name, full_path, get_meta, opts))
+        }
         Expr::Or(parts) => parts
             .iter()
-            .any(|p| eval_expr_on_path(p, name, full_path, is_dir, size, mtime_sec, opts)),
-        Expr::Not(inner) => {
-            !eval_expr_on_path(inner, name, full_path, is_dir, size, mtime_sec, opts)
-        }
-        Expr::FileOnly => !is_dir,
-        Expr::FolderOnly => is_dir,
+            .any(|p| eval_expr_on_path_lazy(p, name, full_path, get_meta, opts)),
+        Expr::Not(inner) => !eval_expr_on_path_lazy(inner, name, full_path, get_meta, opts),
+        Expr::FileOnly => get_meta().is_some_and(|(is_dir, _, _)| !is_dir),
+        Expr::FolderOnly => get_meta().is_some_and(|(is_dir, _, _)| is_dir),
         Expr::Ext(exts) => {
+            let Some((is_dir, _, _)) = get_meta() else {
+                return false;
+            };
             if is_dir {
                 return false;
             }
@@ -1143,10 +1192,15 @@ fn eval_expr_on_path(
             exts.iter().any(|e| e == &ext)
         }
         Expr::SizeRange { min, max } => {
-            let Some(sz) = size else { return false };
+            let Some((_, Some(sz), _)) = get_meta() else {
+                return false;
+            };
             min.is_none_or(|m| sz >= m) && max.is_none_or(|m| sz <= m)
         }
         Expr::ModifiedRange { min_sec, max_sec } => {
+            let Some((_, _, mtime_sec)) = get_meta() else {
+                return false;
+            };
             if mtime_sec == 0 {
                 return false;
             }

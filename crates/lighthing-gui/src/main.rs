@@ -309,6 +309,7 @@ struct GuiState {
     debounce_pending: bool,
     pending_select_on_done: bool,
     matcher: HighlightMatcher,
+    active_opts: SearchOptions,
     best_run_hit: Option<RunRecord>,
     manual_selection: bool,
     smoke_test: bool,
@@ -491,6 +492,7 @@ fn trigger_query(st: &mut GuiState) {
         pinyin: st.pinyin,
         compute_total_size: false,
     };
+    st.active_opts = opts.clone();
     st.best_run_hit = if st.cfg.run_count_enter_top
         && st.cfg.enable_run_history
         && !raw.trim().is_empty()
@@ -1303,23 +1305,39 @@ fn select_list_row(st: &mut GuiState, row: usize) {
 }
 
 fn find_best_run_count_row(st: &GuiState) -> Option<usize> {
-    let best_path = if st.cfg.run_count_enter_top && st.cfg.enable_run_history {
-        st.best_run_hit.as_ref().map(|b| b.full_path.clone())
-    } else {
-        None
-    };
+    let mut candidates: Vec<String> = Vec::new();
+    if st.cfg.run_count_enter_top && st.cfg.enable_run_history {
+        if !st.active_opts.query.trim().is_empty() {
+            for rec in st
+                .run_history
+                .lock()
+                .unwrap()
+                .matching_records_for_query(&st.active_opts, 16)
+            {
+                candidates.push(rec.full_path);
+            }
+        } else if let Some(b) = &st.best_run_hit {
+            candidates.push(b.full_path.clone());
+        }
+    }
 
-    let target_eid = best_path.as_deref().and_then(|p| {
+    let mut target_eids = Vec::new();
+    if !candidates.is_empty() {
         let eng = st.engine.read().unwrap();
-        eng.find_entry_id_by_path(p)
-    });
+        for p in &candidates {
+            if let Some(eid) = eng.find_entry_id_by_path(p) {
+                target_eids.push(eid);
+                break;
+            }
+        }
+    }
 
     let snap = st.snap.lock().unwrap();
     let visible = snap.result.visible_count();
     if visible == 0 {
         return None;
     }
-    if let Some(eid) = target_eid {
+    if let Some(&eid) = target_eids.first() {
         match &snap.result.backing {
             VirtualBacking::AllById { total, ascending } => {
                 let idx = eid as usize;
@@ -2617,10 +2635,20 @@ fn main() {
     let mut smoke_test = false;
     let mut enable_ipc = true;
     let mut pinyin = cfg.pinyin_search;
+    let mut import_history: Option<Option<PathBuf>> = None;
 
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--import-everything-history" => {
+                let next_p = if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    i += 1;
+                    Some(PathBuf::from(&args[i]))
+                } else {
+                    None
+                };
+                import_history = Some(next_p);
+            }
             "--index" => {
                 i += 1;
                 if i < args.len() {
@@ -2662,6 +2690,30 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(opt_csv) = import_history {
+        attach_parent_console_if_needed();
+        let csv_path = opt_csv.or_else(RunHistory::discover_everything_run_history);
+        let Some(src) = csv_path else {
+            eprintln!("Everything Run History.csv not found.");
+            process::exit(1);
+        };
+        let mut hist = RunHistory::load_default();
+        match hist.import_everything_csv(&src) {
+            Ok(cnt) => {
+                println!(
+                    "IMPORT_OK|imported={cnt}|total={}|wal={}",
+                    hist.len(),
+                    RunHistory::default_wal_path().display()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("Failed to import {}: {e}", src.display());
+                process::exit(1);
+            }
+        }
     }
 
     if smoke_test {
@@ -2900,6 +2952,7 @@ fn main() {
         debounce_pending: false,
         pending_select_on_done: false,
         matcher: HighlightMatcher::default(),
+        active_opts: SearchOptions::default(),
         best_run_hit: None,
         manual_selection: false,
         smoke_test,

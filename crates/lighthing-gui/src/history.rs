@@ -1,10 +1,10 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hashbrown::HashMap;
-use lighthing_core::{matches_path_query, SearchOptions};
+use lighthing_core::{matches_path_query_lazy, SearchOptions};
 
 use crate::config::AppConfig;
 
@@ -37,6 +37,74 @@ fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn parse_csv_row_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::with_capacity(4);
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if ch == ',' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+#[inline]
+fn filetime_or_unix_to_unix(raw_ts: u64) -> u64 {
+    // Windows FILETIME: 100-ns intervals since 1601-01-01; Unix epoch delta = 11_644_473_600 s.
+    const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    if raw_ts >= FILETIME_UNIX_EPOCH_TICKS {
+        (raw_ts - FILETIME_UNIX_EPOCH_TICKS) / 10_000_000
+    } else {
+        raw_ts
+    }
+}
+
+pub fn parse_everything_csv_line(line: &str) -> Option<RunRecord> {
+    let trimmed = line.trim_start_matches('\u{feff}').trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fields = parse_csv_row_fields(trimmed);
+    if fields.len() < 2 {
+        return None;
+    }
+    let path = fields[0].trim();
+    if path.is_empty() || path.eq_ignore_ascii_case("Filename") {
+        return None;
+    }
+    let run_count: u32 = fields[1].trim().parse().ok()?;
+    if run_count == 0 {
+        return None;
+    }
+    let raw_date: u64 = fields
+        .get(2)
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    Some(RunRecord {
+        full_path: path.to_string(),
+        run_count,
+        last_run_unix: filetime_or_unix_to_unix(raw_date),
+    })
 }
 
 fn norm_key(path: &str) -> String {
@@ -177,26 +245,94 @@ impl RunHistory {
     }
 
     pub fn best_match_for_query(&self, opts: &SearchOptions) -> Option<RunRecord> {
-        if self.entries.is_empty() {
-            return None;
+        self.matching_records_for_query(opts, 1).into_iter().next()
+    }
+
+    pub fn matching_records_for_query(&self, opts: &SearchOptions, max_n: usize) -> Vec<RunRecord> {
+        if self.entries.is_empty() || max_n == 0 {
+            return Vec::new();
         }
         let candidates = self.sorted_entries("");
+        let mut out = Vec::new();
         for rec in candidates {
-            let Ok(meta) = fs::metadata(&rec.full_path) else {
-                continue;
-            };
-            let is_dir = meta.is_dir();
-            let size = if is_dir { None } else { Some(meta.len()) };
-            let mtime_sec = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
-            if matches_path_query(opts, &rec.full_path, is_dir, size, mtime_sec) {
-                return Some(rec);
+            let mut meta_checked = false;
+            let mut path_exists = false;
+            let matched = matches_path_query_lazy(opts, &rec.full_path, || {
+                meta_checked = true;
+                let Ok(meta) = fs::metadata(&rec.full_path) else {
+                    path_exists = false;
+                    return None;
+                };
+                path_exists = true;
+                let is_dir = meta.is_dir();
+                let size = if is_dir { None } else { Some(meta.len()) };
+                let mtime_sec = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+                Some((is_dir, size, mtime_sec))
+            });
+            if matched {
+                if !meta_checked {
+                    path_exists = fs::metadata(&rec.full_path).is_ok();
+                }
+                if path_exists {
+                    out.push(rec);
+                    if out.len() >= max_n {
+                        break;
+                    }
+                }
             }
         }
-        None
+        out
+    }
+
+    pub fn import_everything_csv(&mut self, csv_path: &Path) -> io::Result<usize> {
+        let content = fs::read_to_string(csv_path)?;
+        let mut imported = 0usize;
+        for line in content.lines() {
+            let Some(rec) = parse_everything_csv_line(line) else {
+                continue;
+            };
+            let k = norm_key(&rec.full_path);
+            match self.entries.get_mut(&k) {
+                Some(existing) => {
+                    if rec.run_count > existing.run_count {
+                        existing.run_count = rec.run_count;
+                    }
+                    if rec.last_run_unix > existing.last_run_unix {
+                        existing.last_run_unix = rec.last_run_unix;
+                    }
+                    existing.full_path = rec.full_path;
+                }
+                None => {
+                    self.entries.insert(k, rec);
+                }
+            }
+            imported += 1;
+        }
+        if imported > 0 {
+            self.dirty_ops = 0;
+            self.compact();
+        }
+        Ok(imported)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn discover_everything_run_history() -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let dir = PathBuf::from(appdata).join("Everything");
+            candidates.push(dir.join("Run History-1.5a.csv"));
+            candidates.push(dir.join("Run History.csv"));
+        }
+        candidates.push(PathBuf::from(r"E:\Program Files\Everything\Run History.csv"));
+        candidates.push(PathBuf::from(r"C:\Program Files\Everything\Run History.csv"));
+        candidates.into_iter().find(|p| p.is_file())
     }
 
     pub fn compact(&self) {
@@ -277,6 +413,37 @@ mod tests {
 
         loaded.remove(&f2.to_string_lossy());
         assert_eq!(loaded.count_of(&f2.to_string_lossy()), 0);
+
+        // Test Everything Run History CSV import (BOM, quoted comma, FILETIME, idempotent merge, Pinyin match)
+        let f_cn = dir.join("中文设计文档,v2.pdf");
+        fs::write(&f_cn, b"cn").unwrap();
+        let csv_path = dir.join("Run History.csv");
+        let csv_body = format!(
+            "\u{feff}Filename,Run Count,Last Run Date\n\"{}\",7,134403453569552912\n{},3,134403295879553371\n",
+            f_cn.to_string_lossy(),
+            f1.to_string_lossy()
+        );
+        fs::write(&csv_path, csv_body).unwrap();
+        let n_imp = loaded.import_everything_csv(&csv_path).unwrap();
+        assert_eq!(n_imp, 2);
+        assert_eq!(loaded.count_of(&f_cn.to_string_lossy()), 7);
+        assert_eq!(loaded.count_of(&f1.to_string_lossy()), 3);
+
+        // Idempotent second import retains max count
+        loaded.record_run(&f_cn.to_string_lossy());
+        assert_eq!(loaded.count_of(&f_cn.to_string_lossy()), 8);
+        assert_eq!(loaded.import_everything_csv(&csv_path).unwrap(), 2);
+        assert_eq!(loaded.count_of(&f_cn.to_string_lossy()), 8);
+
+        let py_best = loaded
+            .best_match_for_query(&SearchOptions {
+                query: "sjwd".into(),
+                pinyin: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(py_best.full_path, f_cn.to_string_lossy());
+
         loaded.clear();
         assert!(loaded.sorted_entries("").is_empty());
 
