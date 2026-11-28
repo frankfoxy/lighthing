@@ -634,6 +634,22 @@ pub fn as_single_ext_query(c: &CompiledExpr) -> Option<&[u16]> {
     }
 }
 
+/// Returns `true` if evaluating `c` requires reading raw entry filename bytes
+/// (so Zstd block decompression is needed even when no text trigram prunes blocks).
+pub fn expr_needs_name_bytes(c: &CompiledExpr) -> bool {
+    match c {
+        CompiledExpr::All => false,
+        CompiledExpr::And(parts) | CompiledExpr::Or(parts) => {
+            parts.iter().any(expr_needs_name_bytes)
+        }
+        CompiledExpr::Not(inner) => expr_needs_name_bytes(inner),
+        CompiledExpr::Pred(pred) => matches!(
+            pred,
+            CompiledPred::Text { .. } | CompiledPred::Regex { .. } | CompiledPred::PathExact { .. }
+        ),
+    }
+}
+
 pub fn build_trigram_plan(c: &CompiledExpr) -> TrigramPlan {
     match c {
         CompiledExpr::All | CompiledExpr::Not(_) => TrigramPlan::FullScan,

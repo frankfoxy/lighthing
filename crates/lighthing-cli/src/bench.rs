@@ -31,6 +31,8 @@ fn bench_cases() -> Vec<BenchCase> {
         BenchCase { label: "ext:pdf size:>10mb", query: "ext:pdf size:>10mb", sort: SortKey::Name, ascending: true },
         BenchCase { label: "ALL [Size DESC]", query: "", sort: SortKey::Size, ascending: false },
         BenchCase { label: "ALL [Mod DESC]", query: "", sort: SortKey::Modified, ascending: false },
+        BenchCase { label: "ALL [Path ASC]", query: "", sort: SortKey::Path, ascending: true },
+        BenchCase { label: "folder: [Size DESC]", query: "folder:", sort: SortKey::Size, ascending: false },
     ]
 }
 

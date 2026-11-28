@@ -7,6 +7,7 @@ mod tray;
 use std::path::PathBuf;
 use std::process;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -77,6 +78,7 @@ const ID_STATUS: usize = 108;
 
 const TIMER_DEBOUNCE: usize = 1;
 const WM_QUERY_DONE: u32 = WM_APP + 1;
+const FAST_PREVIEW_CAP: usize = 128;
 const VIRTUAL_ID_CAP: usize = 250_000;
 
 const LVM_GETNEXTITEM: u32 = 0x100C;
@@ -84,6 +86,10 @@ const LVM_SETITEMSTATE: u32 = 0x102B;
 const LVNI_SELECTED: usize = 0x0002;
 const LVIS_FOCUSED: u32 = 0x0001;
 const LVIS_SELECTED: u32 = 0x0002;
+const LVSICF_NOINVALIDATEALL: usize = 0x0001;
+const LVSICF_NOSCROLL: usize = 0x0002;
+const STAGE_RESET: LPARAM = 0;
+const STAGE_EXPAND: LPARAM = 1;
 const BST_CHECKED: usize = 1;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -98,6 +104,7 @@ const CTX_DELETE: u32 = 7;
 static mut ORIG_EDIT_PROC: WNDPROC = None;
 
 struct QueryReq {
+    gen: u64,
     mode: StorageMode,
     opts: SearchOptions,
 }
@@ -109,6 +116,9 @@ struct VirtualSnapshot {
     disp_buf: Vec<u16>,
     mode_label: &'static str,
     total_items: usize,
+    first_paint_ms: f64,
+    is_refining: bool,
+    gen: u64,
 }
 
 impl VirtualSnapshot {
@@ -127,6 +137,9 @@ impl VirtualSnapshot {
             disp_buf: Vec::with_capacity(512),
             mode_label: "Hybrid: SSD-mmap",
             total_items: 0,
+            first_paint_ms: 0.0,
+            is_refining: false,
+            gen: 0,
         }
     }
 
@@ -164,6 +177,9 @@ struct GuiState {
     font: HFONT,
     dark: bool,
     req_tx: Sender<QueryReq>,
+    req_gen: Arc<AtomicU64>,
+    current_gen: u64,
+    initial_query: String,
     mode: StorageMode,
     sort: SortKey,
     ascending: bool,
@@ -244,12 +260,15 @@ fn composed_query(st: &GuiState) -> String {
     }
 }
 
-fn trigger_query(st: &GuiState) {
+fn trigger_query(st: &mut GuiState) {
     let match_case = unsafe { SendMessageW(st.hwnd_chk_case, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
     let match_path = unsafe { SendMessageW(st.hwnd_chk_path, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
     let regex = unsafe { SendMessageW(st.hwnd_chk_regex, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
     let q = composed_query(st);
+    let gen = st.req_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    st.current_gen = gen;
     let _ = st.req_tx.send(QueryReq {
+        gen,
         mode: st.mode,
         opts: SearchOptions {
             query: q,
@@ -316,13 +335,37 @@ fn update_status_bar(st: &GuiState) {
 
     let snap = st.snap.lock().unwrap();
     let mem = ProcessMem::current();
+    let hit_summary = if snap.is_refining {
+        format!(
+            "Hits: {} (top {}, sorting...)  |  First: {:.2} ms",
+            snap.result.total_hits,
+            snap.result.visible_count(),
+            snap.first_paint_ms
+        )
+    } else if snap.result.visible_count() > FAST_PREVIEW_CAP
+        && snap.first_paint_ms > 0.0
+        && matches!(snap.result.backing, VirtualBacking::HitIds(_))
+    {
+        format!(
+            "Hits: {} (view {})  |  First: {:.2} ms / Full: {:.2} ms",
+            snap.result.total_hits,
+            snap.result.visible_count(),
+            snap.first_paint_ms,
+            snap.result.elapsed_ms
+        )
+    } else {
+        format!(
+            "Hits: {} (view {})  |  Query: {:.2} ms",
+            snap.result.total_hits,
+            snap.result.visible_count(),
+            snap.result.elapsed_ms
+        )
+    };
     let text = format!(
-        "{}  |  Total: {}  |  Hits: {} (view {})  |  Query: {:.2} ms  |  Blocks: {}/{}  |  RAM: {:.1} MiB (WS {:.1}){}",
+        "{}  |  Total: {}  |  {}  |  Blocks: {}/{}  |  RAM: {:.1} MiB (WS {:.1}){}",
         snap.mode_label,
         snap.total_items,
-        snap.result.total_hits,
-        snap.result.visible_count(),
-        snap.result.elapsed_ms,
+        hit_summary,
         snap.result.blocks_scanned,
         snap.result.blocks_total,
         mem.private_mib(),
@@ -530,7 +573,7 @@ unsafe extern "system" fn wnd_proc(
             st.hwnd_edit = CreateWindowExW(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
-                wide("").as_ptr(),
+                wide(&st.initial_query).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
                 0,
                 0,
@@ -659,7 +702,13 @@ unsafe extern "system" fn wnd_proc(
                 col.pszText = wt.as_mut_ptr();
                 SendMessageW(st.hwnd_list, LVM_INSERTCOLUMNW, idx, &col as *const _ as LPARAM);
             }
-            set_header_sort_arrow(st.hwnd_list, 0, true);
+            let init_col = match st.sort {
+                SortKey::Name => 0,
+                SortKey::Path => 1,
+                SortKey::Size => 2,
+                SortKey::Modified => 3,
+            };
+            set_header_sort_arrow(st.hwnd_list, init_col, st.ascending);
 
             st.hwnd_status = CreateWindowExW(
                 0,
@@ -722,7 +771,7 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if !ptr.is_null() && wparam == TIMER_DEBOUNCE {
                 KillTimer(hwnd, TIMER_DEBOUNCE);
-                trigger_query(&*ptr);
+                trigger_query(&mut *ptr);
             }
             0
         }
@@ -866,26 +915,32 @@ unsafe extern "system" fn wnd_proc(
         WM_QUERY_DONE => {
             if !ptr.is_null() {
                 let st = &*ptr;
-                let show_n = {
+                if (wparam as u64) != st.current_gen {
+                    return 0;
+                }
+                let (show_n, is_refining) = {
                     let snap = st.snap.lock().unwrap();
-                    snap.result.visible_count()
+                    (snap.result.visible_count(), snap.is_refining)
                 };
-                SendMessageW(
-                    st.hwnd_list,
-                    LVM_SETITEMCOUNT,
-                    show_n,
-                    0,
-                );
+                let flags = if lparam == STAGE_EXPAND {
+                    (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM
+                } else {
+                    0
+                };
+                SendMessageW(st.hwnd_list, LVM_SETITEMCOUNT, show_n, flags);
                 update_status_bar(st);
-                if st.smoke_test {
+                if st.smoke_test && !is_refining {
                     let snap = st.snap.lock().unwrap();
                     let mem = ProcessMem::current();
                     println!(
-                        "GUI_SMOKE_OK|{}|total={}|hits={}|view={}|query_ms={:.2}|priv_mib={:.1}|ws_mib={:.1}",
+                        "GUI_SMOKE_OK|{}|sort={:?}|asc={}|total={}|hits={}|view={}|first_ms={:.2}|full_ms={:.2}|priv_mib={:.1}|ws_mib={:.1}",
                         snap.mode_label,
+                        st.sort,
+                        st.ascending,
                         snap.total_items,
                         snap.result.total_hits,
                         show_n,
+                        snap.first_paint_ms,
                         snap.result.elapsed_ms,
                         mem.private_mib(),
                         mem.working_set_mib(),
@@ -982,6 +1037,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut explicit_index: Option<PathBuf> = None;
     let mut mode = StorageMode::SsdMmap;
+    let mut sort = SortKey::Name;
+    let mut ascending = true;
+    let mut initial_query = String::new();
     let mut smoke_test = false;
     let mut enable_ipc = true;
 
@@ -998,6 +1056,24 @@ fn main() {
                 i += 1;
                 if i < args.len() && args[i] == "memory" {
                     mode = StorageMode::InMemory;
+                }
+            }
+            "--sort" => {
+                i += 1;
+                if i < args.len() {
+                    sort = match args[i].to_ascii_lowercase().as_str() {
+                        "path" => SortKey::Path,
+                        "size" => SortKey::Size,
+                        "modified" | "dm" => SortKey::Modified,
+                        _ => SortKey::Name,
+                    };
+                }
+            }
+            "--desc" => ascending = false,
+            "--query" => {
+                i += 1;
+                if i < args.len() {
+                    initial_query = args[i].clone();
                 }
             }
             "--smoke-test" => smoke_test = true,
@@ -1100,6 +1176,8 @@ fn main() {
     }
 
     let (req_tx, req_rx) = mpsc::channel::<QueryReq>();
+    let req_gen = Arc::new(AtomicU64::new(0));
+    let req_gen_bg = Arc::clone(&req_gen);
     let snap = Arc::new(Mutex::new(VirtualSnapshot::new(Arc::clone(&shared_engine))));
     let snap_bg = Arc::clone(&snap);
     let eng_bg = Arc::clone(&shared_engine);
@@ -1111,6 +1189,9 @@ fn main() {
             while let Ok(newer) = req_rx.try_recv() {
                 req = newer;
             }
+            if req.gen != req_gen_bg.load(Ordering::Acquire) {
+                continue;
+            }
             {
                 let mut eng = eng_bg.write().unwrap();
                 if eng.mode() != req.mode {
@@ -1120,25 +1201,70 @@ fn main() {
                     }
                 }
             }
-            let (result, mode_label, total_items) = {
+
+            // Stage 1: Instant Top-128 preview first paint
+            let (res1, mode_label, total_items) = {
                 let eng = eng_bg.read().unwrap();
                 (
-                    eng.search_virtual(&req.opts, VIRTUAL_ID_CAP, None),
+                    eng.search_virtual(&req.opts, FAST_PREVIEW_CAP, None),
                     eng.mode().label(),
                     eng.total_entries(),
                 )
             };
+            if req.gen != req_gen_bg.load(Ordering::Acquire) {
+                continue;
+            }
+            let first_ms = res1.elapsed_ms;
+            let needs_stage2 = res1.total_hits > FAST_PREVIEW_CAP
+                && matches!(res1.backing, VirtualBacking::HitIds(_))
+                && res1.visible_count() == FAST_PREVIEW_CAP;
             {
                 let mut s = snap_bg.lock().unwrap();
-                s.result = result;
+                s.result = res1;
                 s.mode_label = mode_label;
                 s.total_items = total_items;
+                s.first_paint_ms = first_ms;
+                s.is_refining = needs_stage2;
+                s.gen = req.gen;
                 s.clear_cache();
             }
             let hwnd_val = *hwnd_bg.lock().unwrap();
             if hwnd_val != 0 {
                 unsafe {
-                    PostMessageW(hwnd_val as HWND, WM_QUERY_DONE, 0, 0);
+                    PostMessageW(hwnd_val as HWND, WM_QUERY_DONE, req.gen as WPARAM, STAGE_RESET);
+                }
+            }
+
+            // Stage 2: Expand to 250k virtual backing in background if not superseded
+            if needs_stage2 {
+                if req.gen != req_gen_bg.load(Ordering::Acquire) {
+                    continue;
+                }
+                let res2 = {
+                    let eng = eng_bg.read().unwrap();
+                    eng.search_virtual(&req.opts, VIRTUAL_ID_CAP, None)
+                };
+                if req.gen != req_gen_bg.load(Ordering::Acquire) {
+                    continue;
+                }
+                {
+                    let mut s = snap_bg.lock().unwrap();
+                    s.result = res2;
+                    s.first_paint_ms = first_ms;
+                    s.is_refining = false;
+                    s.gen = req.gen;
+                    s.clear_cache();
+                }
+                let hwnd_val2 = *hwnd_bg.lock().unwrap();
+                if hwnd_val2 != 0 {
+                    unsafe {
+                        PostMessageW(
+                            hwnd_val2 as HWND,
+                            WM_QUERY_DONE,
+                            req.gen as WPARAM,
+                            STAGE_EXPAND,
+                        );
+                    }
                 }
             }
         }
@@ -1157,9 +1283,12 @@ fn main() {
         font: null_mut(),
         dark: is_system_dark_mode(),
         req_tx,
+        req_gen,
+        current_gen: 0,
+        initial_query,
         mode,
-        sort: SortKey::Name,
-        ascending: true,
+        sort,
+        ascending,
         smoke_test,
         tray: None,
         icons: None,
@@ -1219,7 +1348,7 @@ fn main() {
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
         }
-        trigger_query(&state);
+        trigger_query(&mut state);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
