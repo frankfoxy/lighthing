@@ -51,8 +51,30 @@ Applying **17,000 live USN-equivalent operations** (10,000 creates + 5,000 renam
 - Extra RAM: **3.19 MiB** (including 1.78 MiB base tombstone bitset)
 - `fpga` query latency: **5.00 ms** with overlay vs **7.70 ms** baseline
 
-## 5. Native Win32 GUI Smoke Check (5,000 Virtual Rows, `folders_first: true`)
+## 5. Native Win32 GUI & Binary Footprint (Milestone 1 + Milestone 2, 14.96M Entries)
 
-- `SSD-Trigram-Zstd`: **39.21 ms** initial query, **7.3 MiB** Private RAM, **25.1 MiB** WS
-- `InRam-Zstd`: **39.44 ms** initial query, **310.4 MiB** Private RAM, **332.1 MiB** WS
-- `InRam-SoA`: **4.54 ms** initial query, **555.6 MiB** Private RAM, **576.7 MiB** WS
+Release binaries built with `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`:
+- `lighthing-cli.exe`: **2.72 MiB** (2,847,744 B)
+- `lighthing-gui.exe`: **1.97 MiB** (2,062,336 B)
+- Unified `.lthg` index (14,959,189 entries): **337.05 MiB** (353,427,456 B)
+
+### HybridEngine Isolated Benchmark (14,959,189 Entries)
+
+| Mode | Load (ms) | Idle / Post Private RAM (MiB) | WS (MiB) | `kernel32` (ms) | `fpga` (ms) | `ext:pdf` (ms) | `nomatch` (ms) | `ALL [Size DESC]` (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `SsdDirectCold` | 1.21 | 3.88 / 7.89 | 181.01 | 4.99 | 31.74 | 36.36 | 0.27 | 49.52 |
+| `SsdMmap` | 1.22 | 3.87 / 9.33 | 294.10 | 1.41 | 2.13 | 2.61 | 0.00 | 15.46 |
+| `InMemory` | 119.61 | 339.04 / 344.61 | 682.84 | 1.28 | 1.85 | 3.02 | 0.00 | 14.38 |
+
+### Named Pipe IPC Round-Trip Latency (`SsdMmap`, limit = 50)
+
+- `kernel32`: **3.20 ms** median RTT (P95 4.05 ms)
+- `fpga`: **2.21 ms** median RTT (P95 2.28 ms)
+- `ext:pdf`: **2.66 ms** median RTT (P95 2.83 ms)
+- `attbench_nomatch_47c094ab`: **0.09 ms** median RTT (P95 0.13 ms)
+
+### Native Win32 GUI Smoke Check (PerMonitorV2 DPI + Virtual ListView, 250,000 View Rows)
+
+- `Hybrid: SSD-mmap`: **15.94 ms** initial query, **8.5 MiB** Private RAM, **45.0 MiB** WS
+- `Hybrid: In-Memory`: **9.21 ms** initial query, **343.7 MiB** Private RAM, **692.7 MiB** WS
+

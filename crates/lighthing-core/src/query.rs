@@ -1,20 +1,34 @@
-use crate::format::{contains_ascii_ci, pack_trigram, DirTable, ExtTable, FLAG_IS_DIR, FLAG_NON_ASCII, PARENT_MASK};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::format::{
+    contains_ascii_ci, pack_trigram, DirTable, ExtTable, FLAG_IS_DIR, FLAG_NON_ASCII, PARENT_MASK,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SortKey {
+    #[default]
     Name,
     Path,
     Size,
     Modified,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SearchOptions {
     pub query: String,
     pub limit: usize,
+    pub offset: usize,
     pub sort: SortKey,
     pub ascending: bool,
     pub folders_first: bool,
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub match_path: bool,
+    pub regex: bool,
+    pub compute_total_size: bool,
 }
 
 impl Default for SearchOptions {
@@ -22,9 +36,15 @@ impl Default for SearchOptions {
         Self {
             query: String::new(),
             limit: 50,
+            offset: 0,
             sort: SortKey::Name,
             ascending: true,
             folders_first: false,
+            match_case: false,
+            whole_word: false,
+            match_path: false,
+            regex: false,
+            compute_total_size: false,
         }
     }
 }
@@ -35,8 +55,20 @@ pub enum Expr {
     And(Vec<Expr>),
     Or(Vec<Expr>),
     Not(Box<Expr>),
-    Text { lower: String, is_ascii: bool },
-    PathText { lower: String },
+    Text {
+        raw: String,
+        lower: String,
+        is_ascii: bool,
+    },
+    PathText {
+        raw: String,
+        lower: String,
+    },
+    Regex {
+        pattern: String,
+        match_case: bool,
+        match_path: bool,
+    },
     Ext(Vec<String>),
     FileOnly,
     FolderOnly,
@@ -47,8 +79,24 @@ pub enum Expr {
 
 #[derive(Clone, Debug)]
 pub enum CompiledPred {
-    Text { lower: String, is_ascii: bool },
+    Text {
+        raw: String,
+        lower: String,
+        is_ascii: bool,
+        match_case: bool,
+        whole_word: bool,
+        match_path: bool,
+        dir_bitset: Option<Vec<u64>>,
+    },
     PathMask { bitset: Vec<u64> },
+    PathExact {
+        needle: String,
+        match_case: bool,
+    },
+    Regex {
+        re: Regex,
+        match_path: bool,
+    },
     ExtIds { ids: Vec<u16> },
     FileOnly,
     FolderOnly,
@@ -155,6 +203,21 @@ pub fn parse_query(input: &str) -> Expr {
     parse_or(&tokens, &mut pos)
 }
 
+pub fn parse_query_with_opts(input: &str, opts: &SearchOptions) -> Expr {
+    if opts.regex {
+        let q = input.trim();
+        if q.is_empty() {
+            return Expr::All;
+        }
+        return Expr::Regex {
+            pattern: q.to_string(),
+            match_case: opts.match_case,
+            match_path: opts.match_path,
+        };
+    }
+    parse_query(input)
+}
+
 fn parse_or(tokens: &[Token], pos: &mut usize) -> Expr {
     let mut branches = vec![parse_and(tokens, pos)];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
@@ -212,7 +275,11 @@ fn parse_atom(tokens: &[Token], pos: &mut usize) -> Expr {
             *pos += 1;
             let lower = s.to_lowercase();
             let is_ascii = lower.is_ascii();
-            Expr::Text { lower, is_ascii }
+            Expr::Text {
+                raw: s.clone(),
+                lower,
+                is_ascii,
+            }
         }
         Token::Word(w) => {
             *pos += 1;
@@ -241,12 +308,14 @@ fn parse_word(w: &str) -> Expr {
             .collect();
         return if exts.is_empty() { Expr::Never } else { Expr::Ext(exts) };
     }
-    if let Some(rest) = wl.strip_prefix("path:") {
-        return if rest.is_empty() {
+    if let Some(rest_l) = wl.strip_prefix("path:") {
+        let raw_rest = &w[5..];
+        return if rest_l.is_empty() {
             Expr::All
         } else {
             Expr::PathText {
-                lower: rest.to_string(),
+                raw: raw_rest.to_string(),
+                lower: rest_l.to_string(),
             }
         };
     }
@@ -256,12 +325,29 @@ fn parse_word(w: &str) -> Expr {
     if let Some(rest) = wl.strip_prefix("dm:") {
         return parse_dm_expr(rest);
     }
+    if wl.starts_with("regex:") {
+        let pat = &w[6..];
+        return if pat.is_empty() {
+            Expr::All
+        } else {
+            Expr::Regex {
+                pattern: pat.to_string(),
+                match_case: false,
+                match_path: false,
+            }
+        };
+    }
     if wl.contains('\\') || wl.contains('/') {
-        let normalized = wl.replace('/', "\\");
-        return Expr::PathText { lower: normalized };
+        let normalized_l = wl.replace('/', "\\");
+        let normalized_r = w.replace('/', "\\");
+        return Expr::PathText {
+            raw: normalized_r,
+            lower: normalized_l,
+        };
     }
     let is_ascii = wl.is_ascii();
     Expr::Text {
+        raw: w.to_string(),
         lower: wl,
         is_ascii,
     }
@@ -414,32 +500,94 @@ fn parse_dm_expr(rest: &str) -> Expr {
     }
 }
 
-pub fn expr_needs_path(e: &Expr) -> bool {
+pub fn expr_needs_dir_table(e: &Expr, opts: &SearchOptions) -> bool {
     match e {
         Expr::PathText { .. } => true,
-        Expr::And(v) | Expr::Or(v) => v.iter().any(expr_needs_path),
-        Expr::Not(x) => expr_needs_path(x),
+        Expr::Text { .. } => opts.match_path,
+        Expr::Regex { match_path, .. } => *match_path || opts.match_path,
+        Expr::And(v) | Expr::Or(v) => v.iter().any(|x| expr_needs_dir_table(x, opts)),
+        Expr::Not(x) => expr_needs_dir_table(x, opts),
         _ => false,
     }
 }
 
 pub fn compile_expr(expr: &Expr, dirs: &DirTable, exts: &ExtTable) -> CompiledExpr {
+    compile_expr_with_opts(expr, dirs, exts, &SearchOptions::default())
+}
+
+pub fn compile_expr_with_opts(
+    expr: &Expr,
+    dirs: &DirTable,
+    exts: &ExtTable,
+    opts: &SearchOptions,
+) -> CompiledExpr {
     match expr {
         Expr::All => CompiledExpr::All,
-        Expr::And(parts) => {
-            CompiledExpr::And(parts.iter().map(|p| compile_expr(p, dirs, exts)).collect())
+        Expr::And(parts) => CompiledExpr::And(
+            parts
+                .iter()
+                .map(|p| compile_expr_with_opts(p, dirs, exts, opts))
+                .collect(),
+        ),
+        Expr::Or(parts) => CompiledExpr::Or(
+            parts
+                .iter()
+                .map(|p| compile_expr_with_opts(p, dirs, exts, opts))
+                .collect(),
+        ),
+        Expr::Not(inner) => {
+            CompiledExpr::Not(Box::new(compile_expr_with_opts(inner, dirs, exts, opts)))
         }
-        Expr::Or(parts) => {
-            CompiledExpr::Or(parts.iter().map(|p| compile_expr(p, dirs, exts)).collect())
+        Expr::Text {
+            raw,
+            lower,
+            is_ascii,
+        } => {
+            let dir_bitset = if opts.match_path && !opts.match_case && !opts.whole_word {
+                Some(dirs.build_path_match_bitset(lower))
+            } else {
+                None
+            };
+            CompiledExpr::Pred(CompiledPred::Text {
+                raw: raw.clone(),
+                lower: lower.clone(),
+                is_ascii: *is_ascii,
+                match_case: opts.match_case,
+                whole_word: opts.whole_word,
+                match_path: opts.match_path,
+                dir_bitset,
+            })
         }
-        Expr::Not(inner) => CompiledExpr::Not(Box::new(compile_expr(inner, dirs, exts))),
-        Expr::Text { lower, is_ascii } => CompiledExpr::Pred(CompiledPred::Text {
-            lower: lower.clone(),
-            is_ascii: *is_ascii,
-        }),
-        Expr::PathText { lower } => CompiledExpr::Pred(CompiledPred::PathMask {
-            bitset: dirs.build_path_match_bitset(lower),
-        }),
+        Expr::PathText { raw, lower } => {
+            if !opts.match_case && !lower.contains('\\') {
+                CompiledExpr::Pred(CompiledPred::PathMask {
+                    bitset: dirs.build_path_match_bitset(lower),
+                })
+            } else {
+                CompiledExpr::Pred(CompiledPred::PathExact {
+                    needle: if opts.match_case {
+                        raw.clone()
+                    } else {
+                        lower.clone()
+                    },
+                    match_case: opts.match_case,
+                })
+            }
+        }
+        Expr::Regex {
+            pattern,
+            match_case,
+            match_path,
+        } => {
+            let case = *match_case || opts.match_case;
+            match RegexBuilder::new(pattern).case_insensitive(!case).build() {
+                Ok(re) => CompiledExpr::Pred(CompiledPred::Regex {
+                    re,
+                    match_path: *match_path || opts.match_path,
+                }),
+                Err(_) => CompiledExpr::Pred(CompiledPred::Never),
+            }
+        }
         Expr::Ext(raw_exts) => {
             let mut ids = Vec::new();
             for e in raw_exts {
@@ -467,9 +615,14 @@ pub fn compile_expr(expr: &Expr, dirs: &DirTable, exts: &ExtTable) -> CompiledEx
 
 pub fn as_single_text_query(c: &CompiledExpr) -> Option<(&str, bool)> {
     match c {
-        CompiledExpr::Pred(CompiledPred::Text { lower, is_ascii }) => {
-            Some((lower.as_str(), *is_ascii))
-        }
+        CompiledExpr::Pred(CompiledPred::Text {
+            lower,
+            is_ascii,
+            match_case: false,
+            whole_word: false,
+            match_path: false,
+            ..
+        }) => Some((lower.as_str(), *is_ascii)),
         _ => None,
     }
 }
@@ -493,7 +646,12 @@ pub fn build_trigram_plan(c: &CompiledExpr) -> TrigramPlan {
                     TrigramPlan::ExtIds(ids.clone())
                 }
             }
-            CompiledPred::Text { lower, is_ascii } => {
+            CompiledPred::Text {
+                lower,
+                is_ascii,
+                match_path: false,
+                ..
+            } => {
                 let bytes = lower.as_bytes();
                 if bytes.len() < 3 {
                     TrigramPlan::FullScan
@@ -650,6 +808,37 @@ pub fn scan_block_substr(
 }
 
 #[inline]
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn contains_whole_word(haystack: &[u8], needle: &[u8], match_case: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=haystack.len() - needle.len() {
+        let eq = if match_case {
+            &haystack[i..i + needle.len()] == needle
+        } else {
+            haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        };
+        if eq {
+            let left_ok = i == 0 || !is_word_byte(haystack[i - 1]);
+            let right_ok =
+                i + needle.len() == haystack.len() || !is_word_byte(haystack[i + needle.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
 pub fn eval_entry(
     expr: &CompiledExpr,
     name: &[u8],
@@ -658,17 +847,63 @@ pub fn eval_entry(
     size_val: Option<u64>,
     mtime_sec: u32,
 ) -> bool {
+    eval_entry_with_dir(
+        expr,
+        name,
+        parent_and_flags,
+        ext_id,
+        size_val,
+        mtime_sec,
+        &mut |_, out| out.clear(),
+    )
+}
+
+#[inline]
+pub fn eval_entry_with_dir<F>(
+    expr: &CompiledExpr,
+    name: &[u8],
+    parent_and_flags: u32,
+    ext_id: u16,
+    size_val: Option<u64>,
+    mtime_sec: u32,
+    dir_lookup: &mut F,
+) -> bool
+where
+    F: FnMut(u32, &mut String),
+{
     match expr {
         CompiledExpr::All => true,
-        CompiledExpr::Not(inner) => {
-            !eval_entry(inner, name, parent_and_flags, ext_id, size_val, mtime_sec)
-        }
-        CompiledExpr::And(parts) => parts
-            .iter()
-            .all(|p| eval_entry(p, name, parent_and_flags, ext_id, size_val, mtime_sec)),
-        CompiledExpr::Or(parts) => parts
-            .iter()
-            .any(|p| eval_entry(p, name, parent_and_flags, ext_id, size_val, mtime_sec)),
+        CompiledExpr::Not(inner) => !eval_entry_with_dir(
+            inner,
+            name,
+            parent_and_flags,
+            ext_id,
+            size_val,
+            mtime_sec,
+            dir_lookup,
+        ),
+        CompiledExpr::And(parts) => parts.iter().all(|p| {
+            eval_entry_with_dir(
+                p,
+                name,
+                parent_and_flags,
+                ext_id,
+                size_val,
+                mtime_sec,
+                dir_lookup,
+            )
+        }),
+        CompiledExpr::Or(parts) => parts.iter().any(|p| {
+            eval_entry_with_dir(
+                p,
+                name,
+                parent_and_flags,
+                ext_id,
+                size_val,
+                mtime_sec,
+                dir_lookup,
+            )
+        }),
         CompiledExpr::Pred(pred) => match pred {
             CompiledPred::Never => false,
             CompiledPred::FileOnly => (parent_and_flags & FLAG_IS_DIR) == 0,
@@ -678,6 +913,39 @@ pub fn eval_entry(
                 let p = (parent_and_flags & PARENT_MASK) as usize;
                 let w = p >> 6;
                 w < bitset.len() && ((bitset[w] >> (p & 63)) & 1) != 0
+            }
+            CompiledPred::PathExact { needle, match_case } => {
+                let pid = parent_and_flags & PARENT_MASK;
+                let mut full = String::with_capacity(260);
+                if pid != PARENT_MASK {
+                    dir_lookup(pid, &mut full);
+                }
+                if !full.is_empty() {
+                    full.push('\\');
+                }
+                full.push_str(&String::from_utf8_lossy(name));
+                if *match_case {
+                    full.contains(needle.as_str())
+                } else {
+                    full.to_lowercase().contains(needle.as_str())
+                }
+            }
+            CompiledPred::Regex { re, match_path } => {
+                if *match_path {
+                    let pid = parent_and_flags & PARENT_MASK;
+                    let mut full = String::with_capacity(260);
+                    if pid != PARENT_MASK {
+                        dir_lookup(pid, &mut full);
+                    }
+                    if !full.is_empty() {
+                        full.push('\\');
+                    }
+                    full.push_str(&String::from_utf8_lossy(name));
+                    re.is_match(&full)
+                } else {
+                    let s = String::from_utf8_lossy(name);
+                    re.is_match(&s)
+                }
             }
             CompiledPred::SizeRange { min, max } => {
                 let Some(sz) = size_val else { return false };
@@ -689,8 +957,63 @@ pub fn eval_entry(
                 }
                 min_sec.is_none_or(|m| mtime_sec >= m) && max_sec.is_none_or(|m| mtime_sec <= m)
             }
-            CompiledPred::Text { lower, is_ascii } => {
-                if *is_ascii {
+            CompiledPred::Text {
+                raw,
+                lower,
+                is_ascii,
+                match_case,
+                whole_word,
+                match_path,
+                dir_bitset,
+            } => {
+                if *match_path {
+                    if let Some(bs) = dir_bitset {
+                        let p = (parent_and_flags & PARENT_MASK) as usize;
+                        let w = p >> 6;
+                        if w < bs.len() && ((bs[w] >> (p & 63)) & 1) != 0 {
+                            return true;
+                        }
+                    } else {
+                        let pid = parent_and_flags & PARENT_MASK;
+                        let mut dir_s = String::with_capacity(260);
+                        if pid != PARENT_MASK {
+                            dir_lookup(pid, &mut dir_s);
+                        }
+                        if !dir_s.is_empty() {
+                            dir_s.push('\\');
+                        }
+                        dir_s.push_str(&String::from_utf8_lossy(name));
+                        if *whole_word {
+                            let target = if *match_case {
+                                raw.as_bytes()
+                            } else {
+                                lower.as_bytes()
+                            };
+                            return contains_whole_word(dir_s.as_bytes(), target, *match_case);
+                        } else if *match_case {
+                            return dir_s.contains(raw.as_str());
+                        } else {
+                            return dir_s.to_lowercase().contains(lower.as_str());
+                        }
+                    }
+                }
+                if *whole_word {
+                    if *is_ascii {
+                        let needle = if *match_case {
+                            raw.as_bytes()
+                        } else {
+                            lower.as_bytes()
+                        };
+                        contains_whole_word(name, needle, *match_case)
+                    } else {
+                        let s = String::from_utf8_lossy(name);
+                        let hay = if *match_case { s.as_ref() } else { &s.to_lowercase() };
+                        let pat = if *match_case { raw.as_str() } else { lower.as_str() };
+                        contains_whole_word(hay.as_bytes(), pat.as_bytes(), true)
+                    }
+                } else if *match_case {
+                    memchr::memmem::find(name, raw.as_bytes()).is_some()
+                } else if *is_ascii {
                     contains_ascii_ci(name, lower.as_bytes())
                 } else if (parent_and_flags & FLAG_NON_ASCII) == 0 {
                     false

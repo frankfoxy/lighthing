@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
 use std::time::Instant;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::format::{
     cmp_ascii_ci, decode_delta_u16, intersect_sorted_u16, read_u16_slice_copy,
@@ -15,20 +16,16 @@ use crate::format::{
 };
 use crate::overlay::DeltaOverlay;
 use crate::query::{
-    as_single_ext_query, as_single_text_query, build_trigram_plan, compile_expr, eval_entry,
-    expr_needs_path, parse_query, scan_block_substr, CompiledExpr, SearchOptions, SortKey,
-    TrigramPlan,
+    as_single_ext_query, as_single_text_query, build_trigram_plan, compile_expr_with_opts,
+    eval_entry_with_dir, expr_needs_dir_table, parse_query_with_opts, scan_block_substr,
+    CompiledExpr, SearchOptions, SortKey, TrigramPlan,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum StorageMode {
-    /// Default low-memory mode: keeps only headers, extension table, block offsets,
-    /// and trigram/ext directory in private heap (~5-15 MiB at 15M entries).
     SsdMmap,
-    /// Loads compressed name blocks, SoA metadata, DirTable, and inverted postings
-    /// into RAM (~340 MiB at 15M entries) for zero-I/O queries.
     InMemory,
-    /// Unbuffered NVMe mode (`FILE_FLAG_NO_BUFFERING`) bypassing OS page cache.
     SsdDirectCold,
 }
 
@@ -42,7 +39,7 @@ impl StorageMode {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchHit {
     pub name: String,
     pub path: String,
@@ -51,14 +48,55 @@ pub struct SearchHit {
     pub is_dir: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchStats {
     pub total_hits: usize,
+    pub total_size_bytes: u64,
     pub hits: Vec<SearchHit>,
     pub elapsed_ms: f64,
     pub blocks_scanned: usize,
     pub blocks_total: usize,
     pub ssd_bytes_read: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum VirtualBacking {
+    AllById { total: usize, ascending: bool },
+    HitIds(Vec<u32>),
+}
+
+#[derive(Clone, Debug)]
+pub struct VirtualSearchResult {
+    pub backing: VirtualBacking,
+    pub total_hits: usize,
+    pub elapsed_ms: f64,
+    pub blocks_scanned: usize,
+    pub blocks_total: usize,
+    pub ssd_bytes_read: u64,
+}
+
+impl VirtualSearchResult {
+    pub fn visible_count(&self) -> usize {
+        match &self.backing {
+            VirtualBacking::AllById { total, .. } => *total,
+            VirtualBacking::HitIds(ids) => ids.len(),
+        }
+    }
+
+    pub fn entry_id_at(&self, row: usize) -> Option<u32> {
+        match &self.backing {
+            VirtualBacking::AllById { total, ascending } => {
+                if row >= *total {
+                    None
+                } else if *ascending {
+                    Some(row as u32)
+                } else {
+                    Some((*total - 1 - row) as u32)
+                }
+            }
+            VirtualBacking::HitIds(ids) => ids.get(row).copied(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -133,8 +171,6 @@ impl InRamData {
     }
 }
 
-/// Unified hybrid search engine supporting live switching between `SsdMmap`,
-/// `InMemory`, and `SsdDirectCold` over a single `.lthg` file.
 pub struct HybridEngine {
     path: PathBuf,
     mode: StorageMode,
@@ -390,6 +426,62 @@ impl HybridEngine {
         entry_name_from_block(&blk, local).to_vec()
     }
 
+    pub fn materialize_entry(&self, entry_id: u32, overlay: Option<&DeltaOverlay>) -> SearchHit {
+        if (entry_id & DELTA_BIT) != 0 {
+            let de = &overlay.unwrap().added[(entry_id & !DELTA_BIT) as usize];
+            let mut path = String::with_capacity(260);
+            self.reconstruct_dir_path(de.parent_dir, &mut path);
+            return SearchHit {
+                name: de.name.clone(),
+                path,
+                size: de.size,
+                mtime_sec: de.mtime_sec,
+                is_dir: de.is_dir,
+            };
+        }
+        let gid = entry_id as usize;
+        let paf = self.paf_slice();
+        let mtimes = self.mtime_sec_slice();
+        let f = paf[gid];
+        let pid = f & PARENT_MASK;
+        let mut path = String::with_capacity(260);
+        if pid != PARENT_MASK {
+            self.reconstruct_dir_path(pid, &mut path);
+        }
+        let name = String::from_utf8_lossy(&self.fetch_name(gid)).into_owned();
+        SearchHit {
+            name,
+            path,
+            size: self.entry_size(gid),
+            mtime_sec: mtimes[gid],
+            is_dir: (f & FLAG_IS_DIR) != 0,
+        }
+    }
+
+    fn compile_for_opts(&self, opts: &SearchOptions) -> CompiledExpr {
+        let expr = parse_query_with_opts(&opts.query, opts);
+        if let Some(ram) = &self.ram {
+            compile_expr_with_opts(&expr, &ram.dirs, &self.exts, opts)
+        } else if expr_needs_dir_table(&expr, opts) {
+            let (dp, dno, dnb) = self.dir_slices();
+            let tmp_dirs = DirTable {
+                dir_parent: dp.to_vec(),
+                dir_name_offsets: dno.to_vec(),
+                dir_name_bytes: dnb.to_vec(),
+                dir_sizes: Vec::new(),
+            };
+            compile_expr_with_opts(&expr, &tmp_dirs, &self.exts, opts)
+        } else {
+            let empty_dirs = DirTable {
+                dir_parent: Vec::new(),
+                dir_name_offsets: Vec::new(),
+                dir_name_bytes: Vec::new(),
+                dir_sizes: Vec::new(),
+            };
+            compile_expr_with_opts(&expr, &empty_dirs, &self.exts, opts)
+        }
+    }
+
     fn lookup_trigram_span(&self, t: u32) -> Option<(u64, usize)> {
         let idx = self.trigram_keys.binary_search(&t).ok()?;
         let span = self.trigram_spans[idx];
@@ -529,33 +621,15 @@ impl HybridEngine {
     pub fn search(&self, opts: &SearchOptions, overlay: Option<&DeltaOverlay>) -> SearchStats {
         let t0 = Instant::now();
         let cold_ssd = self.mode == StorageMode::SsdDirectCold;
-        let expr = parse_query(&opts.query);
-        let compiled = if let Some(ram) = &self.ram {
-            compile_expr(&expr, &ram.dirs, &self.exts)
-        } else if expr_needs_path(&expr) {
-            let (dp, dno, dnb) = self.dir_slices();
-            let tmp_dirs = DirTable {
-                dir_parent: dp.to_vec(),
-                dir_name_offsets: dno.to_vec(),
-                dir_name_bytes: dnb.to_vec(),
-                dir_sizes: Vec::new(),
-            };
-            compile_expr(&expr, &tmp_dirs, &self.exts)
-        } else {
-            let empty_dirs = DirTable {
-                dir_parent: Vec::new(),
-                dir_name_offsets: Vec::new(),
-                dir_name_bytes: Vec::new(),
-                dir_sizes: Vec::new(),
-            };
-            compile_expr(&expr, &empty_dirs, &self.exts)
-        };
-
+        let compiled = self.compile_for_opts(opts);
         let nb = self.header.num_blocks();
+
         if matches!(compiled, CompiledExpr::All) {
-            let (total_hits, hits, ssd_bytes_read) = self.empty_query_fast_path(opts, overlay, cold_ssd);
+            let (total_hits, total_size_bytes, hits, ssd_bytes_read) =
+                self.empty_query_fast_path(opts, overlay, cold_ssd);
             return SearchStats {
                 total_hits,
+                total_size_bytes,
                 hits,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 blocks_scanned: 0,
@@ -564,7 +638,102 @@ impl HybridEngine {
             };
         }
 
-        let plan = build_trigram_plan(&compiled);
+        let keep_limit = opts.offset.saturating_add(opts.limit);
+        let (total_hits, total_size_bytes, keys, blocks_scanned, ssd_bytes_read) =
+            self.run_compiled_query(&compiled, opts, keep_limit, overlay, cold_ssd);
+
+        let paged: Vec<HitKey> = if opts.limit == 0 || opts.offset >= keys.len() {
+            Vec::new()
+        } else {
+            let end = (opts.offset + opts.limit).min(keys.len());
+            keys[opts.offset..end].to_vec()
+        };
+        let hits = self.materialize_hits(&paged, overlay);
+        SearchStats {
+            total_hits,
+            total_size_bytes,
+            hits,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            blocks_scanned,
+            blocks_total: nb,
+            ssd_bytes_read,
+        }
+    }
+
+    /// Virtual-scrolling search for GUI: returns `AllById` (0 allocation) for
+    /// empty `Name ASC/DESC` queries without `folders_first`, or up to `max_id_cap`
+    /// sorted entry IDs so the virtual ListView can scroll through large result sets.
+    pub fn search_virtual(
+        &self,
+        opts: &SearchOptions,
+        max_id_cap: usize,
+        overlay: Option<&DeltaOverlay>,
+    ) -> VirtualSearchResult {
+        let t0 = Instant::now();
+        let nb = self.header.num_blocks();
+        let n = self.header.num_entries();
+        let compiled = self.compile_for_opts(opts);
+
+        if matches!(compiled, CompiledExpr::All)
+            && opts.sort == SortKey::Name
+            && !opts.folders_first
+            && overlay.is_none_or(|o| o.added.is_empty() && o.deleted_count() == 0)
+        {
+            return VirtualSearchResult {
+                backing: VirtualBacking::AllById {
+                    total: n,
+                    ascending: opts.ascending,
+                },
+                total_hits: n,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                blocks_scanned: 0,
+                blocks_total: nb,
+                ssd_bytes_read: 0,
+            };
+        }
+
+        let mut virtual_opts = opts.clone();
+        virtual_opts.offset = 0;
+        virtual_opts.limit = max_id_cap;
+        virtual_opts.compute_total_size = false;
+
+        if matches!(compiled, CompiledExpr::All) {
+            let (total_hits, _, keys, ssd_bytes_read) =
+                self.empty_query_keys_fast(&virtual_opts, overlay, false);
+            let ids = keys.into_iter().map(|k| k.id).collect();
+            return VirtualSearchResult {
+                backing: VirtualBacking::HitIds(ids),
+                total_hits,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                blocks_scanned: 0,
+                blocks_total: nb,
+                ssd_bytes_read,
+            };
+        }
+
+        let (total_hits, _, keys, blocks_scanned, ssd_bytes_read) =
+            self.run_compiled_query(&compiled, &virtual_opts, max_id_cap, overlay, false);
+        let ids = keys.into_iter().map(|k| k.id).collect();
+        VirtualSearchResult {
+            backing: VirtualBacking::HitIds(ids),
+            total_hits,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            blocks_scanned,
+            blocks_total: nb,
+            ssd_bytes_read,
+        }
+    }
+
+    fn run_compiled_query(
+        &self,
+        compiled: &CompiledExpr,
+        opts: &SearchOptions,
+        keep_limit: usize,
+        overlay: Option<&DeltaOverlay>,
+        cold_ssd: bool,
+    ) -> (usize, u64, Vec<HitKey>, usize, u64) {
+        let nb = self.header.num_blocks();
+        let plan = build_trigram_plan(compiled);
         let mut plan_ssd_bytes = 0u64;
         let cand_blocks_opt = if cold_ssd {
             let dh = DirectHandle::open(&self.path).unwrap();
@@ -578,25 +747,19 @@ impl HybridEngine {
 
         if let Some(ref cands) = cand_blocks_opt {
             if cands.is_empty() {
-                let (total_hits, hits) = if overlay.is_some_and(|ov| !ov.added.is_empty()) {
-                    self.finalize_results(Vec::new(), &compiled, overlay, opts)
-                } else {
-                    (0, Vec::new())
-                };
-                return SearchStats {
-                    total_hits,
-                    hits,
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    blocks_scanned: 0,
-                    blocks_total: nb,
-                    ssd_bytes_read: plan_ssd_bytes,
-                };
+                let (total_hits, total_size, keys) =
+                    if overlay.is_some_and(|ov| !ov.added.is_empty()) {
+                        self.finalize_keys(Vec::new(), compiled, overlay, opts, keep_limit)
+                    } else {
+                        (0, 0, Vec::new())
+                    };
+                return (total_hits, total_size, keys, 0, plan_ssd_bytes);
             }
         }
 
         let single_text =
-            as_single_text_query(&compiled).filter(|(s, asc)| is_byte_scan_safe(s, *asc));
-        let single_ext = as_single_ext_query(&compiled);
+            as_single_text_query(compiled).filter(|(s, asc)| is_byte_scan_safe(s, *asc));
+        let single_ext = as_single_ext_query(compiled);
 
         let ssd_bytes = AtomicU64::new(plan_ssd_bytes);
         let blob_base = self.header.names_blob_off();
@@ -629,7 +792,7 @@ impl HybridEngine {
                                 )
                             },
                             |(dh, io_buf, decomp, raw_buf), (bs, be)| {
-                                let mut acc = ChunkAcc::new(opts);
+                                let mut acc = ChunkAcc::new(opts, keep_limit);
                                 let mut local_ids = Vec::with_capacity(64);
                                 let mut path_buf = String::with_capacity(260);
                                 let off_s = self.block_offsets[bs];
@@ -655,7 +818,7 @@ impl HybridEngine {
                                         b_idx,
                                         raw,
                                         single_text,
-                                        &compiled,
+                                        compiled,
                                         overlay,
                                         opts,
                                         &mut local_ids,
@@ -677,7 +840,7 @@ impl HybridEngine {
                         .map(|c| {
                             let bs = c * chunk_blocks;
                             let be = (bs + chunk_blocks).min(nb);
-                            let mut acc = ChunkAcc::new(opts);
+                            let mut acc = ChunkAcc::new(opts, keep_limit);
                             let mut decomp = zstd::bulk::Decompressor::new().unwrap();
                             let mut raw_buf = Vec::with_capacity(32 * 1024);
                             let mut local_ids = Vec::with_capacity(64);
@@ -706,7 +869,7 @@ impl HybridEngine {
                                     b_idx,
                                     raw,
                                     single_text,
-                                    &compiled,
+                                    compiled,
                                     overlay,
                                     opts,
                                     &mut local_ids,
@@ -755,7 +918,7 @@ impl HybridEngine {
                                 )
                             },
                             |(dh, io_buf, decomp, raw_buf), (si, sj)| {
-                                let mut acc = ChunkAcc::new(opts);
+                                let mut acc = ChunkAcc::new(opts, keep_limit);
                                 let mut local_ids = Vec::with_capacity(64);
                                 let mut path_buf = String::with_capacity(260);
                                 let first_b = cands[si] as usize;
@@ -795,7 +958,7 @@ impl HybridEngine {
                                         b_idx,
                                         raw,
                                         single_text,
-                                        &compiled,
+                                        compiled,
                                         overlay,
                                         opts,
                                         &mut local_ids,
@@ -813,7 +976,7 @@ impl HybridEngine {
                     let accs = cands
                         .par_chunks(32)
                         .map(|grp| {
-                            let mut acc = ChunkAcc::new(opts);
+                            let mut acc = ChunkAcc::new(opts, keep_limit);
                             let mut decomp = zstd::bulk::Decompressor::new().unwrap();
                             let mut raw_buf = Vec::with_capacity(32 * 1024);
                             let mut local_ids = Vec::with_capacity(64);
@@ -843,7 +1006,7 @@ impl HybridEngine {
                                     b_idx,
                                     raw,
                                     single_text,
-                                    &compiled,
+                                    compiled,
                                     overlay,
                                     opts,
                                     &mut local_ids,
@@ -859,15 +1022,15 @@ impl HybridEngine {
             }
         };
 
-        let (total_hits, hits) = self.finalize_results(accs, &compiled, overlay, opts);
-        SearchStats {
+        let (total_hits, total_size, keys) =
+            self.finalize_keys(accs, compiled, overlay, opts, keep_limit);
+        (
             total_hits,
-            hits,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            total_size,
+            keys,
             blocks_scanned,
-            blocks_total: nb,
-            ssd_bytes_read: ssd_bytes.load(AtomicOrd::Relaxed),
-        }
+            ssd_bytes.load(AtomicOrd::Relaxed),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -922,6 +1085,7 @@ impl HybridEngine {
                         mtime: mt,
                         is_dir: (f & FLAG_IS_DIR) != 0,
                     },
+                    sz,
                     tie_name,
                     tie_path,
                 );
@@ -941,7 +1105,15 @@ impl HybridEngine {
                         let sz = self.entry_size(gid);
                         let mt = mtimes[gid];
                         let name = &raw[start..pos];
-                        if eval_entry(compiled, name, f, exts[gid], sz, mt) {
+                        if eval_entry_with_dir(
+                            compiled,
+                            name,
+                            f,
+                            exts[gid],
+                            sz,
+                            mt,
+                            &mut |pid, out| self.reconstruct_dir_path(pid, out),
+                        ) {
                             let tie_name = if opts.sort == SortKey::Name && !acc.use_fast_order {
                                 Some(name.to_vec())
                             } else {
@@ -964,6 +1136,7 @@ impl HybridEngine {
                                     mtime: mt,
                                     is_dir: (f & FLAG_IS_DIR) != 0,
                                 },
+                                sz,
                                 tie_name,
                                 tie_path,
                             );
@@ -1040,6 +1213,7 @@ impl HybridEngine {
                         mtime: mt,
                         is_dir: (f & FLAG_IS_DIR) != 0,
                     },
+                    sz,
                     tie_name,
                     tie_path,
                 );
@@ -1052,14 +1226,41 @@ impl HybridEngine {
         opts: &SearchOptions,
         overlay: Option<&DeltaOverlay>,
         cold_ssd: bool,
-    ) -> (usize, Vec<SearchHit>, u64) {
+    ) -> (usize, u64, Vec<SearchHit>, u64) {
+        let keep_limit = opts.offset.saturating_add(opts.limit);
+        let mut copy_opts = opts.clone();
+        copy_opts.limit = keep_limit;
+        let (total_hits, total_size, keys, ssd_bytes) =
+            self.empty_query_keys_fast(&copy_opts, overlay, cold_ssd);
+        let paged: Vec<HitKey> = if opts.limit == 0 || opts.offset >= keys.len() {
+            Vec::new()
+        } else {
+            let end = (opts.offset + opts.limit).min(keys.len());
+            keys[opts.offset..end].to_vec()
+        };
+        let hits = self.materialize_hits(&paged, overlay);
+        (total_hits, total_size, hits, ssd_bytes)
+    }
+
+    fn empty_query_keys_fast(
+        &self,
+        opts: &SearchOptions,
+        overlay: Option<&DeltaOverlay>,
+        cold_ssd: bool,
+    ) -> (usize, u64, Vec<HitKey>, u64) {
         let n = self.header.num_entries();
         let paf = self.paf_slice();
         let mtimes = self.mtime_sec_slice();
+        let keep_limit = opts.limit;
 
         if opts.sort == SortKey::Name && overlay.is_none_or(|ov| ov.added.is_empty()) {
-            let mut dir_keys = Vec::with_capacity(opts.limit);
-            let mut file_keys = Vec::with_capacity(if opts.folders_first { opts.limit } else { 0 });
+            let mut dir_keys = Vec::with_capacity(keep_limit.min(4096));
+            let mut file_keys = Vec::with_capacity(if opts.folders_first {
+                keep_limit.min(4096)
+            } else {
+                0
+            });
+            let mut total_size = 0u64;
             let iter: Box<dyn Iterator<Item = usize>> = if opts.ascending {
                 Box::new(0..n)
             } else {
@@ -1071,35 +1272,33 @@ impl HybridEngine {
                 }
                 let f = paf[gid];
                 let is_dir = (f & FLAG_IS_DIR) != 0;
+                let sz_opt = self.entry_size(gid);
+                if opts.compute_total_size && !is_dir {
+                    total_size = total_size.saturating_add(sz_opt.unwrap_or(0));
+                }
                 let key = HitKey {
                     id: gid as u32,
-                    size: self.entry_size(gid).unwrap_or(0),
+                    size: sz_opt.unwrap_or(0),
                     mtime: mtimes[gid],
                     is_dir,
                 };
-                if !opts.folders_first {
-                    dir_keys.push(key);
-                    if dir_keys.len() >= opts.limit {
+                if !opts.folders_first || is_dir {
+                    if dir_keys.len() < keep_limit {
+                        dir_keys.push(key);
+                    }
+                    if !opts.compute_total_size && dir_keys.len() >= keep_limit {
                         break;
                     }
-                } else if is_dir {
-                    if dir_keys.len() < opts.limit {
-                        dir_keys.push(key);
-                        if dir_keys.len() >= opts.limit {
-                            break;
-                        }
-                    }
-                } else if dir_keys.len() + file_keys.len() < opts.limit {
+                } else if dir_keys.len() + file_keys.len() < keep_limit {
                     file_keys.push(key);
                 }
             }
-            if opts.folders_first && dir_keys.len() < opts.limit {
-                let need = opts.limit - dir_keys.len();
+            if opts.folders_first && dir_keys.len() < keep_limit {
+                let need = keep_limit - dir_keys.len();
                 dir_keys.extend(file_keys.into_iter().take(need));
             }
             let total = n.saturating_sub(overlay.map_or(0, DeltaOverlay::deleted_count));
-            let hits = self.materialize_hits(&dir_keys, overlay);
-            return (total, hits, 0);
+            return (total, total_size, dir_keys, 0);
         }
 
         if cold_ssd && matches!(opts.sort, SortKey::Size | SortKey::Modified) {
@@ -1144,27 +1343,28 @@ impl HybridEngine {
                         let cmt = unsafe {
                             std::slice::from_raw_parts(m_bytes.as_ptr() as *const u32, cnt)
                         };
-                        let mut acc = ChunkAcc::new(opts);
+                        let mut acc = ChunkAcc::new(opts, keep_limit);
                         for local in 0..cnt {
                             let gid = s + local;
                             if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
                                 continue;
                             }
                             let f = cpaf[local];
-                            let sz = if (f & FLAG_SIZE_UNKNOWN) != 0 {
-                                0
+                            let sz_opt = if (f & FLAG_SIZE_UNKNOWN) != 0 {
+                                None
                             } else if (f & FLAG_SIZE_OVERFLOW) != 0 {
-                                ov_slice[csc[local] as usize]
+                                Some(ov_slice[csc[local] as usize])
                             } else {
-                                csc[local] as u64
+                                Some(csc[local] as u64)
                             };
                             acc.push_hit(
                                 HitKey {
                                     id: gid as u32,
-                                    size: sz,
+                                    size: sz_opt.unwrap_or(0),
                                     mtime: cmt[local],
                                     is_dir: (f & FLAG_IS_DIR) != 0,
                                 },
+                                sz_opt,
                                 None,
                                 None,
                             );
@@ -1173,8 +1373,9 @@ impl HybridEngine {
                     },
                 )
                 .collect();
-            let (total, hits) = self.finalize_results(accs, &CompiledExpr::All, overlay, opts);
-            return (total, hits, ssd_bytes.load(AtomicOrd::Relaxed));
+            let (total, total_size, keys) =
+                self.finalize_keys(accs, &CompiledExpr::All, overlay, opts, keep_limit);
+            return (total, total_size, keys, ssd_bytes.load(AtomicOrd::Relaxed));
         }
 
         let chunk = 65_536usize;
@@ -1184,13 +1385,14 @@ impl HybridEngine {
             .map(|c| {
                 let s = c * chunk;
                 let e = (s + chunk).min(n);
-                let mut acc = ChunkAcc::new(opts);
+                let mut acc = ChunkAcc::new(opts, keep_limit);
                 let mut dir_buf = String::with_capacity(260);
                 for gid in s..e {
                     if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
                         continue;
                     }
                     let f = paf[gid];
+                    let sz_opt = self.entry_size(gid);
                     let tie_name = if opts.sort == SortKey::Name {
                         Some(self.fetch_name(gid))
                     } else {
@@ -1210,10 +1412,11 @@ impl HybridEngine {
                     acc.push_hit(
                         HitKey {
                             id: gid as u32,
-                            size: self.entry_size(gid).unwrap_or(0),
+                            size: sz_opt.unwrap_or(0),
                             mtime: mtimes[gid],
                             is_dir: (f & FLAG_IS_DIR) != 0,
                         },
+                        sz_opt,
                         tie_name,
                         tie_path,
                     );
@@ -1221,39 +1424,42 @@ impl HybridEngine {
                 acc
             })
             .collect();
-        let (total, hits) = self.finalize_results(accs, &CompiledExpr::All, overlay, opts);
-        (total, hits, 0)
+        let (total, total_size, keys) =
+            self.finalize_keys(accs, &CompiledExpr::All, overlay, opts, keep_limit);
+        (total, total_size, keys, 0)
     }
 
-    fn finalize_results(
+    fn finalize_keys(
         &self,
         accs: Vec<ChunkAcc>,
         compiled: &CompiledExpr,
         overlay: Option<&DeltaOverlay>,
         opts: &SearchOptions,
-    ) -> (usize, Vec<SearchHit>) {
+        keep_limit: usize,
+    ) -> (usize, u64, Vec<HitKey>) {
         let mut total_hits: usize = accs.iter().map(|a| a.count).sum();
+        let mut total_size: u64 = accs.iter().fold(0u64, |s, a| s.saturating_add(a.total_size));
         let use_fast = opts.sort == SortKey::Name && opts.ascending && !opts.folders_first;
-        let mut keys: Vec<HitKey> = Vec::with_capacity(opts.limit + 64);
+        let mut keys: Vec<HitKey> = Vec::with_capacity(keep_limit.min(4096) + 64);
 
         if use_fast {
             for a in accs {
                 for k in a.fast_ids {
-                    if keys.len() < opts.limit {
+                    if keys.len() < keep_limit {
                         keys.push(k);
                     } else {
                         break;
                     }
                 }
-                if keys.len() >= opts.limit && overlay.is_none_or(|ov| ov.added.is_empty()) {
+                if keys.len() >= keep_limit && overlay.is_none_or(|ov| ov.added.is_empty()) {
                     break;
                 }
             }
         } else {
-            let mut merged = BinaryHeap::with_capacity(opts.limit + 1);
+            let mut merged = BinaryHeap::with_capacity(keep_limit.min(4096) + 1);
             for a in accs {
                 for item in a.heap {
-                    if merged.len() < opts.limit {
+                    if merged.len() < keep_limit {
                         merged.push(item);
                     } else if let Some(top) = merged.peek() {
                         if item < *top {
@@ -1277,15 +1483,19 @@ impl HybridEngine {
                 if !de.name.is_ascii() {
                     flags |= FLAG_NON_ASCII;
                 }
-                if eval_entry(
+                if eval_entry_with_dir(
                     compiled,
                     de.name.as_bytes(),
                     flags,
                     de.ext_id,
                     de.size,
                     de.mtime_sec,
+                    &mut |pid, out| self.reconstruct_dir_path(pid, out),
                 ) {
                     total_hits += 1;
+                    if opts.compute_total_size && !de.is_dir {
+                        total_size = total_size.saturating_add(de.size.unwrap_or(0));
+                    }
                     keys.push(HitKey {
                         id: (idx as u32) | DELTA_BIT,
                         size: de.size.unwrap_or(0),
@@ -1328,17 +1538,20 @@ impl HybridEngine {
                             self.reconstruct_dir_path(da, &mut pa);
                             self.reconstruct_dir_path(db, &mut pb);
                             cmp_ascii_ci(pa.as_bytes(), pb.as_bytes()).then_with(|| {
-                                cmp_ascii_ci(&self.name_for_key(a.id, ov), &self.name_for_key(b.id, ov))
+                                cmp_ascii_ci(
+                                    &self.name_for_key(a.id, ov),
+                                    &self.name_for_key(b.id, ov),
+                                )
                             })
                         }
                     };
                     if opts.ascending { ord } else { ord.reverse() }
                 });
-                keys.truncate(opts.limit);
+                keys.truncate(keep_limit);
             }
         }
 
-        (total_hits, self.materialize_hits(&keys, overlay))
+        (total_hits, total_size, keys)
     }
 
     fn name_for_key(&self, id: u32, ov: &DeltaOverlay) -> Vec<u8> {
@@ -1350,39 +1563,9 @@ impl HybridEngine {
     }
 
     fn materialize_hits(&self, keys: &[HitKey], overlay: Option<&DeltaOverlay>) -> Vec<SearchHit> {
-        let paf = self.paf_slice();
-        let mut dir_buf = String::with_capacity(260);
-        let mut hits = Vec::with_capacity(keys.len());
-        for &k in keys {
-            if (k.id & DELTA_BIT) != 0 {
-                let de = &overlay.unwrap().added[(k.id & !DELTA_BIT) as usize];
-                self.reconstruct_dir_path(de.parent_dir, &mut dir_buf);
-                hits.push(SearchHit {
-                    name: de.name.clone(),
-                    path: dir_buf.clone(),
-                    size: de.size,
-                    mtime_sec: de.mtime_sec,
-                    is_dir: de.is_dir,
-                });
-            } else {
-                let gid = k.id as usize;
-                let name = String::from_utf8_lossy(&self.fetch_name(gid)).into_owned();
-                let pid = paf[gid] & PARENT_MASK;
-                if pid == PARENT_MASK {
-                    dir_buf.clear();
-                } else {
-                    self.reconstruct_dir_path(pid, &mut dir_buf);
-                }
-                hits.push(SearchHit {
-                    name,
-                    path: dir_buf.clone(),
-                    size: self.entry_size(gid),
-                    mtime_sec: k.mtime,
-                    is_dir: k.is_dir,
-                });
-            }
-        }
-        hits
+        keys.iter()
+            .map(|k| self.materialize_entry(k.id, overlay))
+            .collect()
     }
 }
 
@@ -1465,6 +1648,8 @@ impl Ord for HeapItem {
 
 struct ChunkAcc {
     count: usize,
+    total_size: u64,
+    track_size: bool,
     fast_ids: Vec<HitKey>,
     heap: BinaryHeap<HeapItem>,
     limit: usize,
@@ -1475,17 +1660,23 @@ struct ChunkAcc {
 }
 
 impl ChunkAcc {
-    fn new(opts: &SearchOptions) -> Self {
+    fn new(opts: &SearchOptions, keep_limit: usize) -> Self {
         let use_fast_order = opts.sort == SortKey::Name && opts.ascending && !opts.folders_first;
         Self {
             count: 0,
+            total_size: 0,
+            track_size: opts.compute_total_size,
             fast_ids: if use_fast_order {
-                Vec::with_capacity(opts.limit.min(256))
+                Vec::with_capacity(keep_limit.min(256))
             } else {
                 Vec::new()
             },
-            heap: BinaryHeap::with_capacity(if use_fast_order { 0 } else { opts.limit + 1 }),
-            limit: opts.limit,
+            heap: BinaryHeap::with_capacity(if use_fast_order {
+                0
+            } else {
+                keep_limit.min(4096) + 1
+            }),
+            limit: keep_limit,
             use_fast_order,
             sort: opts.sort,
             ascending: opts.ascending,
@@ -1494,8 +1685,17 @@ impl ChunkAcc {
     }
 
     #[inline]
-    fn push_hit(&mut self, key: HitKey, tie_name: Option<Vec<u8>>, tie_path: Option<Vec<u8>>) {
+    fn push_hit(
+        &mut self,
+        key: HitKey,
+        raw_size: Option<u64>,
+        tie_name: Option<Vec<u8>>,
+        tie_path: Option<Vec<u8>>,
+    ) {
         self.count += 1;
+        if self.track_size && !key.is_dir {
+            self.total_size = self.total_size.saturating_add(raw_size.unwrap_or(0));
+        }
         if self.limit == 0 {
             return;
         }
@@ -1542,6 +1742,7 @@ mod tests {
             RawInputEntry { full_path: "D:\\work\\docs\\draft_note.pdf".into(), is_dir: false, size: Some(1024), mtime_sec: 500 },
             RawInputEntry { full_path: "D:\\work\\docs\\中文文档.pdf".into(), is_dir: false, size: Some(5_000_000_000), mtime_sec: 600 },
             RawInputEntry { full_path: "D:\\work\\kernel32_stub.dll".into(), is_dir: false, size: Some(4096), mtime_sec: 700 },
+            RawInputEntry { full_path: "D:\\work\\FpgaTop.V".into(), is_dir: false, size: Some(300), mtime_sec: 800 },
         ]
     }
 
@@ -1575,23 +1776,23 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_hybrid_modes_and_overlay() {
-        let dir = std::env::temp_dir().join("lighthing_e2e_test");
+    fn end_to_end_hybrid_modes_and_advanced_opts() {
+        let dir = std::env::temp_dir().join("lighthing_e2e_test2");
         let _ = fs::create_dir_all(&dir);
         let idx_path = dir.join("test.lthg");
         let summary = IndexBuilder::build(sample_entries(), &idx_path).unwrap();
-        assert_eq!(summary.total_entries, 7);
+        assert_eq!(summary.total_entries, 8);
 
         let mut eng = HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap();
 
         let queries = [
-            ("", SortKey::Name, true, true, 7),
+            ("", SortKey::Name, true, true, 8),
             ("kernel32", SortKey::Name, true, false, 1),
             ("ext:pdf !draft", SortKey::Size, false, false, 2),
             ("ext:pdf size:>10mb", SortKey::Name, true, false, 2),
             ("path:docs ext:pdf", SortKey::Name, true, false, 3),
             ("中文", SortKey::Name, true, false, 1),
-            ("fp", SortKey::Name, true, false, 1),
+            ("fp", SortKey::Name, true, false, 2),
             ("no_such_item_xyz", SortKey::Name, true, false, 0),
         ];
 
@@ -1605,29 +1806,71 @@ mod tests {
                         sort: *sort,
                         ascending: *asc,
                         folders_first: *ff,
+                        ..Default::default()
                     },
                     None,
                 );
                 assert_eq!(st.total_hits, *expected_hits, "mode={mode:?} query={q}");
             }
-            // Verify folder cumulative size propagation on D:\work
-            let work_st = eng.search(
+
+            // Offset + compute_total_size
+            let paged = eng.search(
                 &SearchOptions {
-                    query: "folder: work".into(),
-                    limit: 10,
+                    query: "ext:pdf".into(),
+                    limit: 1,
+                    offset: 1,
+                    sort: SortKey::Size,
+                    ascending: false,
+                    compute_total_size: true,
                     ..Default::default()
                 },
                 None,
             );
-            assert_eq!(work_st.total_hits, 1);
-            assert_eq!(
-                work_st.hits[0].size,
-                Some(1500 + 25_000_000 + 1024 + 5_000_000_000 + 4096)
+            assert_eq!(paged.total_hits, 3);
+            assert_eq!(paged.hits.len(), 1);
+            assert_eq!(paged.hits[0].name, "manual.pdf");
+            assert_eq!(paged.total_size_bytes, 5_000_000_000 + 25_000_000 + 1024);
+
+            // Match case + regex + whole word
+            let mc = eng.search(
+                &SearchOptions {
+                    query: "FpgaTop".into(),
+                    match_case: true,
+                    ..Default::default()
+                },
+                None,
             );
+            assert_eq!(mc.total_hits, 1);
+
+            let rx = eng.search(
+                &SearchOptions {
+                    query: r"^manual\.(pdf|txt)$".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+                None,
+            );
+            assert_eq!(rx.total_hits, 1);
+
+            let ww = eng.search(
+                &SearchOptions {
+                    query: "fpga".into(),
+                    whole_word: true,
+                    ..Default::default()
+                },
+                None,
+            );
+            assert_eq!(ww.total_hits, 0); // "fpga_top" has '_' so whole word "fpga" doesn't match
         }
 
-        // Verify DeltaOverlay live create + delete
+        // Virtual search + materialize
         eng.switch_mode(StorageMode::SsdMmap).unwrap();
+        let virt = eng.search_virtual(&SearchOptions::default(), 1000, None);
+        assert_eq!(virt.visible_count(), 8);
+        let row0 = eng.materialize_entry(virt.entry_id_at(0).unwrap(), None);
+        assert!(!row0.name.is_empty());
+
+        // DeltaOverlay
         let mut ov = DeltaOverlay::new(eng.total_entries());
         ov.apply_create(DeltaEntry {
             name: "new_fpga_module.v".into(),

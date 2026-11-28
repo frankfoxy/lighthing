@@ -5,8 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "CLI tool for building, inspecting, and querying Lighthing indexes"
+description = "Agent-first CLI, headless IPC daemon, MCP server, and benchmark suite for Lighthing"
 
 [dependencies]
 lighthing-core = { path = "../lighthing-core" }
+lighthing-ipc = { path = "../lighthing-ipc" }
 lighthing-ntfs = { path = "../lighthing-ntfs" }
+serde.workspace = true
+serde_json.workspace = true

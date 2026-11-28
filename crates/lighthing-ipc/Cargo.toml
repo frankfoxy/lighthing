@@ -1,0 +1,20 @@
+[package]
+name = "lighthing-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Win32 Named Pipe IPC server and client for Lighthing"
+
+[dependencies]
+lighthing-core = { path = "../lighthing-core" }
+serde.workspace = true
+serde_json.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+] }

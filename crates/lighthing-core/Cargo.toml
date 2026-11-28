@@ -12,6 +12,8 @@ memchr.workspace = true
 rayon.workspace = true
 zstd.workspace = true
 hashbrown.workspace = true
+serde.workspace = true
+regex.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
