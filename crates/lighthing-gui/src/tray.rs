@@ -1,6 +1,7 @@
-use std::ptr::null_mut;
+use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_SHIFT, VK_SPACE,
 };
@@ -8,11 +9,11 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
-    TrackPopupMenu, IDI_APPLICATION, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
+    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, SetForegroundWindow,
+    TrackPopupMenu, HICON, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
 };
 
-use crate::theme::wide;
+use crate::theme::{load_app_icon, wide};
 
 pub const WM_TRAY: u32 = WM_APP + 2;
 pub const HOTKEY_TOGGLE_ID: i32 = 1;
@@ -21,6 +22,7 @@ pub const CMD_TRAY_EXIT: usize = 9002;
 
 pub struct TrayHandle {
     hwnd: HWND,
+    icon: HICON,
     added: bool,
     hotkey_registered: bool,
 }
@@ -33,7 +35,8 @@ impl TrayHandle {
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+        let icon = unsafe { load_app_icon(GetModuleHandleW(null()), 16) };
+        nid.hIcon = icon;
         let tip = wide("Lighthing — Hybrid File Search (Alt+Shift+Space)");
         let copy_len = tip.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -46,6 +49,7 @@ impl TrayHandle {
         };
         Self {
             hwnd,
+            icon,
             added,
             hotkey_registered,
         }
@@ -88,6 +92,9 @@ impl Drop for TrayHandle {
                 nid.hWnd = self.hwnd;
                 nid.uID = 1;
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            if !self.icon.is_null() {
+                let _ = DestroyIcon(self.icon);
             }
         }
     }

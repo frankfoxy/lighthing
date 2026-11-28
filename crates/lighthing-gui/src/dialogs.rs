@@ -28,7 +28,8 @@ use crate::config::AppConfig;
 use crate::history::{RunHistory, RunRecord};
 use crate::shell::{open_in_explorer, open_item};
 use crate::theme::{
-    apply_control_theme, apply_window_dark_mode, create_ui_font, scale, wide, window_dpi,
+    apply_control_theme, apply_window_dark_mode, create_ui_font, load_app_icon, scale, wide,
+    window_dpi,
 };
 
 const ID_DLG_EDIT: usize = 201;
@@ -372,12 +373,12 @@ pub fn show_run_history_dialog(parent: HWND, history: Arc<Mutex<RunHistory>>, da
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinst,
-                hIcon: null_mut(),
+                hIcon: load_app_icon(hinst, 32),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 hbrBackground: (COLOR_WINDOW + 1) as _,
                 lpszMenuName: null(),
                 lpszClassName: cls_name.as_ptr(),
-                hIconSm: null_mut(),
+                hIconSm: load_app_icon(hinst, 16),
             };
             RegisterClassExW(&wc);
         });
@@ -433,32 +434,35 @@ pub fn show_run_history_dialog(parent: HWND, history: Arc<Mutex<RunHistory>>, da
 
 pub fn show_shortcuts_dialog(hwnd: HWND) {
     let text = "\
-Navigation & Open:
+Navigation & Two-Step Enter:
   Up / Down           Move highlighted selection
-  Enter               Open selected item (or highest Run Count hit)
+  Enter               Unselected: select highest Run Count item; Selected: open it
   Alt+1..9 / Alt+0    Quick-select & open top 1..10 items
   Ctrl+Enter          Open folder in Explorer
   Alt+Enter           Properties
   Ctrl+Shift+T        Open terminal in directory (wt -d)
 
-Clipboard Copy:
+Clipboard Copy (Left-Hand):
   Ctrl+C              Copy file(s) (CF_HDROP)
   Ctrl+Shift+C        Copy full Windows path(s)
   Ctrl+Alt+C          Copy file name(s)
   Alt+Shift+C         Copy WSL path(s) (/mnt/...)
 
-Filters & Search Modifiers:
+Filters & Search Modifiers (Left-Hand):
+  Alt+Z               Toggle Chinese Pinyin + English search
+  Ctrl+E              Focus & open Filter dropdown
   Alt+F               Toggle Folder-only search
   Alt+Q               Toggle Match Path
   Alt+W               Toggle Match Whole Words
   Alt+C               Toggle Match Case
   Ctrl+R              Toggle Regular Expressions
 
-Window & Tools:
+Window & Tools (Left-Hand + Everything Aliases):
+  Ctrl+1..4           Sort by Name / Path / Size / Date Modified
+  Ctrl+G / Ctrl+J     Run History manager
+  Ctrl+Shift+D / I    Index Statistics & Health
   Ctrl+O              Open / switch .lthg index file
-  Ctrl+J              Run History manager
-  Ctrl+Shift+I        Index Statistics & Health
-  Ctrl+F / Ctrl+L     Focus & select search box
+  Ctrl+F / Alt+D      Focus & select search box
   F5 / Esc            Refresh / Clear search or hide to tray
   Alt+Shift+Space     Global show/hide hotkey";
     unsafe {
@@ -479,8 +483,15 @@ pub fn show_index_info_dialog(
 ) {
     let h = engine.header();
     let mem = ProcessMem::current();
+    let py_status = match engine.pinyin_indexed_entries() {
+        Some(cnt) => format!(
+            "Active ({cnt} non-ASCII entries, {:.2} MiB)",
+            engine.pinyin_memory_bytes() as f64 / 1048576.0
+        ),
+        None => String::from("Lazy (0 B until first Pinyin query)"),
+    };
     let msg = format!(
-        "Index File: {}\nFile Size: {:.2} MiB\nStorage Mode: {}\nEntries: {} ({} folders)\nBlocks: {} (512 entries/block)\nExtensions: {}  |  Trigrams: {}\nRaw Names: {:.2} MiB -> Zstd-3: {:.2} MiB ({:.2}x)\n\nProcess Private RAM: {:.2} MiB\nWorking Set: {:.2} MiB\n\nSync & I/O Policy Defaults (Phase B Ready):\n  Burst Storm Cooldown: {} (>{} ops/s -> wait {}s)\n  Disk-Busy Defer: {} (>{}% busy -> wait {}s)",
+        "Index File: {}\nFile Size: {:.2} MiB (.lthg v1, +0 B for Pinyin)\nStorage Mode: {}\nEntries: {} ({} folders)\nBlocks: {} (512 entries/block)\nExtensions: {}  |  Trigrams: {}\nRaw Names: {:.2} MiB -> Zstd-3: {:.2} MiB ({:.2}x)\nPinyin Index: {}\n\nProcess Private RAM: {:.2} MiB\nWorking Set: {:.2} MiB\n\nSync & I/O Policy Defaults (Phase B Ready):\n  Burst Storm Cooldown: {} (>{} ops/s -> wait {}s)\n  Disk-Busy Defer: {} (>{}% busy -> wait {}s)",
         index_path.display(),
         engine.file_len() as f64 / 1048576.0,
         engine.mode().label(),
@@ -492,6 +503,7 @@ pub fn show_index_info_dialog(
         h.raw_names_bytes() as f64 / 1048576.0,
         h.names_blob_len() as f64 / 1048576.0,
         h.raw_names_bytes() as f64 / h.names_blob_len().max(1) as f64,
+        py_status,
         mem.private_mib(),
         mem.working_set_mib(),
         if cfg.sync_throttle.enable_burst_cooldown { "ON" } else { "OFF" },
@@ -513,11 +525,11 @@ pub fn show_index_info_dialog(
 
 pub fn show_about_dialog(hwnd: HWND) {
     let msg = concat!(
-        "Lighthing v0.2.0 (Phase A)\n\n",
+        "Lighthing v0.2.1 (Phase 1)\n\n",
         "Ultra-lightweight hybrid NTFS/file search engine in pure Win32 + Rust.\n",
         "• Zstd-compressed 512-entry blocks + delta-varint trigram & ext pruning\n",
-        "• Two-stage progressive Top-K sorting across all columns\n",
-        "• Built-in Quick-Select, match highlighting, Run Count Enter & Named Pipe IPC\n\n",
+        "• Two-stage progressive Top-K sorting + lazy non-ASCII Pinyin mixed search\n",
+        "• Native Windows Explorer IContextMenu + two-step Run Count Enter + Named Pipe IPC\n\n",
         "Repository: https://github.com/frankfoxy/lighthing\n",
         "Config Dir: %LOCALAPPDATA%\\Lighthing\\"
     );

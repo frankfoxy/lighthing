@@ -8,6 +8,7 @@ pub struct HighlightMatcher {
     match_case: bool,
     whole_word: bool,
     match_path: bool,
+    pinyin: bool,
 }
 
 impl HighlightMatcher {
@@ -17,6 +18,7 @@ impl HighlightMatcher {
         whole_word: bool,
         match_path: bool,
         is_regex: bool,
+        pinyin: bool,
     ) -> Self {
         let trimmed = raw_query.trim();
         if trimmed.is_empty() {
@@ -34,6 +36,7 @@ impl HighlightMatcher {
                 match_case,
                 whole_word,
                 match_path,
+                pinyin: false,
             };
         }
 
@@ -141,6 +144,7 @@ impl HighlightMatcher {
             match_case,
             whole_word,
             match_path,
+            pinyin,
         }
     }
 
@@ -182,6 +186,9 @@ impl HighlightMatcher {
 
         for term in active_terms {
             collect_term_byte_spans(text, term, self.match_case, self.whole_word, &mut byte_spans);
+            if self.pinyin && !self.match_case && !self.whole_word && !text.is_ascii() {
+                lighthing_core::find_pinyin_byte_spans(text, term, &mut byte_spans);
+            }
         }
 
         if byte_spans.is_empty() {
@@ -328,18 +335,29 @@ mod tests {
 
     #[test]
     fn highlight_spans_and_cjk_utf16() {
-        let m = HighlightMatcher::from_query("ext:v fpga !old path:Specs", false, false, false, false);
+        let m = HighlightMatcher::from_query("ext:v fpga !old path:Specs", false, false, false, false, false);
         assert!(m.is_active());
         assert_eq!(m.find_utf16_spans("FPGA_spi_fpga.v", false), vec![(0, 4), (9, 13)]);
         assert_eq!(m.find_utf16_spans("old_fpga.v", false), vec![(4, 8)]);
         assert!(m.find_utf16_spans("D:\\Specs\\FPGA", true) == vec![(3, 8)]);
 
-        let m2 = HighlightMatcher::from_query("设计", false, false, false, false);
+        let m2 = HighlightMatcher::from_query("设计", false, false, false, false, false);
         let text = "项目架构设计文档.pdf";
         assert_eq!(m2.find_utf16_spans(text, false), vec![(4, 6)]);
 
-        let m_ww = HighlightMatcher::from_query("fpga", false, true, false, false);
+        let m_ww = HighlightMatcher::from_query("fpga", false, true, false, false, false);
         assert!(m_ww.find_utf16_spans("fpga_top.v", false).is_empty());
         assert_eq!(m_ww.find_utf16_spans("fpga-top.v", false), vec![(0, 4)]);
+
+        let m_py = HighlightMatcher::from_query("fpga wd", false, false, false, false, true);
+        assert_eq!(
+            m_py.find_utf16_spans("FPGA设计文档.pdf", false),
+            vec![(0, 4), (6, 8)]
+        );
+        let m_py_full = HighlightMatcher::from_query("wendang", false, false, false, false, true);
+        assert_eq!(
+            m_py_full.find_utf16_spans("FPGA设计文档.pdf", false),
+            vec![(6, 8)]
+        );
     }
 }

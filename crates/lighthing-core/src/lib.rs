@@ -2,6 +2,7 @@ pub mod builder;
 pub mod engine;
 pub mod format;
 pub mod overlay;
+pub mod pinyin;
 pub mod query;
 
 pub use builder::{BuildSummary, IndexBuilder, RawInputEntry};
@@ -10,6 +11,7 @@ pub use engine::{
 };
 pub use format::{DirTable, ExtTable, FileHeader, ProcessMem};
 pub use overlay::{DeltaEntry, DeltaOverlay};
+pub use pinyin::{find_pinyin_byte_spans, matches_pinyin};
 pub use query::{matches_path_query, SearchOptions, SortKey};
 
 /// Returns the canonical default index path (`%LOCALAPPDATA%\Lighthing\index.lthg`,

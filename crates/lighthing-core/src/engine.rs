@@ -15,10 +15,12 @@ use crate::format::{
     FLAG_SIZE_UNKNOWN, LTHG_MAGIC, PARENT_MASK,
 };
 use crate::overlay::DeltaOverlay;
+use crate::pinyin::{letter_mask_of_name, PinyinIndex};
 use crate::query::{
     as_single_ext_query, as_single_text_query, build_trigram_plan, compile_expr_with_opts,
-    eval_entry_with_dir, expr_needs_dir_table, expr_needs_name_bytes, parse_query_with_opts,
-    scan_block_substr, CompiledExpr, CompiledPred, SearchOptions, SortKey, TrigramPlan,
+    eval_entry_with_dir, expr_needs_dir_table, expr_needs_name_bytes, expr_required_pinyin_mask,
+    expr_uses_pinyin, parse_query_with_opts, scan_block_substr, CompiledExpr, CompiledPred,
+    SearchOptions, SortKey, TrigramPlan,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +213,7 @@ pub struct HybridEngine {
     ext_post_spans: Vec<u64>,
     ram: Option<InRamData>,
     dir_rank: OnceLock<Vec<u32>>,
+    pinyin_index: OnceLock<PinyinIndex>,
 }
 
 impl HybridEngine {
@@ -264,6 +267,7 @@ impl HybridEngine {
             ext_post_spans,
             ram,
             dir_rank: OnceLock::new(),
+            pinyin_index: OnceLock::new(),
         })
     }
 
@@ -299,6 +303,157 @@ impl HybridEngine {
 
     pub fn total_entries(&self) -> usize {
         self.header.num_entries()
+    }
+
+    pub fn pinyin_indexed_entries(&self) -> Option<usize> {
+        self.pinyin_index.get().map(PinyinIndex::len)
+    }
+
+    pub fn pinyin_memory_bytes(&self) -> usize {
+        self.pinyin_index.get().map_or(0, PinyinIndex::memory_bytes)
+    }
+
+    fn get_pinyin_index(&self) -> &PinyinIndex {
+        self.pinyin_index.get_or_init(|| self.build_pinyin_index())
+    }
+
+    fn build_pinyin_index(&self) -> PinyinIndex {
+        let nb = self.header.num_blocks();
+        let n = self.header.num_entries();
+        let paf = self.paf_slice();
+        let blob = self.names_blob_slice();
+
+        let mut total_non_ascii = 0usize;
+        let mut cand_blocks = Vec::new();
+        for b_idx in 0..nb {
+            let s = b_idx * BLOCK_SIZE;
+            let e = (s + BLOCK_SIZE).min(n);
+            let mut block_cnt = 0usize;
+            for &f in &paf[s..e] {
+                if (f & FLAG_NON_ASCII) != 0 {
+                    block_cnt += 1;
+                }
+            }
+            if block_cnt > 0 {
+                total_non_ascii += block_cnt;
+                cand_blocks.push(b_idx);
+            }
+        }
+
+        let mut entry_ids = Vec::with_capacity(total_non_ascii);
+        let mut name_offsets = Vec::with_capacity(total_non_ascii + 1);
+        let mut name_bytes = Vec::with_capacity(total_non_ascii.saturating_mul(24));
+        let mut letter_masks = Vec::with_capacity(total_non_ascii);
+        name_offsets.push(0);
+
+        let mut decomp = zstd::bulk::Decompressor::new().unwrap();
+        let mut raw_buf = Vec::with_capacity(32 * 1024);
+
+        for b_idx in cand_blocks {
+            let s = self.block_offsets[b_idx] as usize;
+            let e = self.block_offsets[b_idx + 1] as usize;
+            let rlen = self.raw_block_lens[b_idx] as usize;
+            raw_buf.resize(rlen, 0);
+            let got = decomp
+                .decompress_to_buffer(&blob[s..e], &mut raw_buf)
+                .expect("zstd decompress failed");
+            let raw = &raw_buf[..got];
+            let base_idx = b_idx * BLOCK_SIZE;
+            let mut local = 0usize;
+            let mut start = 0usize;
+            for (pos, &byte) in raw.iter().enumerate() {
+                if byte == 0 {
+                    let gid = base_idx + local;
+                    if gid < n && (paf[gid] & FLAG_NON_ASCII) != 0 {
+                        let nb_slice = &raw[start..pos];
+                        let s_cow = String::from_utf8_lossy(nb_slice);
+                        let mask = letter_mask_of_name(&s_cow);
+                        entry_ids.push(gid as u32);
+                        name_bytes.extend_from_slice(nb_slice);
+                        name_offsets.push(name_bytes.len() as u32);
+                        letter_masks.push(mask);
+                    }
+                    local += 1;
+                    start = pos + 1;
+                }
+            }
+        }
+        name_bytes.shrink_to_fit();
+
+        PinyinIndex {
+            entry_ids,
+            name_offsets,
+            name_bytes,
+            letter_masks,
+        }
+    }
+
+    /// Locates the index entry ID matching an exact full Windows path (e.g. from Run History)
+    /// using binary search on block-first sorted entry names.
+    pub fn find_entry_id_by_path(&self, full_path: &str) -> Option<u32> {
+        let trimmed = full_path.trim().trim_end_matches('\\');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (dir_str, name_str) = match trimmed.rfind('\\') {
+            Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+            None => ("", trimmed),
+        };
+        if name_str.is_empty() {
+            return None;
+        }
+        let nb = self.header.num_blocks();
+        if nb == 0 {
+            return None;
+        }
+        let n = self.header.num_entries();
+        let paf = self.paf_slice();
+        let name_target = name_str.as_bytes();
+
+        let block_starts: Vec<usize> = (0..nb).collect();
+        let first_ge = block_starts.partition_point(|&b| {
+            let raw = self.decompress_block(b);
+            let first = entry_name_from_block(&raw, 0);
+            cmp_ascii_ci(first, name_target) == std::cmp::Ordering::Less
+        });
+        let start_b = first_ge.saturating_sub(1);
+        let mut dir_buf = String::with_capacity(260);
+
+        for b_idx in start_b..nb {
+            let raw = self.decompress_block(b_idx);
+            let base_idx = b_idx * BLOCK_SIZE;
+            let mut local = 0usize;
+            let mut start = 0usize;
+            for (pos, &byte) in raw.iter().enumerate() {
+                if byte == 0 {
+                    let gid = base_idx + local;
+                    if gid >= n {
+                        break;
+                    }
+                    let ename = &raw[start..pos];
+                    match cmp_ascii_ci(ename, name_target) {
+                        std::cmp::Ordering::Less => {}
+                        std::cmp::Ordering::Greater => return None,
+                        std::cmp::Ordering::Equal => {
+                            let pid = paf[gid] & PARENT_MASK;
+                            if pid == PARENT_MASK {
+                                if dir_str.is_empty() {
+                                    return Some(gid as u32);
+                                }
+                            } else {
+                                self.reconstruct_dir_path(pid, &mut dir_buf);
+                                if dir_buf.eq_ignore_ascii_case(dir_str) {
+                                    return Some(gid as u32);
+                                }
+                            }
+                        }
+                    }
+                    local += 1;
+                    start = pos + 1;
+                }
+            }
+        }
+        None
     }
 
     pub fn private_heap_estimate_bytes(&self) -> usize {
@@ -857,6 +1012,7 @@ impl HybridEngine {
         cold_ssd: bool,
     ) -> (usize, u64, Vec<HitKey>, usize, u64) {
         let nb = self.header.num_blocks();
+        let pinyin_active = opts.pinyin && expr_uses_pinyin(compiled);
         let plan = build_trigram_plan(compiled);
         let mut plan_ssd_bytes = 0u64;
         let cand_blocks_opt = if cold_ssd {
@@ -869,23 +1025,22 @@ impl HybridEngine {
             self.eval_plan(&plan, &mut wrap, &mut plan_ssd_bytes)
         };
 
-        if let Some(ref cands) = cand_blocks_opt {
-            if cands.is_empty() {
-                let (total_hits, total_size, keys) =
-                    if overlay.is_some_and(|ov| !ov.added.is_empty()) {
-                        self.finalize_acc(
-                            ChunkAcc::new(opts, keep_limit),
-                            compiled,
-                            overlay,
-                            opts,
-                            keep_limit,
-                            None,
-                        )
-                    } else {
-                        (0, 0, Vec::new())
-                    };
-                return (total_hits, total_size, keys, 0, plan_ssd_bytes);
-            }
+        let skip_pass1 = cand_blocks_opt.as_ref().is_some_and(Vec::is_empty);
+        if skip_pass1 && !pinyin_active {
+            let (total_hits, total_size, keys) =
+                if overlay.is_some_and(|ov| !ov.added.is_empty()) {
+                    self.finalize_acc(
+                        ChunkAcc::new(opts, keep_limit),
+                        compiled,
+                        overlay,
+                        opts,
+                        keep_limit,
+                        None,
+                    )
+                } else {
+                    (0, 0, Vec::new())
+                };
+            return (total_hits, total_size, keys, 0, plan_ssd_bytes);
         }
 
         let single_text =
@@ -901,7 +1056,7 @@ impl HybridEngine {
         let ssd_bytes = AtomicU64::new(plan_ssd_bytes);
         let blob_base = self.header.names_blob_off();
 
-        let (blocks_scanned, merged_acc) = match cand_blocks_opt {
+        let (blocks_scanned, mut merged_acc) = match cand_blocks_opt {
             None => {
                 if cold_ssd {
                     let mut groups = Vec::with_capacity(128);
@@ -962,6 +1117,7 @@ impl HybridEngine {
                                         overlay,
                                         opts,
                                         dir_ranks,
+                                        pinyin_active,
                                         &mut local_ids,
                                         &mut acc,
                                     );
@@ -1032,6 +1188,7 @@ impl HybridEngine {
                                         overlay,
                                         opts,
                                         dir_ranks,
+                                        pinyin_active,
                                         &mut local_ids,
                                         &mut acc,
                                     );
@@ -1047,6 +1204,7 @@ impl HybridEngine {
                     (if meta_only { 0 } else { nb }, acc)
                 }
             }
+            Some(cands) if cands.is_empty() => (0, ChunkAcc::new(opts, keep_limit)),
             Some(cands) => {
                 let scanned = if meta_only { 0 } else { cands.len() };
                 if cold_ssd {
@@ -1137,6 +1295,7 @@ impl HybridEngine {
                                         overlay,
                                         opts,
                                         dir_ranks,
+                                        pinyin_active,
                                         &mut local_ids,
                                         &mut acc,
                                     );
@@ -1204,6 +1363,7 @@ impl HybridEngine {
                                         overlay,
                                         opts,
                                         dir_ranks,
+                                        pinyin_active,
                                         &mut local_ids,
                                         &mut acc,
                                     );
@@ -1220,6 +1380,64 @@ impl HybridEngine {
                 }
             }
         };
+
+        if pinyin_active {
+            let pidx = self.get_pinyin_index();
+            if !pidx.is_empty() {
+                let req_mask = expr_required_pinyin_mask(compiled);
+                let paf = self.paf_slice();
+                let exts = self.ext_id_slice();
+                let mtimes = self.mtime_sec_slice();
+                let chunk_sz = 1024usize;
+                let num_chunks = pidx.len().div_ceil(chunk_sz);
+                let pinyin_acc = (0..num_chunks)
+                    .into_par_iter()
+                    .fold(
+                        || ChunkAcc::new(opts, keep_limit),
+                        |mut acc, c| {
+                            let s = c * chunk_sz;
+                            let e = (s + chunk_sz).min(pidx.len());
+                            for i in s..e {
+                                if (pidx.letter_masks[i] & req_mask) != req_mask {
+                                    continue;
+                                }
+                                let gid = pidx.entry_ids[i] as usize;
+                                if overlay.is_some_and(|ov| ov.is_deleted(gid)) {
+                                    continue;
+                                }
+                                let f = paf[gid];
+                                let sz = self.entry_size(gid);
+                                let mt = mtimes[gid];
+                                if eval_entry_with_dir(
+                                    compiled,
+                                    pidx.name_at(i),
+                                    f,
+                                    exts[gid],
+                                    sz,
+                                    mt,
+                                    &mut |pid, out| self.reconstruct_dir_path(pid, out),
+                                ) {
+                                    self.push_entry_into_acc(
+                                        gid,
+                                        f,
+                                        sz,
+                                        mtimes,
+                                        opts,
+                                        dir_ranks,
+                                        &mut acc,
+                                    );
+                                }
+                            }
+                            acc
+                        },
+                    )
+                    .reduce(|| ChunkAcc::new(opts, keep_limit), |mut a, b| {
+                        a.merge_from(b);
+                        a
+                    });
+                merged_acc.merge_disjoint_sorted(pinyin_acc);
+            }
+        }
 
         let (total_hits, total_size, keys) =
             self.finalize_acc(merged_acc, compiled, overlay, opts, keep_limit, dir_ranks);
@@ -1298,6 +1516,7 @@ impl HybridEngine {
         overlay: Option<&DeltaOverlay>,
         opts: &SearchOptions,
         dir_ranks: Option<&[u32]>,
+        skip_non_ascii: bool,
         local_ids: &mut Vec<u16>,
         acc: &mut ChunkAcc,
     ) {
@@ -1315,6 +1534,9 @@ impl HybridEngine {
                     continue;
                 }
                 let f = paf[gid];
+                if skip_non_ascii && (f & FLAG_NON_ASCII) != 0 {
+                    continue;
+                }
                 let sz = self.entry_size(gid);
                 self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, acc);
             }
@@ -1330,19 +1552,21 @@ impl HybridEngine {
                     let gid = base_idx + local;
                     if gid < paf.len() && !overlay.is_some_and(|ov| ov.is_deleted(gid)) {
                         let f = paf[gid];
-                        let sz = self.entry_size(gid);
-                        let mt = mtimes[gid];
-                        let name = &raw[start..pos];
-                        if eval_entry_with_dir(
-                            compiled,
-                            name,
-                            f,
-                            exts[gid],
-                            sz,
-                            mt,
-                            &mut |pid, out| self.reconstruct_dir_path(pid, out),
-                        ) {
-                            self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, acc);
+                        if !(skip_non_ascii && (f & FLAG_NON_ASCII) != 0) {
+                            let sz = self.entry_size(gid);
+                            let mt = mtimes[gid];
+                            let name = &raw[start..pos];
+                            if eval_entry_with_dir(
+                                compiled,
+                                name,
+                                f,
+                                exts[gid],
+                                sz,
+                                mt,
+                                &mut |pid, out| self.reconstruct_dir_path(pid, out),
+                            ) {
+                                self.push_entry_into_acc(gid, f, sz, mtimes, opts, dir_ranks, acc);
+                            }
                         }
                     }
                     local += 1;
@@ -2301,6 +2525,71 @@ enum ChunkAccMode {
     LargeFlat,
 }
 
+fn merge_sorted_u32_limit(a: &[u32], b: &[u32], limit: usize, ascending: bool) -> Vec<u32> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    if a.is_empty() {
+        return if b.len() <= limit || ascending {
+            b.iter().copied().take(limit).collect()
+        } else {
+            b[b.len() - limit..].to_vec()
+        };
+    }
+    if b.is_empty() {
+        return if a.len() <= limit || ascending {
+            a.iter().copied().take(limit).collect()
+        } else {
+            a[a.len() - limit..].to_vec()
+        };
+    }
+    let cap = limit.min(a.len() + b.len());
+    let mut out = Vec::with_capacity(cap);
+    if ascending {
+        let mut ia = 0usize;
+        let mut ib = 0usize;
+        while out.len() < limit && ia < a.len() && ib < b.len() {
+            if a[ia] <= b[ib] {
+                out.push(a[ia]);
+                ia += 1;
+            } else {
+                out.push(b[ib]);
+                ib += 1;
+            }
+        }
+        while out.len() < limit && ia < a.len() {
+            out.push(a[ia]);
+            ia += 1;
+        }
+        while out.len() < limit && ib < b.len() {
+            out.push(b[ib]);
+            ib += 1;
+        }
+    } else {
+        let mut ia = a.len();
+        let mut ib = b.len();
+        while out.len() < limit && ia > 0 && ib > 0 {
+            if a[ia - 1] >= b[ib - 1] {
+                out.push(a[ia - 1]);
+                ia -= 1;
+            } else {
+                out.push(b[ib - 1]);
+                ib -= 1;
+            }
+        }
+        while out.len() < limit && ia > 0 {
+            out.push(a[ia - 1]);
+            ia -= 1;
+        }
+        while out.len() < limit && ib > 0 {
+            out.push(b[ib - 1]);
+            ib -= 1;
+        }
+        out.reverse();
+    }
+    out
+}
+
 fn merge_tail(dst: &mut Vec<u32>, src: Vec<u32>, limit: usize) {
     if limit == 0 {
         dst.clear();
@@ -2422,6 +2711,28 @@ impl ChunkAcc {
         }
     }
 
+    fn merge_disjoint_sorted(&mut self, other: Self) {
+        if self.mode != ChunkAccMode::FastName {
+            self.merge_from(other);
+            return;
+        }
+        self.count += other.count;
+        self.total_size = self.total_size.saturating_add(other.total_size);
+        if self.limit == 0 {
+            return;
+        }
+        self.fast_dirs =
+            merge_sorted_u32_limit(&self.fast_dirs, &other.fast_dirs, self.limit, self.ascending);
+        if self.folders_first {
+            self.fast_files = merge_sorted_u32_limit(
+                &self.fast_files,
+                &other.fast_files,
+                self.limit,
+                self.ascending,
+            );
+        }
+    }
+
     fn merge_from(&mut self, mut other: Self) {
         self.count += other.count;
         self.total_size = self.total_size.saturating_add(other.total_size);
@@ -2485,6 +2796,7 @@ mod tests {
             RawInputEntry { full_path: "D:\\work\\docs\\manual.pdf".into(), is_dir: false, size: Some(25_000_000), mtime_sec: 400 },
             RawInputEntry { full_path: "D:\\work\\docs\\draft_note.pdf".into(), is_dir: false, size: Some(1024), mtime_sec: 500 },
             RawInputEntry { full_path: "D:\\work\\docs\\中文文档.pdf".into(), is_dir: false, size: Some(5_000_000_000), mtime_sec: 600 },
+            RawInputEntry { full_path: "D:\\work\\docs\\FPGA设计文档.pdf".into(), is_dir: false, size: Some(2048), mtime_sec: 650 },
             RawInputEntry { full_path: "D:\\work\\kernel32_stub.dll".into(), is_dir: false, size: Some(4096), mtime_sec: 700 },
             RawInputEntry { full_path: "D:\\work\\FpgaTop.V".into(), is_dir: false, size: Some(300), mtime_sec: 800 },
         ]
@@ -2525,18 +2837,18 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let idx_path = dir.join("test.lthg");
         let summary = IndexBuilder::build(sample_entries(), &idx_path).unwrap();
-        assert_eq!(summary.total_entries, 8);
+        assert_eq!(summary.total_entries, 9);
 
         let mut eng = HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap();
 
         let queries = [
-            ("", SortKey::Name, true, true, 8),
+            ("", SortKey::Name, true, true, 9),
             ("kernel32", SortKey::Name, true, false, 1),
-            ("ext:pdf !draft", SortKey::Size, false, false, 2),
+            ("ext:pdf !draft", SortKey::Size, false, false, 3),
             ("ext:pdf size:>10mb", SortKey::Name, true, false, 2),
-            ("path:docs ext:pdf", SortKey::Name, true, false, 3),
+            ("path:docs ext:pdf", SortKey::Name, true, false, 4),
             ("中文", SortKey::Name, true, false, 1),
-            ("fp", SortKey::Name, true, false, 2),
+            ("fp", SortKey::Name, true, false, 3),
             ("no_such_item_xyz", SortKey::Name, true, false, 0),
         ];
 
@@ -2570,10 +2882,33 @@ mod tests {
                 },
                 None,
             );
-            assert_eq!(paged.total_hits, 3);
+            assert_eq!(paged.total_hits, 4);
             assert_eq!(paged.hits.len(), 1);
             assert_eq!(paged.hits[0].name, "manual.pdf");
-            assert_eq!(paged.total_size_bytes, 5_000_000_000 + 25_000_000 + 1024);
+            assert_eq!(paged.total_size_bytes, 5_000_000_000 + 25_000_000 + 2048 + 1024);
+
+            // Pinyin + mixed English queries across all 3 modes
+            for (pq, p_hits) in [
+                ("zw", 1usize),
+                ("wd", 2),
+                ("wendang", 2),
+                ("wend", 2),
+                ("fpga wd", 1),
+                ("fpgasjwd", 1),
+                ("ext:pdf wd", 2),
+                ("ext:pdf !fpga wd", 1),
+            ] {
+                let ps = eng.search(
+                    &SearchOptions {
+                        query: pq.into(),
+                        limit: 50,
+                        pinyin: true,
+                        ..Default::default()
+                    },
+                    None,
+                );
+                assert_eq!(ps.total_hits, p_hits, "pinyin mode={mode:?} query={pq}");
+            }
 
             // Match case + regex + whole word
             let mc = eng.search(
@@ -2604,15 +2939,31 @@ mod tests {
                 },
                 None,
             );
-            assert_eq!(ww.total_hits, 0); // "fpga_top" has '_' so whole word "fpga" doesn't match
+            assert_eq!(ww.total_hits, 1); // "FPGA设计文档.pdf" matches; "fpga_top" has '_'
+
+            let ww0 = eng.search(
+                &SearchOptions {
+                    query: "kernel32".into(),
+                    whole_word: true,
+                    ..Default::default()
+                },
+                None,
+            );
+            assert_eq!(ww0.total_hits, 0); // "kernel32_stub" has '_'
         }
 
-        // Virtual search + materialize
+        // Virtual search + materialize + find_entry_id_by_path
         eng.switch_mode(StorageMode::SsdMmap).unwrap();
         let virt = eng.search_virtual(&SearchOptions::default(), 1000, None);
-        assert_eq!(virt.visible_count(), 8);
+        assert_eq!(virt.visible_count(), 9);
         let row0 = eng.materialize_entry(virt.entry_id_at(0).unwrap(), None);
         assert!(!row0.name.is_empty());
+        let fp_eid = eng
+            .find_entry_id_by_path(r"D:\work\docs\FPGA设计文档.pdf")
+            .unwrap();
+        assert_eq!(eng.materialize_entry(fp_eid, None).name, "FPGA设计文档.pdf");
+        assert!(eng.find_entry_id_by_path(r"D:\work\docs").is_some());
+        assert!(eng.find_entry_id_by_path(r"D:\nonexistent\a.txt").is_none());
 
         // DeltaOverlay
         let mut ov = DeltaOverlay::new(eng.total_entries());
@@ -2663,8 +3014,13 @@ mod tests {
             } else {
                 ((i as u64 * 7919) % 10_000_000) + 128
             };
+            let fname = if i % 40 == 0 {
+                format!("{parent}\\设计文档_{:05}.bin", (i * 37) % 12_000)
+            } else {
+                format!("{parent}\\item_{:05}.bin", (i * 37) % 12_000)
+            };
             entries.push(RawInputEntry {
-                full_path: format!("{parent}\\item_{:05}.bin", (i * 37) % 12_000),
+                full_path: fname,
                 is_dir: false,
                 size: Some(sz),
                 mtime_sec: 1_700_000_000 + ((i * 53) % 500_000),
@@ -2774,6 +3130,26 @@ mod tests {
             let ids1: Vec<u32> = (0..n).map(|r| v1.entry_id_at(r).unwrap()).collect();
             let ids2: Vec<u32> = (0..n).map(|r| v2.entry_id_at(r).unwrap()).collect();
             assert_eq!(ids1, ids2);
+        }
+
+        // Verify Stage 1 vs Stage 2 Name ASC/DESC prefix consistency with Pinyin merge_disjoint_sorted
+        for ascending in [true, false] {
+            let popts = SearchOptions {
+                query: "0".into(),
+                limit: 5000,
+                sort: SortKey::Name,
+                ascending,
+                pinyin: true,
+                folders_first: true,
+                ..Default::default()
+            };
+            let pv1 = eng.search_virtual(&popts, 128, None);
+            let pv2 = eng.search_virtual(&popts, 5000, None);
+            assert!(pv1.total_hits > 128);
+            assert_eq!(pv1.total_hits, pv2.total_hits);
+            let pids1: Vec<u32> = (0..128).map(|r| pv1.entry_id_at(r).unwrap()).collect();
+            let pids2: Vec<u32> = (0..128).map(|r| pv2.entry_id_at(r).unwrap()).collect();
+            assert_eq!(pids1, pids2, "Pinyin Name merge Stage 1/2 mismatch asc={ascending}");
         }
 
         drop(eng);

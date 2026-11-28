@@ -41,6 +41,7 @@ Search Options:
   --whole-word            Whole-word match
   --match-path            Match against full path
   --regex                 Treat query as regular expression
+  --pinyin                Enable Chinese Pinyin + English mixed matching
   --sort name|path|size|modified
   --desc                  Sort descending
   --folders-first         Group folders before files
@@ -116,6 +117,7 @@ fn main() {
     let mut whole_word = false;
     let mut match_path = false;
     let mut regex = false;
+    let mut pinyin = false;
     let mut limit = 50usize;
     let mut offset = 0usize;
     let mut runs = 9usize;
@@ -146,6 +148,7 @@ fn main() {
             "--whole-word" => whole_word = true,
             "--match-path" => match_path = true,
             "--regex" => regex = true,
+            "--pinyin" => pinyin = true,
             "--limit" => { i += 1; if i < args.len() { limit = args[i].parse().unwrap_or(50); } }
             "--offset" => { i += 1; if i < args.len() { offset = args[i].parse().unwrap_or(0); } }
             "--runs" => { i += 1; if i < args.len() { runs = args[i].parse().unwrap_or(9); } }
@@ -397,6 +400,7 @@ fn main() {
                 whole_word,
                 match_path,
                 regex,
+                pinyin,
                 compute_total_size,
             };
 

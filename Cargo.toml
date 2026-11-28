@@ -23,6 +23,7 @@ hashbrown = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 regex = { version = "1.12", default-features = false, features = ["std", "perf", "unicode-case"] }
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 windows-sys = "0.61"
 
 [profile.release]

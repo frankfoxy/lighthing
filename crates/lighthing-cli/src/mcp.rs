@@ -82,6 +82,7 @@ fn build_search_opts(args: &Value, default_limit: usize, compute_total_size: boo
             .and_then(Value::as_bool)
             .unwrap_or(false),
         regex: args.get("regex").and_then(Value::as_bool).unwrap_or(false),
+        pinyin: args.get("pinyin").and_then(Value::as_bool).unwrap_or(false),
         compute_total_size,
     }
 }
@@ -222,7 +223,8 @@ pub fn run_mcp_server(index_path: &Path, mode: StorageMode) -> io::Result<()> {
                                 "offset": { "type": "integer", "default": 0 },
                                 "match_case": { "type": "boolean" },
                                 "match_path": { "type": "boolean" },
-                                "regex": { "type": "boolean" }
+                                "regex": { "type": "boolean" },
+                                "pinyin": { "type": "boolean", "description": "Enable Chinese Pinyin + English mixed matching" }
                             }
                         }
                     },
@@ -236,7 +238,8 @@ pub fn run_mcp_server(index_path: &Path, mode: StorageMode) -> io::Result<()> {
                                 "ext": { "type": "string" },
                                 "in_dir": { "type": "string" },
                                 "files_only": { "type": "boolean" },
-                                "dirs_only": { "type": "boolean" }
+                                "dirs_only": { "type": "boolean" },
+                                "pinyin": { "type": "boolean", "description": "Enable Chinese Pinyin + English mixed matching" }
                             }
                         }
                     },

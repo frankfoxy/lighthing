@@ -1,11 +1,12 @@
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY, FF_DONTCARE, FW_BOLD,
     FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::UI::Controls::{
     SetWindowTheme, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW,
@@ -16,8 +17,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext, ImmSetOpenStatus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE,
+    LoadIconW, LoadImageW, SendMessageW, SetWindowPos, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
 };
 
 use crate::config::HighlightStyle;
@@ -39,6 +40,10 @@ pub struct ThemePalette {
     pub hl_fg: u32,
     pub hl_bg: u32,
     pub hl_use_bg: bool,
+    pub header_bg: u32,
+    pub header_hot_bg: u32,
+    pub header_fg: u32,
+    pub header_border: u32,
 }
 
 impl ThemePalette {
@@ -60,6 +65,10 @@ impl ThemePalette {
                 hl_fg,
                 hl_bg,
                 hl_use_bg: true,
+                header_bg: rgb(32, 32, 32),
+                header_hot_bg: rgb(48, 48, 48),
+                header_fg: rgb(232, 232, 232),
+                header_border: rgb(56, 56, 56),
             }
         } else {
             Self {
@@ -74,6 +83,10 @@ impl ThemePalette {
                 hl_fg: rgb(0, 0, 0),
                 hl_bg: rgb(253, 230, 138),
                 hl_use_bg: true,
+                header_bg: rgb(243, 243, 243),
+                header_hot_bg: rgb(229, 243, 255),
+                header_fg: rgb(30, 30, 30),
+                header_border: rgb(212, 212, 212),
             }
         }
     }
@@ -234,5 +247,44 @@ pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// Loads embedded icon resource ID 1 at the requested pixel size, falling back to `IDI_APPLICATION`.
+pub fn load_app_icon(hinst: HINSTANCE, size_px: i32) -> HICON {
+    unsafe {
+        let h = LoadImageW(
+            hinst,
+            std::ptr::without_provenance::<u16>(1),
+            IMAGE_ICON,
+            size_px,
+            size_px,
+            LR_DEFAULTCOLOR,
+        );
+        if !h.is_null() {
+            return h as HICON;
+        }
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    }
+}
+
+/// Configures Windows 10/11 undocumented `uxtheme.dll` dark popup menu mode so both Lighthing
+/// and Windows Explorer Shell `IContextMenu` render with native dark backgrounds.
+pub fn enable_dark_menus(dark: bool) {
+    unsafe {
+        let hmod = LoadLibraryW(wide("uxtheme.dll").as_ptr());
+        if hmod.is_null() {
+            return;
+        }
+        // Ordinal 135: SetPreferredAppMode(i32) -> i32  (2 = ForceDark, 3 = ForceLight)
+        if let Some(proc_135) = GetProcAddress(hmod, 135usize as *const u8) {
+            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc_135);
+            let _ = set_mode(if dark { 2 } else { 3 });
+        }
+        // Ordinal 136: FlushMenuThemes()
+        if let Some(proc_136) = GetProcAddress(hmod, 136usize as *const u8) {
+            let flush: unsafe extern "system" fn() = std::mem::transmute(proc_136);
+            flush();
+        }
     }
 }

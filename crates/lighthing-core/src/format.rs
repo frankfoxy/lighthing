@@ -236,6 +236,10 @@ impl DirTable {
     }
 
     pub fn build_path_match_bitset(&self, needle_lower: &str) -> Vec<u64> {
+        self.build_path_match_bitset_opts(needle_lower, false)
+    }
+
+    pub fn build_path_match_bitset_opts(&self, needle_lower: &str, pinyin: bool) -> Vec<u64> {
         let m = self.dir_parent.len();
         let words = m.div_ceil(64);
         let mut bits = vec![0u64; words];
@@ -258,7 +262,7 @@ impl DirTable {
                     for bit in 0..limit {
                         let d = (w_dir + bit) as u32;
                         self.reconstruct_dir_path(d, &mut path_buf);
-                        let matched = if is_ascii {
+                        let mut matched = if is_ascii {
                             contains_ascii_ci(path_buf.as_bytes(), needle_bytes)
                         } else {
                             lower_buf.clear();
@@ -269,6 +273,9 @@ impl DirTable {
                             }
                             lower_buf.contains(needle_lower)
                         };
+                        if !matched && pinyin && !path_buf.is_ascii() {
+                            matched = crate::pinyin::matches_pinyin(&path_buf, needle_lower);
+                        }
                         if matched {
                             mask |= 1u64 << bit;
                         }

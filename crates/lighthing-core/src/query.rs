@@ -28,6 +28,7 @@ pub struct SearchOptions {
     pub whole_word: bool,
     pub match_path: bool,
     pub regex: bool,
+    pub pinyin: bool,
     pub compute_total_size: bool,
 }
 
@@ -44,6 +45,7 @@ impl Default for SearchOptions {
             whole_word: false,
             match_path: false,
             regex: false,
+            pinyin: false,
             compute_total_size: false,
         }
     }
@@ -86,6 +88,7 @@ pub enum CompiledPred {
         match_case: bool,
         whole_word: bool,
         match_path: bool,
+        pinyin: bool,
         dir_bitset: Option<Vec<u64>>,
     },
     PathMask { bitset: Vec<u64> },
@@ -543,8 +546,9 @@ pub fn compile_expr_with_opts(
             lower,
             is_ascii,
         } => {
+            let use_pinyin = opts.pinyin && !opts.match_case && !opts.whole_word;
             let dir_bitset = if opts.match_path && !opts.match_case && !opts.whole_word {
-                Some(dirs.build_path_match_bitset(lower))
+                Some(dirs.build_path_match_bitset_opts(lower, use_pinyin))
             } else {
                 None
             };
@@ -555,6 +559,7 @@ pub fn compile_expr_with_opts(
                 match_case: opts.match_case,
                 whole_word: opts.whole_word,
                 match_path: opts.match_path,
+                pinyin: use_pinyin,
                 dir_bitset,
             })
         }
@@ -631,6 +636,34 @@ pub fn as_single_ext_query(c: &CompiledExpr) -> Option<&[u16]> {
     match c {
         CompiledExpr::Pred(CompiledPred::ExtIds { ids }) => Some(ids.as_slice()),
         _ => None,
+    }
+}
+
+/// Returns `true` if evaluating `c` uses Pinyin matching on non-ASCII entries.
+pub fn expr_uses_pinyin(c: &CompiledExpr) -> bool {
+    match c {
+        CompiledExpr::All => false,
+        CompiledExpr::And(parts) | CompiledExpr::Or(parts) => parts.iter().any(expr_uses_pinyin),
+        CompiledExpr::Not(inner) => expr_uses_pinyin(inner),
+        CompiledExpr::Pred(CompiledPred::Text { pinyin, .. }) => *pinyin,
+        _ => false,
+    }
+}
+
+/// Returns a necessary 26-bit lowercase ASCII letter bitmask required for any candidate
+/// in `PinyinIndex` to satisfy `c` (used as an O(1) prefilter before DP matching).
+pub fn expr_required_pinyin_mask(c: &CompiledExpr) -> u32 {
+    match c {
+        CompiledExpr::And(parts) => parts
+            .iter()
+            .fold(0u32, |acc, p| acc | expr_required_pinyin_mask(p)),
+        CompiledExpr::Pred(CompiledPred::Text {
+            lower,
+            pinyin: true,
+            match_path: false,
+            ..
+        }) => crate::pinyin::query_ascii_letter_mask(lower),
+        _ => 0,
     }
 }
 
@@ -980,6 +1013,7 @@ where
                 match_case,
                 whole_word,
                 match_path,
+                pinyin,
                 dir_bitset,
             } => {
                 if *match_path {
@@ -1008,8 +1042,12 @@ where
                             return contains_whole_word(dir_s.as_bytes(), target, *match_case);
                         } else if *match_case {
                             return dir_s.contains(raw.as_str());
+                        } else if dir_s.to_lowercase().contains(lower.as_str()) {
+                            return true;
+                        } else if *pinyin && !dir_s.is_ascii() {
+                            return crate::pinyin::matches_pinyin(&dir_s, lower.as_str());
                         } else {
-                            return dir_s.to_lowercase().contains(lower.as_str());
+                            return false;
                         }
                     }
                 }
@@ -1030,12 +1068,20 @@ where
                 } else if *match_case {
                     memchr::memmem::find(name, raw.as_bytes()).is_some()
                 } else if *is_ascii {
-                    contains_ascii_ci(name, lower.as_bytes())
+                    if contains_ascii_ci(name, lower.as_bytes()) {
+                        true
+                    } else if *pinyin && (parent_and_flags & FLAG_NON_ASCII) != 0 {
+                        let s = unsafe { std::str::from_utf8_unchecked(name) };
+                        crate::pinyin::matches_pinyin(s, lower.as_str())
+                    } else {
+                        false
+                    }
                 } else if (parent_and_flags & FLAG_NON_ASCII) == 0 {
                     false
                 } else {
                     let s = unsafe { std::str::from_utf8_unchecked(name) };
                     s.to_lowercase().contains(lower.as_str())
+                        || (*pinyin && crate::pinyin::matches_pinyin(s, lower.as_str()))
                 }
             }
         },
@@ -1142,8 +1188,12 @@ fn eval_expr_on_path(
                 contains_whole_word(target.as_bytes(), pat, opts.match_case)
             } else if opts.match_case {
                 target.contains(raw.as_str())
+            } else if target.to_lowercase().contains(lower.as_str()) {
+                true
+            } else if opts.pinyin && !target.is_ascii() {
+                crate::pinyin::matches_pinyin(target, lower.as_str())
             } else {
-                target.to_lowercase().contains(lower.as_str())
+                false
             }
         }
     }
@@ -1201,11 +1251,22 @@ mod tests {
             &SearchOptions {
                 query: "FpgaTop".into(),
                 match_case: true,
-                ..base
+                ..base.clone()
             },
             r"C:\Projects\fpgatop.v",
             false,
             Some(10),
+            1000
+        ));
+        assert!(matches_path_query(
+            &SearchOptions {
+                query: "fpga wd".into(),
+                pinyin: true,
+                ..base
+            },
+            r"D:\Docs\FPGA设计文档.pdf",
+            false,
+            Some(1024),
             1000
         ));
     }
