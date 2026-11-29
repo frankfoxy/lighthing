@@ -16,7 +16,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
     GetDC, GetDIBits, GetObjectW, GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, LineTo,
-    MoveToEx, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode, SetStretchBltMode,
+    MoveToEx, ReleaseDC, RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkMode, SetStretchBltMode,
     SetTextColor, StretchDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HALFTONE, HBITMAP,
@@ -50,7 +50,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetScrollInfo, LoadCursorW, MoveWindow, PostMessageW,
+    GetClientRect, GetCursorPos, GetScrollInfo, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW,
     RegisterClassExW, SendMessageW, SetCursor, SetWindowPos, ShowWindow, TrackPopupMenu,
     CREATESTRUCTW, CS_DBLCLKS, GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, MF_GRAYED, MF_STRING,
     SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
@@ -1998,6 +1998,7 @@ struct PaneState {
     vid_btn_rects: [RECT; 7],
     vid_hot_btn: Option<usize>,
     vid_hot_scrub: bool,
+    vid_mouse_inside: bool,
     vid_scrubbing: bool,
     vid_last_scrub_send: Instant,
     vid_scrub_preview_hns: Option<i64>,
@@ -2648,7 +2649,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
             DrawTextW(hdc, wi.as_ptr(), (wi.len() - 1) as i32, &mut rf, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         PreviewContent::Video(v) => {
-            // Maximize visual area: video occupies the entire body; controls float translucently at the bottom
+            // Maximize visual area: video occupies the entire body; controls appear translucently on hover/scrub
             let canvas_rc = RECT {
                 left: body.left + scale(4, dpi),
                 top: body.top + scale(4, dpi),
@@ -2658,7 +2659,12 @@ unsafe fn paint_pane(st: &mut PaneState) {
             st.vid_canvas_rc = canvas_rc;
             paint_image_fitted(hdc, &canvas_rc, &v.frame.image, st.dark, dpi);
 
-            let body_h = (body.bottom - body.top).max(1);
+            if !(st.vid_mouse_inside || st.vid_scrubbing) {
+                st.vid_hud_rc = zero_rc;
+                st.vid_scrub_rc = zero_rc;
+                st.vid_btn_rects = [zero_rc; 7];
+            } else {
+                let body_h = (body.bottom - body.top).max(1);
             let hud_h = scale(64, dpi).min(body_h);
             let min_hud_w = scale(220, dpi).min((w - scale(8, dpi)).max(1));
             let hud_w = (w - scale(16, dpi)).clamp(min_hud_w, scale(430, dpi));
@@ -2782,6 +2788,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
                 st.font_bold,
                 st.font_micro,
             );
+            }
         }
         PreviewContent::Code {
             plain_lines,
@@ -3382,6 +3389,8 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 TrackMouseEvent(&mut tme);
                 st.tracking_mouse = true;
             }
+            let entered_vid = !st.vid_mouse_inside;
+            st.vid_mouse_inside = true;
             let hw = pt_in_rect(&st.btn_wrap_rect, pt);
             let hh = pt_in_rect(&st.btn_hover_rect, pt);
             let hm = pt_in_rect(&st.btn_mode_rect, pt);
@@ -3529,6 +3538,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 || hc != st.hot_close
                 || new_vid_hot_btn != st.vid_hot_btn
                 || new_vid_hot_scrub != st.vid_hot_scrub
+                || (entered_vid && matches!(st.content, PreviewContent::Video(_)))
             {
                 st.hot_wrap = hw;
                 st.hot_hover = hh;
@@ -3543,6 +3553,8 @@ unsafe extern "system" fn preview_pane_wnd_proc(
         }
         WM_MOUSELEAVE => {
             st.tracking_mouse = false;
+            let left_vid = st.vid_mouse_inside;
+            st.vid_mouse_inside = false;
             hide_pane_tip(st);
             if st.hot_wrap
                 || st.hot_hover
@@ -3551,6 +3563,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 || st.hot_close
                 || st.vid_hot_btn.is_some()
                 || st.vid_hot_scrub
+                || (left_vid && matches!(st.content, PreviewContent::Video(_)))
             {
                 st.hot_wrap = false;
                 st.hot_hover = false;
@@ -3641,6 +3654,9 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 };
                 st.vid_scrubbing = false;
                 ReleaseCapture();
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut cr);
+                st.vid_mouse_inside = pt_in_rect(&cr, pt);
                 if let PreviewContent::Video(v) = &st.content {
                     let hns = scrub_x_to_hns(&st.vid_scrub_rc, pt.x, v.meta.duration_hns);
                     st.vid_scrub_preview_hns = None;
@@ -3807,6 +3823,24 @@ unsafe extern "system" fn preview_pane_wnd_proc(
     }
 }
 
+unsafe fn is_cursor_inside_pane(hwnd: HWND) -> bool {
+    if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+        return false;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    if GetCursorPos(&mut pt) == 0 {
+        return false;
+    }
+    if ScreenToClient(hwnd, &mut pt) == 0 {
+        return false;
+    }
+    let mut cr: RECT = std::mem::zeroed();
+    if GetClientRect(hwnd, &mut cr) == 0 {
+        return false;
+    }
+    pt_in_rect(&cr, pt)
+}
+
 unsafe fn start_preview_load(
     st: &mut PaneState,
     path: &Path,
@@ -3829,6 +3863,7 @@ unsafe fn start_preview_load(
     st.vid_scrub_preview_hns = None;
     st.vid_hot_btn = None;
     st.vid_hot_scrub = false;
+    st.vid_mouse_inside = is_cursor_inside_pane(st.hwnd);
     st.visual_rows.clear();
     st.sel_anchor = None;
     st.sel_caret = None;
@@ -4036,6 +4071,7 @@ impl PreviewPane {
                 vid_btn_rects: [zero_rc; 7],
                 vid_hot_btn: None,
                 vid_hot_scrub: false,
+                vid_mouse_inside: false,
                 vid_scrubbing: false,
                 vid_last_scrub_send: Instant::now(),
                 vid_scrub_preview_hns: None,
@@ -4283,6 +4319,7 @@ impl PreviewPane {
             st.vid_scrub_preview_hns = None;
             st.vid_hot_btn = None;
             st.vid_hot_scrub = false;
+            st.vid_mouse_inside = is_cursor_inside_pane(st.hwnd);
             if let Some(mut sh) = st.shell_host.take() {
                 sh.unload();
             }
