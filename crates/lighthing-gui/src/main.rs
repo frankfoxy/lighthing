@@ -298,9 +298,9 @@ const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
 
 const FILTERS: [(&str, &str); 10] = [
-    ("Everything", ""),
+    ("All", ""),
     ("Folder", "folder:"),
-    ("Files", "file:"),
+    ("File", "file:"),
     ("Audio", "ext:mp3;wav;flac;aac;ogg;m4a;wma"),
     ("Compressed", "ext:zip;7z;rar;tar;gz;xz;bz2;zst"),
     ("Document", "ext:pdf;doc;docx;xls;xlsx;ppt;pptx;md;txt;rtf;csv"),
@@ -1210,6 +1210,8 @@ fn composed_query_parts(st: &GuiState) -> (String, String) {
         raw.clone()
     } else if raw.trim().is_empty() {
         prefix.to_string()
+    } else if !st.regex && raw.contains('|') {
+        format!("{prefix} ({raw})")
     } else {
         format!("{prefix} {raw}")
     };
@@ -1686,7 +1688,7 @@ fn layout_children(st: &GuiState) {
             } else {
                 pad * 2 + edit_w
             };
-            MoveWindow(st.hwnd_filter, fx, pad, filter_w, scale(240, dpi), 1);
+            MoveWindow(st.hwnd_filter, fx, pad, filter_w, scale(260, dpi), 1);
         } else {
             ShowWindow(st.hwnd_filter, SW_HIDE);
         }
@@ -2831,6 +2833,14 @@ fn draw_highlighted_subitem(
             );
         }
         RestoreDC(hdc, saved);
+    }
+}
+
+fn next_status_bar_filter(current: usize) -> usize {
+    match current {
+        0 => 1, // All -> Folder
+        1 => 2, // Folder -> File
+        _ => 0, // File (2) or any specialized filter (3..=9) -> All
     }
 }
 
@@ -4126,11 +4136,7 @@ unsafe extern "system" fn status_bar_wnd_proc(
                     4 => handle_command(st, CMD_SEARCH_REGEX),
                     5 => handle_command(st, CMD_SEARCH_PINYIN),
                     6 => {
-                        let next = if st.filter_idx != 0 {
-                            0
-                        } else {
-                            st.last_active_filter.max(1)
-                        };
+                        let next = next_status_bar_filter(st.filter_idx);
                         set_filter_index(st, next);
                     }
                     7 => {
@@ -4294,7 +4300,7 @@ unsafe extern "system" fn wnd_proc(
                 0,
                 0,
                 134,
-                240,
+                260,
                 hwnd,
                 ID_FILTER as _,
                 hinst,
@@ -6518,5 +6524,23 @@ fn main() {
         unsafe {
             OleUninitialize();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_all_folder_file_and_cycle() {
+        assert_eq!(FILTERS[0], ("All", ""));
+        assert_eq!(FILTERS[1], ("Folder", "folder:"));
+        assert_eq!(FILTERS[2], ("File", "file:"));
+
+        assert_eq!(next_status_bar_filter(0), 1);
+        assert_eq!(next_status_bar_filter(1), 2);
+        assert_eq!(next_status_bar_filter(2), 0);
+        assert_eq!(next_status_bar_filter(3), 0);
+        assert_eq!(next_status_bar_filter(9), 0);
     }
 }

@@ -436,7 +436,7 @@ pub fn filter_accent_color(idx: usize, dark: bool) -> u32 {
     if dark {
         match idx {
             1 => rgb(245, 158, 11),  // Folder - amber
-            2 => rgb(148, 163, 184), // Files - slate
+            2 => rgb(96, 165, 250),  // File - blue
             3 => rgb(167, 139, 250), // Audio - violet
             4 => rgb(251, 146, 60),  // Compressed - orange
             5 => rgb(56, 189, 248),  // Document - sky
@@ -444,12 +444,12 @@ pub fn filter_accent_color(idx: usize, dark: bool) -> u32 {
             7 => rgb(244, 114, 182), // Image - pink
             8 => rgb(248, 113, 113), // Video - coral
             9 => rgb(45, 212, 191),  // Code/EDA - teal
-            _ => rgb(156, 163, 175), // Everything - gray
+            _ => rgb(156, 163, 175), // All - gray
         }
     } else {
         match idx {
             1 => rgb(217, 119, 6),
-            2 => rgb(71, 85, 105),
+            2 => rgb(37, 99, 235),
             3 => rgb(124, 58, 237),
             4 => rgb(234, 88, 12),
             5 => rgb(2, 132, 199),
@@ -469,7 +469,7 @@ fn draw_filter_icon_aa(cv: &mut Canvas, x0: f32, y0: f32, sz: f32, idx: usize, c
 
     match idx {
         0 => {
-            // Everything: 2x2 rounded grid; bottom-right filled 35%
+            // All: 2x2 rounded grid; bottom-right filled 35%
             let sw = (1.3 * s).max(1.0);
             let r = 1.0 * s;
             let (ax, ay) = p(1.8, 1.8);
@@ -500,7 +500,7 @@ fn draw_filter_icon_aa(cv: &mut Canvas, x0: f32, y0: f32, sz: f32, idx: usize, c
             cv.stroke_polyline_aa(&pts, true, (1.25 * s).max(1.0), color, 1.0);
         }
         2 => {
-            // Files: page + folded corner
+            // File: page + folded corner
             let pts = [p(3.0, 1.8), p(8.3, 1.8), p(11.2, 4.7), p(11.2, 12.2), p(3.0, 12.2)];
             let sw = (1.25 * s).max(1.0);
             cv.stroke_polyline_aa(&pts, true, sw, color, 1.0);
@@ -1425,7 +1425,7 @@ pub fn draw_filter_combo_item(
             right: (w - scale(4, dpi)).max(left),
             bottom: h,
         };
-        let label = names.get(idx).copied().unwrap_or("Everything");
+        let label = names.get(idx).copied().unwrap_or("All");
         let ws = wide(label);
         DrawTextW(
             hdc_mem,

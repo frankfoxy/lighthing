@@ -119,7 +119,7 @@ impl I18n {
             "filter.video",
             "filter.code_eda",
         ];
-        KEYS.get(idx).map(|k| self.t(k)).unwrap_or("Everything")
+        KEYS.get(idx).map(|k| self.t(k)).unwrap_or("All")
     }
 }
 
@@ -184,6 +184,25 @@ mod tests {
             loc.tf("status.ram", &[("mib", "18.3")]),
             "RAM 18.3M"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_names_all_folder_file() {
+        let dir = std::env::temp_dir().join("lighthing_i18n_filters_test");
+        let _ = fs::remove_dir_all(&dir);
+
+        let en = I18n::load_with_dir("en-US", &dir);
+        assert_eq!(en.filter_name(0), "All");
+        assert_eq!(en.filter_name(1), "Folder");
+        assert_eq!(en.filter_name(2), "File");
+        assert_eq!(en.filter_name(99), "All");
+
+        let zh = I18n::load_with_dir("zh-CN", &dir);
+        assert_eq!(zh.filter_name(0), "全部 (All)");
+        assert_eq!(zh.filter_name(1), "文件夹 (Folder)");
+        assert_eq!(zh.filter_name(2), "文件 (File)");
 
         let _ = fs::remove_dir_all(&dir);
     }
