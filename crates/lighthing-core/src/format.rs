@@ -33,14 +33,29 @@ pub const FLAG_SIZE_OVERFLOW: u32 = 1 << 25;
 pub const FLAG_NON_ASCII: u32 = 1 << 26;
 pub const FLAG_SIZE_UNKNOWN: u32 = 1 << 27;
 
+const fn make_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78u32 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32C_TABLE: [u32; 256] = make_crc32c_table();
+
 pub fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78u32 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32C_TABLE[((crc as u8) ^ b) as usize];
     }
     !crc
 }
@@ -866,6 +881,19 @@ pub fn cmp_ascii_ci(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 }
 
 #[inline]
+pub fn cmp_ascii_ci_only(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let min_len = a.len().min(b.len());
+    for i in 0..min_len {
+        let ca = a[i].to_ascii_lowercase();
+        let cb = b[i].to_ascii_lowercase();
+        if ca != cb {
+            return ca.cmp(&cb);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[inline]
 pub fn read_u64_slice_copy(src: &[u8]) -> Vec<u64> {
     let n = src.len() / 8;
     let mut out = vec![0u64; n];
@@ -893,4 +921,17 @@ pub fn read_u16_slice_copy(src: &[u8]) -> Vec<u16> {
         copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr() as *mut u8, n * 2);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32c_and_cmp_ascii_ci_only_basics() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(cmp_ascii_ci_only(b"Foo", b"foo"), std::cmp::Ordering::Equal);
+        assert_eq!(cmp_ascii_ci_only(b"abc", b"abd"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_ascii_ci_only(b"abcd", b"abc"), std::cmp::Ordering::Greater);
+    }
 }

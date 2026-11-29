@@ -120,6 +120,7 @@ impl DeltaSnapshot {
 pub struct DeltaOverlay {
     snap: DeltaSnapshot,
     added_by_path: HashMap<String, usize>,
+    added_ancestor_counts: HashMap<String, usize>,
 }
 
 impl Deref for DeltaOverlay {
@@ -136,6 +137,7 @@ impl DeltaOverlay {
         Self {
             snap: DeltaSnapshot::new(base_entries),
             added_by_path: HashMap::new(),
+            added_ancestor_counts: HashMap::new(),
         }
     }
 
@@ -147,9 +149,40 @@ impl DeltaOverlay {
         self.snap.tombstones = Arc::new(vec![0u64; base_entries.div_ceil(64)]);
         self.snap.added = Arc::new(Vec::new());
         self.added_by_path.clear();
+        self.added_ancestor_counts.clear();
         self.snap.live_added_count = 0;
         self.snap.deleted_count = 0;
         self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
+    }
+
+    fn inc_ancestors(&mut self, key: &str) {
+        let bytes = key.as_bytes();
+        for (pos, &b) in bytes.iter().enumerate() {
+            if b == b'\\' && pos > 0 {
+                let anc = &key[..pos];
+                if let Some(cnt) = self.added_ancestor_counts.get_mut(anc) {
+                    *cnt += 1;
+                } else {
+                    self.added_ancestor_counts.insert(anc.to_string(), 1);
+                }
+            }
+        }
+    }
+
+    fn dec_ancestors(&mut self, key: &str) {
+        let bytes = key.as_bytes();
+        for (pos, &b) in bytes.iter().enumerate() {
+            if b == b'\\' && pos > 0 {
+                let anc = &key[..pos];
+                if let Some(cnt) = self.added_ancestor_counts.get_mut(anc) {
+                    if *cnt <= 1 {
+                        self.added_ancestor_counts.remove(anc);
+                    } else {
+                        *cnt -= 1;
+                    }
+                }
+            }
+        }
     }
 
     pub fn apply_delete(&mut self, base_id: usize) -> bool {
@@ -214,7 +247,7 @@ impl DeltaOverlay {
                 }
             }
             let added = Arc::make_mut(&mut self.snap.added);
-            if let Some(ent) = added.get_mut(idx) {
+            let resurrected = if let Some(ent) = added.get_mut(idx) {
                 let was_deleted = ent.deleted;
                 ent.name = name;
                 ent.parent_path = parent_path;
@@ -228,8 +261,14 @@ impl DeltaOverlay {
                     self.snap.live_added_count += 1;
                 }
                 self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
-                return true;
+                was_deleted
+            } else {
+                false
+            };
+            if resurrected {
+                self.inc_ancestors(&key);
             }
+            return true;
         }
 
         for &base_id in base_ids {
@@ -248,7 +287,8 @@ impl DeltaOverlay {
             ext_id,
             deleted: false,
         });
-        self.added_by_path.insert(key, idx);
+        self.added_by_path.insert(key.clone(), idx);
+        self.inc_ancestors(&key);
         self.snap.live_added_count += 1;
         self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
         true
@@ -270,6 +310,7 @@ impl DeltaOverlay {
         }
         let key = clean.to_lowercase();
         let mut changed = false;
+        let mut removed_live = false;
 
         if let Some(idx) = self.added_by_path.remove(&key) {
             let added = Arc::make_mut(&mut self.snap.added);
@@ -278,30 +319,43 @@ impl DeltaOverlay {
                     ent.deleted = true;
                     self.snap.live_added_count = self.snap.live_added_count.saturating_sub(1);
                     changed = true;
+                    removed_live = true;
                 }
             }
         }
+        if removed_live {
+            self.dec_ancestors(&key);
+        }
 
-        // Cascade deletion to any live added descendants under "<dir>\\"
-        let child_prefix = format!("{key}\\");
-        let child_keys: Vec<String> = self
-            .added_by_path
-            .keys()
-            .filter(|k| k.starts_with(&child_prefix))
-            .cloned()
-            .collect();
-        if !child_keys.is_empty() {
-            let added = Arc::make_mut(&mut self.snap.added);
-            for ck in child_keys {
-                if let Some(cidx) = self.added_by_path.remove(&ck) {
-                    if let Some(cent) = added.get_mut(cidx) {
-                        if !cent.deleted {
-                            cent.deleted = true;
-                            self.snap.live_added_count =
-                                self.snap.live_added_count.saturating_sub(1);
-                            changed = true;
+        // Cascade deletion to any live added descendants under "<dir>\\" only if any exist.
+        if self.added_ancestor_counts.contains_key(&key) {
+            let child_prefix = format!("{key}\\");
+            let child_keys: Vec<String> = self
+                .added_by_path
+                .keys()
+                .filter(|k| k.starts_with(&child_prefix))
+                .cloned()
+                .collect();
+            if !child_keys.is_empty() {
+                let mut removed_children = Vec::with_capacity(child_keys.len());
+                {
+                    let added = Arc::make_mut(&mut self.snap.added);
+                    for ck in child_keys {
+                        if let Some(cidx) = self.added_by_path.remove(&ck) {
+                            if let Some(cent) = added.get_mut(cidx) {
+                                if !cent.deleted {
+                                    cent.deleted = true;
+                                    self.snap.live_added_count =
+                                        self.snap.live_added_count.saturating_sub(1);
+                                    changed = true;
+                                    removed_children.push(ck);
+                                }
+                            }
                         }
                     }
+                }
+                for ck in removed_children {
+                    self.dec_ancestors(&ck);
                 }
             }
         }

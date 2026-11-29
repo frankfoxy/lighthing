@@ -2,10 +2,19 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use hashbrown::HashMap;
+
 use crate::engine::HybridEngine;
 use crate::filter::CompiledExclude;
 use crate::format::crc32c;
-use crate::overlay::{split_parent_and_name, DeltaOverlay};
+use crate::overlay::{normalize_win_path, split_parent_and_name, DeltaOverlay};
+
+struct WalUpsertRec {
+    clean_path: String,
+    is_dir: bool,
+    size: Option<u64>,
+    mtime_sec: u32,
+}
 
 const WAL_MAGIC: [u8; 4] = *b"LWAL";
 const WAL_VERSION: u32 = 1;
@@ -96,6 +105,9 @@ impl IndexWal {
         let mut body = Vec::with_capacity((len as usize).saturating_sub(WAL_HEADER_LEN));
         file.read_to_end(&mut body)?;
 
+        let mut last_upsert: HashMap<String, (u64, WalUpsertRec)> = HashMap::new();
+        let mut last_delete: HashMap<String, (u64, String)> = HashMap::new();
+
         let mut pos = 0usize;
         while pos + 22 <= body.len() {
             if body[pos..pos + 4] != FRAME_MAGIC {
@@ -122,6 +134,7 @@ impl IndexWal {
             };
             match op {
                 OP_UPSERT => {
+                    valid_frames += 1;
                     let is_dir = (flags & 1) != 0;
                     let size_opt = if !is_dir && (flags & 2) != 0 {
                         Some(size)
@@ -130,13 +143,31 @@ impl IndexWal {
                     };
                     let (_, name) = split_parent_and_name(path_str);
                     if filter.allows_entry(path_str, &name, is_dir, false) {
-                        overlay.apply_upsert(engine, path_str, is_dir, size_opt, mtime_sec);
+                        let clean = normalize_win_path(path_str);
+                        if !clean.is_empty() {
+                            let key = clean.to_lowercase();
+                            last_upsert.insert(
+                                key,
+                                (
+                                    valid_frames,
+                                    WalUpsertRec {
+                                        clean_path: clean,
+                                        is_dir,
+                                        size: size_opt,
+                                        mtime_sec,
+                                    },
+                                ),
+                            );
+                        }
                     }
-                    valid_frames += 1;
                 }
                 OP_DELETE => {
-                    overlay.apply_remove(engine, path_str);
                     valid_frames += 1;
+                    let clean = normalize_win_path(path_str);
+                    if !clean.is_empty() {
+                        let key = clean.to_lowercase();
+                        last_delete.insert(key, (valid_frames, clean));
+                    }
                 }
                 _ => break,
             }
@@ -150,6 +181,79 @@ impl IndexWal {
             stats.truncated_tail_bytes = len - valid_end;
         }
         file.seek(SeekFrom::Start(valid_end))?;
+
+        if !last_upsert.is_empty() || !last_delete.is_empty() {
+            let mut surviving_upserts: Vec<(u64, WalUpsertRec)> = Vec::with_capacity(last_upsert.len());
+            for (key, (u_seq, rec)) in last_upsert {
+                let mut suppressed = last_delete.get(&key).is_some_and(|&(d_seq, _)| d_seq > u_seq);
+                if !suppressed {
+                    let bytes = key.as_bytes();
+                    for (slash_pos, &b) in bytes.iter().enumerate() {
+                        if b == b'\\' && slash_pos > 0 {
+                            if let Some(&(d_seq, _)) = last_delete.get(&key[..slash_pos]) {
+                                if d_seq > u_seq {
+                                    suppressed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !suppressed {
+                    surviving_upserts.push((u_seq, rec));
+                }
+            }
+            surviving_upserts.sort_unstable_by_key(|(seq, _)| *seq);
+
+            let delete_paths: Vec<&str> = last_delete.values().map(|(_, p)| p.as_str()).collect();
+            let u_len = surviving_upserts.len();
+            let d_len = delete_paths.len();
+            let mut all_lookup_paths: Vec<&str> = Vec::with_capacity(u_len + d_len);
+            for (_, rec) in &surviving_upserts {
+                all_lookup_paths.push(rec.clean_path.as_str());
+            }
+            all_lookup_paths.extend_from_slice(&delete_paths);
+
+            let all_base_ids = engine.find_all_entry_ids_by_paths_batch(&all_lookup_paths);
+            let mut dir_candidates: Vec<&str> = Vec::new();
+            for (i, &dp) in delete_paths.iter().enumerate() {
+                let ids = &all_base_ids[u_len + i];
+                if ids.is_empty() || ids.iter().any(|&gid| engine.is_entry_dir(gid as usize)) {
+                    dir_candidates.push(dp);
+                }
+            }
+            let desc_base_ids = engine.collect_dir_descendant_ids_batch(&dir_candidates);
+
+            if overlay.live_added_count() > 0 {
+                for &dp in &delete_paths {
+                    overlay.apply_remove_prepared(dp, &[]);
+                }
+            }
+            for ids in &all_base_ids[u_len..] {
+                for &gid in ids {
+                    overlay.apply_delete(gid as usize);
+                }
+            }
+            for gid in desc_base_ids {
+                overlay.apply_delete(gid as usize);
+            }
+            for (i, (_, rec)) in surviving_upserts.iter().enumerate() {
+                let ext_id = if rec.is_dir {
+                    0
+                } else {
+                    let (_, name) = split_parent_and_name(&rec.clean_path);
+                    engine.find_ext_id(&name)
+                };
+                overlay.apply_upsert_prepared(
+                    &rec.clean_path,
+                    rec.is_dir,
+                    rec.size,
+                    rec.mtime_sec,
+                    ext_id,
+                    &all_base_ids[i],
+                );
+            }
+        }
 
         stats.frames_replayed = valid_frames;
         stats.file_bytes = valid_end;
@@ -325,6 +429,138 @@ mod tests {
         assert_eq!(ov2.deleted_count(), 1);
         assert!(ov2.contains_live_path(&eng, Path::new(r"D:\work\小县城223\note.md")));
         assert!(!ov2.contains_live_path(&eng, Path::new(r"D:\work\old.txt")));
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_replay_coalescing_cascade_and_large_batch() {
+        let dir = std::env::temp_dir().join("lighthing_wal_batch_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut base_entries = vec![
+            RawInputEntry {
+                full_path: r"D:\Work".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: 10,
+            },
+            RawInputEntry {
+                full_path: r"D:\Work\KillTree".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: 10,
+            },
+            RawInputEntry {
+                full_path: r"D:\Work\KillTree\sub".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: 10,
+            },
+            RawInputEntry {
+                full_path: r"D:\Work\KillTree\sub\deep.txt".into(),
+                is_dir: false,
+                size: Some(11),
+                mtime_sec: 10,
+            },
+        ];
+        for i in 0..90u32 {
+            base_entries.push(RawInputEntry {
+                full_path: format!(r"D:\Work\file_{i:03}.txt"),
+                is_dir: false,
+                size: Some(100 + i as u64),
+                mtime_sec: 20,
+            });
+        }
+
+        let idx_path = dir.join("index.lthg");
+        IndexBuilder::build(base_entries, &idx_path).unwrap();
+
+        let eng = HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap();
+        let wal_path = IndexWal::default_wal_path_for(&idx_path);
+        let filter = CompiledExclude::default();
+
+        enum Op {
+            Upsert(&'static str, bool, Option<u64>, u32),
+            Delete(&'static str),
+        }
+
+        // Dynamic batch >= 70 unique paths so clean_paths.len() > 64 parallel path kicks in.
+        let mut dyn_upserts = Vec::new();
+        for i in 0..75u32 {
+            dyn_upserts.push((format!(r"D:\Work\new_{i:03}.log"), false, Some(i as u64), 300));
+        }
+
+        let script = vec![
+            Op::Upsert(r"D:\Work\DynDir", true, None, 100),
+            Op::Upsert(r"D:\Work\DynDir\old_child.txt", false, Some(5), 101),
+            Op::Upsert(r"D:\Work\DynDir\old_child.txt", false, Some(9), 102),
+            Op::Delete(r"D:\Work\DynDir"),
+            Op::Upsert(r"D:\Work\DynDir\recreated.txt", false, Some(77), 200),
+            Op::Delete(r"d:\work\killtree"),
+            Op::Delete(r"D:\Work\file_000.txt"),
+            Op::Upsert(r"D:\Work\file_001.txt", false, Some(999), 250),
+            Op::Delete(r"D:\Work\file_002.txt"),
+            Op::Upsert(r"D:\Work\file_002.txt", false, Some(555), 260),
+        ];
+
+        let mut ov_ref = DeltaOverlay::new(eng.total_entries());
+        {
+            let mut ov_tmp = DeltaOverlay::new(eng.total_entries());
+            let (mut wal, _) = IndexWal::open_and_replay(&wal_path, &eng, &mut ov_tmp, &filter).unwrap();
+            for step in &script {
+                match *step {
+                    Op::Upsert(p, is_dir, sz, mt) => {
+                        wal.append_upsert(p, is_dir, sz, mt).unwrap();
+                        ov_ref.apply_upsert(&eng, p, is_dir, sz, mt);
+                    }
+                    Op::Delete(p) => {
+                        wal.append_delete(p).unwrap();
+                        ov_ref.apply_remove(&eng, p);
+                    }
+                }
+            }
+            for (p, is_dir, sz, mt) in &dyn_upserts {
+                wal.append_upsert(p, *is_dir, *sz, *mt).unwrap();
+                ov_ref.apply_upsert(&eng, p, *is_dir, *sz, *mt);
+            }
+            for i in 10..40u32 {
+                let dp = format!(r"D:\Work\file_{i:03}.txt");
+                wal.append_delete(&dp).unwrap();
+                ov_ref.apply_remove(&eng, &dp);
+            }
+            wal.flush().unwrap();
+        }
+
+        let mut ov_fast = DeltaOverlay::new(eng.total_entries());
+        let (_wal2, st) = IndexWal::open_and_replay(&wal_path, &eng, &mut ov_fast, &filter).unwrap();
+        assert_eq!(st.truncated_tail_bytes, 0);
+        assert_eq!(ov_fast.live_added_count(), ov_ref.live_added_count());
+        assert_eq!(ov_fast.deleted_count(), ov_ref.deleted_count());
+
+        for check in [
+            r"D:\Work\DynDir\old_child.txt",
+            r"D:\Work\DynDir\recreated.txt",
+            r"D:\Work\KillTree",
+            r"D:\Work\KillTree\sub",
+            r"D:\Work\KillTree\sub\deep.txt",
+            r"D:\Work\file_000.txt",
+            r"D:\Work\file_001.txt",
+            r"D:\Work\file_002.txt",
+            r"D:\Work\file_010.txt",
+            r"D:\Work\file_039.txt",
+            r"D:\Work\file_040.txt",
+            r"D:\Work\new_000.log",
+            r"D:\Work\new_074.log",
+        ] {
+            assert_eq!(
+                ov_fast.contains_live_path(&eng, Path::new(check)),
+                ov_ref.contains_live_path(&eng, Path::new(check)),
+                "mismatch for {check}"
+            );
+        }
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);

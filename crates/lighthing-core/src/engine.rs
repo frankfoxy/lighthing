@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::builder::RawInputEntry;
 use crate::format::{
-    cmp_ascii_ci, crc32c, decode_delta_u16, intersect_sorted_u16, read_u16_slice_copy,
-    read_u32_slice_copy, read_u64_slice_copy, union_sorted_u16, AlignedBuf, DirTable, DirectHandle,
-    ExtTable, FileHeader, MmapFile, BLOCK_SIZE, FLAG_IS_DIR, FLAG_NON_ASCII, FLAG_SIZE_OVERFLOW,
-    FLAG_SIZE_UNKNOWN, PARENT_MASK,
+    cmp_ascii_ci, cmp_ascii_ci_only, crc32c, decode_delta_u16, intersect_sorted_u16,
+    read_u16_slice_copy, read_u32_slice_copy, read_u64_slice_copy, AlignedBuf, DirTable,
+    DirectHandle, ExtTable, FileHeader, MmapFile, BLOCK_SIZE, FLAG_IS_DIR, FLAG_NON_ASCII,
+    FLAG_SIZE_OVERFLOW, FLAG_SIZE_UNKNOWN, PARENT_MASK, union_sorted_u16,
 };
 use crate::overlay::DeltaSnapshot;
 use crate::pinyin::{letter_mask_of_name, PinyinIndex};
@@ -675,6 +675,19 @@ impl HybridEngine {
     /// Locates all base-index entry IDs matching an exact full Windows path
     /// (preserving leading/trailing whitespace in NTFS names).
     pub fn find_all_entry_ids_by_path(&self, full_path: &str) -> Vec<u32> {
+        let mut decomp = zstd::bulk::Decompressor::new().unwrap();
+        let mut raw = Vec::with_capacity(32 * 1024);
+        let mut dir_buf = String::with_capacity(260);
+        self.find_all_entry_ids_by_path_with_decomp(full_path, &mut decomp, &mut raw, &mut dir_buf)
+    }
+
+    fn find_all_entry_ids_by_path_with_decomp(
+        &self,
+        full_path: &str,
+        decomp: &mut zstd::bulk::Decompressor<'_>,
+        raw: &mut Vec<u8>,
+        dir_buf: &mut String,
+    ) -> Vec<u32> {
         let norm_buf = crate::overlay::normalize_win_path(full_path);
         let trimmed = if norm_buf.len() == 3
             && norm_buf.as_bytes()[1] == b':'
@@ -711,57 +724,236 @@ impl HybridEngine {
         let mut hi = nb;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let raw = self.decompress_block(mid);
-            let first = entry_name_from_block(&raw, 0);
-            if cmp_ascii_ci(first, name_target) == std::cmp::Ordering::Less {
+            self.decompress_block_into(mid, decomp, raw);
+            let first = entry_name_from_block(raw, 0);
+            if cmp_ascii_ci_only(first, name_target) == std::cmp::Ordering::Less {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
         let start_b = lo.saturating_sub(1);
-        let mut dir_buf = String::with_capacity(260);
         let mut matches = Vec::new();
 
         for b_idx in start_b..nb {
-            let raw = self.decompress_block(b_idx);
+            self.decompress_block_into(b_idx, decomp, raw);
             let base_idx = b_idx * BLOCK_SIZE;
-            let mut local = 0usize;
             let mut start = 0usize;
-            for (pos, &byte) in raw.iter().enumerate() {
-                if byte == 0 {
-                    let gid = base_idx + local;
-                    if gid >= n {
-                        break;
-                    }
-                    let ename = &raw[start..pos];
-                    match cmp_ascii_ci(ename, name_target) {
-                        std::cmp::Ordering::Less => {}
-                        std::cmp::Ordering::Greater => return matches,
-                        std::cmp::Ordering::Equal => {
-                            let pid = paf[gid] & PARENT_MASK;
-                            if pid == PARENT_MASK {
-                                if dir_str.is_empty() {
-                                    matches.push(gid as u32);
-                                }
-                            } else {
-                                self.reconstruct_dir_path(pid, &mut dir_buf);
-                                let dir_ok = match &dir_lower {
-                                    None => dir_buf.eq_ignore_ascii_case(dir_str),
-                                    Some(dl) => dir_buf.to_lowercase() == *dl,
-                                };
-                                if dir_ok {
-                                    matches.push(gid as u32);
-                                }
+            for (local, pos) in memchr::memchr_iter(0, raw).enumerate() {
+                let gid = base_idx + local;
+                if gid >= n {
+                    break;
+                }
+                let ename = &raw[start..pos];
+                match cmp_ascii_ci_only(ename, name_target) {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Greater => return matches,
+                    std::cmp::Ordering::Equal => {
+                        let pid = paf[gid] & PARENT_MASK;
+                        if pid == PARENT_MASK {
+                            if dir_str.is_empty() {
+                                matches.push(gid as u32);
+                            }
+                        } else {
+                            self.reconstruct_dir_path(pid, dir_buf);
+                            let dir_ok = match &dir_lower {
+                                None => dir_buf.eq_ignore_ascii_case(dir_str),
+                                Some(dl) => dir_buf.to_lowercase() == *dl,
+                            };
+                            if dir_ok {
+                                matches.push(gid as u32);
                             }
                         }
                     }
-                    local += 1;
-                    start = pos + 1;
                 }
+                start = pos + 1;
             }
         }
         matches
+    }
+
+    pub fn find_all_entry_ids_by_paths_batch(&self, clean_paths: &[&str]) -> Vec<Vec<u32>> {
+        if clean_paths.is_empty() || self.header.num_blocks() == 0 {
+            return vec![Vec::new(); clean_paths.len()];
+        }
+        if clean_paths.len() <= 64 {
+            let mut decomp = zstd::bulk::Decompressor::new().unwrap();
+            let mut raw = Vec::with_capacity(32 * 1024);
+            let mut dir_buf = String::with_capacity(260);
+            return clean_paths
+                .iter()
+                .map(|p| {
+                    self.find_all_entry_ids_by_path_with_decomp(p, &mut decomp, &mut raw, &mut dir_buf)
+                })
+                .collect();
+        }
+
+        struct BatchPathQuery {
+            orig_idx: usize,
+            trimmed: String,
+            split_pos: Option<usize>,
+            dir_lower: Option<String>,
+        }
+        impl BatchPathQuery {
+            #[inline]
+            fn dir_str(&self) -> &str {
+                match self.split_pos {
+                    Some(p) => &self.trimmed[..p],
+                    None => "",
+                }
+            }
+            #[inline]
+            fn name_bytes(&self) -> &[u8] {
+                match self.split_pos {
+                    Some(p) => &self.trimmed.as_bytes()[p + 1..],
+                    None => self.trimmed.as_bytes(),
+                }
+            }
+        }
+
+        let mut queries = Vec::with_capacity(clean_paths.len());
+        for (orig_idx, raw_p) in clean_paths.iter().enumerate() {
+            let mut trimmed = crate::overlay::normalize_win_path(raw_p);
+            if trimmed.len() == 3 && trimmed.as_bytes()[1] == b':' && trimmed.ends_with('\\') {
+                trimmed.pop();
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            let split_pos = trimmed.rfind('\\');
+            let (dir_str, name_str) = match split_pos {
+                Some(p) => (&trimmed[..p], &trimmed[p + 1..]),
+                None => ("", trimmed.as_str()),
+            };
+            if name_str.is_empty() {
+                continue;
+            }
+            let dir_lower = if dir_str.is_ascii() {
+                None
+            } else {
+                Some(dir_str.to_lowercase())
+            };
+            queries.push(BatchPathQuery {
+                orig_idx,
+                trimmed,
+                split_pos,
+                dir_lower,
+            });
+        }
+        let mut out = vec![Vec::new(); clean_paths.len()];
+        if queries.is_empty() {
+            return out;
+        }
+        queries.sort_unstable_by(|a, b| cmp_ascii_ci_only(a.name_bytes(), b.name_bytes()));
+
+        let nb = self.header.num_blocks();
+        let n = self.header.num_entries();
+        let paf = self.paf_slice();
+
+        let per_block_hits: Vec<Vec<(usize, u32)>> = (0..nb)
+            .into_par_iter()
+            .map_init(
+                || {
+                    (
+                        zstd::bulk::Decompressor::new().unwrap(),
+                        Vec::<u8>::with_capacity(32 * 1024),
+                        String::with_capacity(260),
+                    )
+                },
+                |(decomp, raw_buf, dir_buf), b_idx| {
+                    let base_idx = b_idx * BLOCK_SIZE;
+                    if base_idx >= n {
+                        return Vec::new();
+                    }
+                    self.decompress_block_into(b_idx, decomp, raw_buf);
+                    if raw_buf.is_empty() {
+                        return Vec::new();
+                    }
+                    let first_end = memchr::memchr(0, raw_buf).unwrap_or(raw_buf.len());
+                    let first_name = &raw_buf[..first_end];
+                    let lo = queries.partition_point(|q| {
+                        cmp_ascii_ci_only(q.name_bytes(), first_name) == std::cmp::Ordering::Less
+                    });
+                    if lo >= queries.len() {
+                        return Vec::new();
+                    }
+                    if b_idx + 1 < nb && raw_buf.last() == Some(&0) {
+                        let before_last = &raw_buf[..raw_buf.len() - 1];
+                        let last_start = memchr::memrchr(0, before_last).map_or(0, |p| p + 1);
+                        let last_name = &before_last[last_start..];
+                        if cmp_ascii_ci_only(queries[lo].name_bytes(), last_name)
+                            == std::cmp::Ordering::Greater
+                        {
+                            return Vec::new();
+                        }
+                    }
+
+                    let mut local_hits = Vec::new();
+                    let mut qi = lo;
+                    let mut start = 0usize;
+                    for (local, pos) in memchr::memchr_iter(0, raw_buf).enumerate() {
+                        let gid = base_idx + local;
+                        if gid >= n {
+                            break;
+                        }
+                        let ename = &raw_buf[start..pos];
+                        while qi < queries.len()
+                            && cmp_ascii_ci_only(queries[qi].name_bytes(), ename)
+                                == std::cmp::Ordering::Less
+                        {
+                            qi += 1;
+                        }
+                        if qi >= queries.len() {
+                            break;
+                        }
+                        if cmp_ascii_ci_only(queries[qi].name_bytes(), ename)
+                            == std::cmp::Ordering::Equal
+                        {
+                            let mut q_end = qi + 1;
+                            while q_end < queries.len()
+                                && cmp_ascii_ci_only(queries[q_end].name_bytes(), ename)
+                                    == std::cmp::Ordering::Equal
+                            {
+                                q_end += 1;
+                            }
+                            let pid = paf[gid] & PARENT_MASK;
+                            if pid == PARENT_MASK {
+                                for q in &queries[qi..q_end] {
+                                    if q.dir_str().is_empty() {
+                                        local_hits.push((q.orig_idx, gid as u32));
+                                    }
+                                }
+                            } else {
+                                self.reconstruct_dir_path(pid, dir_buf);
+                                let mut dir_buf_lower: Option<String> = None;
+                                for q in &queries[qi..q_end] {
+                                    let dir_ok = match &q.dir_lower {
+                                        None => dir_buf.eq_ignore_ascii_case(q.dir_str()),
+                                        Some(dl) => {
+                                            let dbl = dir_buf_lower
+                                                .get_or_insert_with(|| dir_buf.to_lowercase());
+                                            dbl == dl
+                                        }
+                                    };
+                                    if dir_ok {
+                                        local_hits.push((q.orig_idx, gid as u32));
+                                    }
+                                }
+                            }
+                        }
+                        start = pos + 1;
+                    }
+                    local_hits
+                },
+            )
+            .collect();
+
+        for hits in per_block_hits {
+            for (orig_idx, gid) in hits {
+                out[orig_idx].push(gid);
+            }
+        }
+        out
     }
 
     pub fn find_dir_id_by_path(&self, full_dir_path: &str) -> Option<u32> {
@@ -793,7 +985,7 @@ impl HybridEngine {
         for d in 0..m {
             let s = dno[d] as usize;
             let e = dno[d + 1] as usize;
-            if cmp_ascii_ci(&dnb[s..e], leaf_bytes) == std::cmp::Ordering::Equal {
+            if (e - s) == leaf_bytes.len() && dnb[s..e].eq_ignore_ascii_case(leaf_bytes) {
                 self.reconstruct_dir_path(d as u32, &mut dir_buf);
                 let eq = match &clean_lower {
                     None => dir_buf.eq_ignore_ascii_case(clean),
@@ -807,17 +999,23 @@ impl HybridEngine {
         None
     }
 
-    pub fn collect_dir_descendant_ids(&self, full_dir_path: &str) -> Vec<u32> {
-        let Some(root_did) = self.find_dir_id_by_path(full_dir_path) else {
-            return Vec::new();
-        };
+    fn collect_dir_descendant_ids_from_roots(&self, root_dids: &[u32]) -> Vec<u32> {
         let (dp, _, _) = self.dir_slices();
         let m = dp.len();
-        if m == 0 || root_did as usize >= m {
+        if m == 0 || root_dids.is_empty() {
             return Vec::new();
         }
         let mut state = vec![0u8; m];
-        state[root_did as usize] = 2;
+        let mut any_valid = false;
+        for &root_did in root_dids {
+            if (root_did as usize) < m {
+                state[root_did as usize] = 2;
+                any_valid = true;
+            }
+        }
+        if !any_valid {
+            return Vec::new();
+        }
         let mut chain = Vec::with_capacity(32);
         for d in 0..m {
             if state[d] != 0 {
@@ -886,13 +1084,130 @@ impl HybridEngine {
         }
     }
 
+    pub fn collect_dir_descendant_ids(&self, full_dir_path: &str) -> Vec<u32> {
+        let Some(root_did) = self.find_dir_id_by_path(full_dir_path) else {
+            return Vec::new();
+        };
+        self.collect_dir_descendant_ids_from_roots(&[root_did])
+    }
+
+    pub fn collect_dir_descendant_ids_batch(&self, clean_dir_candidates: &[&str]) -> Vec<u32> {
+        if clean_dir_candidates.is_empty() {
+            return Vec::new();
+        }
+        let (dp, dno, dnb) = self.dir_slices();
+        let m = dp.len();
+        if m == 0 {
+            return Vec::new();
+        }
+
+        struct DirCand {
+            clean: String,
+            clean_lower: Option<String>,
+        }
+        let mut cands = Vec::with_capacity(clean_dir_candidates.len());
+        let mut leaf_map: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut min_leaf_len = usize::MAX;
+        let mut max_leaf_len = 0usize;
+
+        for raw in clean_dir_candidates {
+            let mut clean = crate::overlay::normalize_win_path(raw);
+            if clean.len() == 3 && clean.as_bytes()[1] == b':' && clean.ends_with('\\') {
+                clean.pop();
+            }
+            if clean.is_empty() {
+                continue;
+            }
+            let leaf = clean.rsplit('\\').next().unwrap_or(&clean);
+            if leaf.is_empty() {
+                continue;
+            }
+            let leaf_bytes_lower: Vec<u8> = leaf.as_bytes().iter().map(u8::to_ascii_lowercase).collect();
+            min_leaf_len = min_leaf_len.min(leaf_bytes_lower.len());
+            max_leaf_len = max_leaf_len.max(leaf_bytes_lower.len());
+            let clean_lower = if clean.is_ascii() {
+                None
+            } else {
+                Some(clean.to_lowercase())
+            };
+            let idx = cands.len();
+            cands.push(DirCand { clean, clean_lower });
+            leaf_map.entry(leaf_bytes_lower).or_default().push(idx);
+        }
+
+        if leaf_map.is_empty() {
+            return Vec::new();
+        }
+
+        let scan_dir_range = |start: usize, end: usize| -> Vec<u32> {
+            let mut hits = Vec::new();
+            let mut leaf_buf = Vec::with_capacity(max_leaf_len.min(260));
+            let mut dir_buf = String::with_capacity(260);
+            for d in start..end {
+                let s = dno[d] as usize;
+                let e = dno[d + 1] as usize;
+                let len = e - s;
+                if len < min_leaf_len || len > max_leaf_len {
+                    continue;
+                }
+                leaf_buf.clear();
+                leaf_buf.extend(dnb[s..e].iter().map(u8::to_ascii_lowercase));
+                if let Some(bucket) = leaf_map.get(leaf_buf.as_slice()) {
+                    self.reconstruct_dir_path(d as u32, &mut dir_buf);
+                    let mut dir_buf_lower: Option<String> = None;
+                    for &ci in bucket {
+                        let cand = &cands[ci];
+                        let eq = match &cand.clean_lower {
+                            None => dir_buf.eq_ignore_ascii_case(&cand.clean),
+                            Some(cl) => {
+                                let dbl =
+                                    dir_buf_lower.get_or_insert_with(|| dir_buf.to_lowercase());
+                                dbl == cl
+                            }
+                        };
+                        if eq {
+                            hits.push(d as u32);
+                            break;
+                        }
+                    }
+                }
+            }
+            hits
+        };
+
+        let matched_root_dids: Vec<u32> = if m >= 65_536 {
+            let chunk = 65_536usize;
+            let num_chunks = m.div_ceil(chunk);
+            (0..num_chunks)
+                .into_par_iter()
+                .flat_map_iter(|c| {
+                    let s = c * chunk;
+                    let e = (s + chunk).min(m);
+                    scan_dir_range(s, e)
+                })
+                .collect()
+        } else {
+            scan_dir_range(0, m)
+        };
+
+        if matched_root_dids.is_empty() {
+            Vec::new()
+        } else {
+            self.collect_dir_descendant_ids_from_roots(&matched_root_dids)
+        }
+    }
+
     pub fn resolve_remove_base_ids(&self, clean_path: &str, hint_is_dir: bool) -> (Vec<u32>, bool) {
         let mut ids = self.find_all_entry_ids_by_path(clean_path);
+        if !hint_is_dir && !ids.is_empty() && !ids.iter().any(|&gid| self.is_entry_dir(gid as usize)) {
+            return (ids, false);
+        }
+        let root_did = self.find_dir_id_by_path(clean_path);
         let is_base_dir = hint_is_dir
-            || ids.iter().any(|&gid| self.is_entry_dir(gid as usize))
-            || self.find_dir_id_by_path(clean_path).is_some();
-        if is_base_dir {
-            ids.extend(self.collect_dir_descendant_ids(clean_path));
+            || root_did.is_some()
+            || ids.iter().any(|&gid| self.is_entry_dir(gid as usize));
+        if let Some(did) = root_did {
+            ids.extend(self.collect_dir_descendant_ids_from_roots(&[did]));
         }
         if ids.len() > 1 {
             ids.sort_unstable();
@@ -1035,16 +1350,26 @@ impl HybridEngine {
         }
     }
 
-    fn decompress_block(&self, b_idx: usize) -> Vec<u8> {
+    fn decompress_block_into(
+        &self,
+        b_idx: usize,
+        decomp: &mut zstd::bulk::Decompressor<'_>,
+        out: &mut Vec<u8>,
+    ) {
         let s = self.block_offsets[b_idx] as usize;
         let e = self.block_offsets[b_idx + 1] as usize;
         let src = &self.names_blob_slice()[s..e];
-        let mut out = vec![0u8; self.raw_block_lens[b_idx] as usize];
-        let got = zstd::bulk::Decompressor::new()
-            .unwrap()
-            .decompress_to_buffer(src, &mut out)
+        out.resize(self.raw_block_lens[b_idx] as usize, 0);
+        let got = decomp
+            .decompress_to_buffer(src, out)
             .expect("zstd decompress failed");
         out.truncate(got);
+    }
+
+    fn decompress_block(&self, b_idx: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut decomp = zstd::bulk::Decompressor::new().unwrap();
+        self.decompress_block_into(b_idx, &mut decomp, &mut out);
         out
     }
 
