@@ -20,6 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, SW_SHOWNORMAL};
 
 use crate::theme::wide;
 
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const GMEM_MOVEABLE: u32 = 0x0002;
@@ -163,6 +164,82 @@ pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
             }
         }
         CloseClipboard();
+    }
+}
+
+/// Copies a top-down 32bpp BGRA image frame to the clipboard as a standard bottom-up `CF_DIB`.
+pub fn copy_bgra_image_to_clipboard(
+    hwnd: HWND,
+    width: i32,
+    height: i32,
+    bgra_top_down: &[u8],
+) -> bool {
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let row_bytes = width as usize * 4;
+    let total_px_bytes = row_bytes.saturating_mul(height as usize);
+    if bgra_top_down.len() < total_px_bytes {
+        return false;
+    }
+    #[repr(C)]
+    struct BitmapInfoHeaderRaw {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+    let hdr_size = std::mem::size_of::<BitmapInfoHeaderRaw>();
+    let dib_bytes = hdr_size + total_px_bytes;
+    let hdr = BitmapInfoHeaderRaw {
+        bi_size: hdr_size as u32,
+        bi_width: width,
+        bi_height: height,
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: 0,
+        bi_size_image: total_px_bytes as u32,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    };
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, dib_bytes);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u8;
+        if dst.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        copy_nonoverlapping(&hdr as *const _ as *const u8, dst, hdr_size);
+        let px_dst = dst.add(hdr_size);
+        for y in 0..height as usize {
+            let src_row = &bgra_top_down[(height as usize - 1 - y) * row_bytes..(height as usize - y) * row_bytes];
+            let out_row = std::slice::from_raw_parts_mut(px_dst.add(y * row_bytes), row_bytes);
+            out_row.copy_from_slice(src_row);
+            for chunk in out_row.chunks_exact_mut(4) {
+                chunk[3] = 255;
+            }
+        }
+        GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_DIB, hmem).is_null();
+        CloseClipboard();
+        ok
     }
 }
 

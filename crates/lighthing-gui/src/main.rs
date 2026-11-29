@@ -13,6 +13,7 @@ mod shell_menu;
 mod theme;
 mod tray;
 mod ui_draw;
+mod video;
 
 use std::path::{Path, PathBuf};
 use std::process;
@@ -92,20 +93,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MessageBoxW,
     MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, HTBOTTOMRIGHT,
-    HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE, IDYES, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_NCACTIVATE,
-    WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    ShowWindow, TrackPopupMenu, TranslateMessage, WindowFromPoint, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC,
+    HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE, IDYES,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC,
+    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use config::{
@@ -139,14 +140,16 @@ use tray::{
     WM_TRAY,
 };
 use ui_draw::{
-    draw_filter_chip, draw_filter_combo_item, fix_dark_menu_bar_bottom_line,
-    handle_dark_menu_bar, paint_preview_edge_bar, paint_status_bar, status_bar_height,
-    status_grip_width, status_part_rects, StatusDrawContext, WM_UAHDRAWMENU, WM_UAHDRAWMENUITEM,
+    draw_filter_chip, draw_filter_combo_item, draw_search_hist_button,
+    fix_dark_menu_bar_bottom_line, handle_dark_menu_bar, paint_preview_edge_bar,
+    paint_status_bar, status_bar_height, status_grip_width, status_part_rects, StatusDrawContext,
+    WM_UAHDRAWMENU, WM_UAHDRAWMENUITEM,
 };
 
 const ID_EDIT: usize = 101;
 const ID_FILTER: usize = 102;
 const ID_FILTER_CHIP: usize = 105;
+const ID_SEARCH_HIST: usize = 106;
 const ID_LIST: usize = 107;
 const ID_STATUS: usize = 108;
 const ID_SPLITTER: usize = 109;
@@ -293,6 +296,8 @@ const TIMER_SYNC_PROGRESS: usize = 4;
 const TIMER_SHELL_RECONCILE: usize = 5;
 const TIMER_WSL_PROGRESS: usize = 6;
 const TIMER_PREVIEW_DEBOUNCE: usize = 7;
+const TIMER_HIST_COMMIT: usize = 8;
+const MAX_SEARCH_HISTORY: usize = 50;
 const WM_QUERY_DONE: u32 = WM_APP + 1;
 const WM_INDEX_UPDATED: u32 = WM_APP + 3;
 const WM_REBUILD_DONE: u32 = WM_APP + 4;
@@ -343,6 +348,7 @@ const FILTERS: [(&str, &str); 10] = [
 const QUICK_KEY_CHARS: &[u8] = b"1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 static mut ORIG_EDIT_PROC: WNDPROC = None;
+static mut ORIG_HIST_PROC: WNDPROC = None;
 static mut ORIG_LIST_PROC: WNDPROC = None;
 
 struct QueryReq {
@@ -492,6 +498,7 @@ struct RebuildOutcome {
 struct GuiState {
     hwnd_main: HWND,
     hwnd_edit: HWND,
+    hwnd_hist_btn: HWND,
     hwnd_filter: HWND,
     hwnd_chip: HWND,
     hwnd_list: HWND,
@@ -591,6 +598,12 @@ struct GuiState {
     splitter_drag_start_w: i32,
     splitter_drag_start_h: i32,
     list_paint_depth: u32,
+    hist_btn_hot: bool,
+    hist_btn_tracking: bool,
+    search_history: Vec<String>,
+    search_hist_cursor: Option<usize>,
+    search_hist_draft: String,
+    search_hist_applying: bool,
     snap: VirtualSnapshot,
 }
 
@@ -1689,6 +1702,10 @@ fn update_status_bar(st: &mut GuiState) {
 
     let sc = &st.cfg.shortcuts;
     let f_name = st.i18n.filter_name(st.filter_idx);
+    let filter_keys = format!(
+        "{} / {} / {}",
+        sc.toggle_folder_only, sc.toggle_media_filter, sc.toggle_work_filter
+    );
     let whole_tip_key = match st.whole_mode {
         WholeMatchMode::Off => "status.tip.whole_off",
         WholeMatchMode::Word => "status.tip.whole_word",
@@ -1700,11 +1717,14 @@ fn update_status_bar(st: &mut GuiState) {
         st.i18n.tf("status.tip.path", &[("key", &sc.toggle_match_path)]),
         st.i18n.tf("status.tip.regex", &[("key", &sc.toggle_regex)]),
         st.i18n.tf("status.tip.pinyin", &[("key", &sc.toggle_pinyin)]),
-        st.i18n.tf("status.tip.filter", &[("name", f_name)]),
+        st.i18n.tf(
+            "status.tip.filter",
+            &[("name", f_name), ("keys", &filter_keys)],
+        ),
         if st.mode == StorageMode::InMemory {
-            st.i18n.t("status.tip.mode_inram").to_string()
+            st.i18n.tf("status.tip.mode_inram", &[("key", &sc.toggle_storage_mode)])
         } else {
-            st.i18n.t("status.tip.mode_hybrid").to_string()
+            st.i18n.tf("status.tip.mode_hybrid", &[("key", &sc.toggle_storage_mode)])
         },
         st.i18n.tf(
             "status.tip.sync",
@@ -1714,9 +1734,10 @@ fn update_status_bar(st: &mut GuiState) {
                 ("pending", &sync_pending.to_string()),
                 ("added", &ov_added.to_string()),
                 ("deleted", &ov_deleted.to_string()),
+                ("key", &sc.toggle_pause_sync),
             ],
         ),
-        st.i18n.tf("status.tip.ram", &[("mib", &priv_mib_str)]),
+        st.i18n.tf("status.tip.ram", &[("mib", &priv_mib_str), ("key", &sc.index_info)]),
     ];
 
     let paint_key = format!(
@@ -1847,21 +1868,33 @@ fn layout_children(st: &GuiState) {
         } else {
             filter_w + pad * 3
         };
-        let edit_w = (w - reserved_other).max(scale(140, dpi));
+        let hist_w = if st.hwnd_hist_btn.is_null() {
+            0
+        } else {
+            scale(20, dpi)
+        };
+        let total_edit_w = (w - reserved_other).max(scale(160, dpi));
+        let edit_w = (total_edit_w - hist_w).max(scale(120, dpi));
 
         MoveWindow(st.hwnd_edit, edit_x, pad, edit_w, top_h, 1);
+        if !st.hwnd_hist_btn.is_null() {
+            ShowWindow(st.hwnd_hist_btn, SW_SHOW);
+            MoveWindow(st.hwnd_hist_btn, edit_x + edit_w, pad, hist_w, top_h, 1);
+            InvalidateRect(st.hwnd_hist_btn, null(), 0);
+        }
         if st.cfg.show_filter_bar && st.cfg.filter_position == SidePos::Right {
+            let right_edge_x = edit_x + edit_w + hist_w;
             if show_chip {
                 ShowWindow(st.hwnd_chip, SW_SHOW);
-                MoveWindow(st.hwnd_chip, pad * 2 + edit_w, pad, chip_w, top_h, 1);
+                MoveWindow(st.hwnd_chip, pad + right_edge_x, pad, chip_w, top_h, 1);
             } else if !st.hwnd_chip.is_null() {
                 ShowWindow(st.hwnd_chip, SW_HIDE);
             }
             ShowWindow(st.hwnd_filter, SW_SHOW);
             let fx = if show_chip {
-                pad * 3 + edit_w + chip_w
+                pad * 2 + right_edge_x + chip_w
             } else {
-                pad * 2 + edit_w
+                pad + right_edge_x
             };
             MoveWindow(st.hwnd_filter, fx, pad, filter_w, scale(260, dpi), 1);
         }
@@ -2006,6 +2039,8 @@ fn auto_fit_path_column(st: &GuiState) {
 }
 
 fn hide_main_window(st: &mut GuiState) {
+    commit_current_query_to_history(st);
+    save_search_history(&st.search_history);
     if let Some(p) = st.preview.as_mut() {
         p.unload_and_clear();
     }
@@ -2291,10 +2326,11 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         AppendMenuW(m_search, MF_SEPARATOR, 0, null());
         for i in 0..FILTERS.len() {
             let fname = i18n.filter_name(i);
-            let label = if i == 1 {
-                menu_label(fname, &sc.toggle_folder_only)
-            } else {
-                fname.to_string()
+            let label = match i {
+                1 => menu_label(fname, &sc.toggle_folder_only),
+                5 => menu_label(fname, &sc.toggle_work_filter),
+                8 => menu_label(fname, &sc.toggle_media_filter),
+                _ => fname.to_string(),
             };
             AppendMenuW(
                 m_search,
@@ -3322,6 +3358,214 @@ fn next_alt_f_filter(current: usize) -> usize {
     }
 }
 
+fn next_alt_v_filter(current: usize) -> usize {
+    match current {
+        8 => 7, // Video -> Image
+        7 => 3, // Image -> Audio
+        3 => 0, // Audio -> All
+        _ => 8, // All or other -> Video
+    }
+}
+
+fn next_alt_a_filter(current: usize) -> usize {
+    match current {
+        5 => 9, // Document -> Code / EDA
+        9 => 4, // Code / EDA -> Compressed
+        4 => 0, // Compressed -> All
+        _ => 5, // All or other -> Document
+    }
+}
+
+fn search_history_path() -> PathBuf {
+    AppConfig::config_dir().join("search_history.txt")
+}
+
+fn load_search_history() -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(search_history_path()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_SEARCH_HISTORY {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn save_search_history(history: &[String]) {
+    let p = search_history_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = history.join("\n");
+    let _ = std::fs::write(p, body);
+}
+
+fn push_search_history(history: &mut Vec<String>, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    if history.first().is_some_and(|x| x == q) {
+        return false;
+    }
+    history.retain(|x| x != q);
+    history.insert(0, q.to_string());
+    history.truncate(MAX_SEARCH_HISTORY);
+    true
+}
+
+fn commit_current_query_to_history(st: &mut GuiState) {
+    if st.smoke_test || st.hwnd_edit.is_null() {
+        return;
+    }
+    let q = get_edit_text(st.hwnd_edit);
+    if push_search_history(&mut st.search_history, &q) {
+        save_search_history(&st.search_history);
+        if !st.hwnd_hist_btn.is_null() {
+            unsafe {
+                InvalidateRect(st.hwnd_hist_btn, null(), 0);
+            }
+        }
+    }
+}
+
+unsafe fn apply_search_text_from_history(st: &mut GuiState, text: &str) {
+    let _ = KillTimer(st.hwnd_main, TIMER_HIST_COMMIT);
+    let _ = KillTimer(st.hwnd_main, TIMER_DEBOUNCE);
+    st.search_hist_applying = true;
+    SetWindowTextW(st.hwnd_edit, wide(text).as_ptr());
+    let len = text.encode_utf16().count() as isize;
+    SendMessageW(st.hwnd_edit, EM_SETSEL, len as WPARAM, len);
+    st.search_hist_applying = false;
+    trigger_query(st);
+}
+
+unsafe fn step_search_history_by_wheel(st: &mut GuiState, delta: i32) {
+    if st.search_history.is_empty() {
+        return;
+    }
+    let next_cursor = if delta < 0 {
+        // Scroll down: delve deeper into history
+        match st.search_hist_cursor {
+            None => {
+                st.search_hist_draft = get_edit_text(st.hwnd_edit);
+                Some(0)
+            }
+            Some(idx) => Some((idx + 1).min(st.search_history.len() - 1)),
+        }
+    } else {
+        // Scroll up: move back toward latest, then back to draft; or if idle start at latest
+        match st.search_hist_cursor {
+            None => {
+                st.search_hist_draft = get_edit_text(st.hwnd_edit);
+                Some(0)
+            }
+            Some(0) => None,
+            Some(idx) => Some(idx - 1),
+        }
+    };
+    st.search_hist_cursor = next_cursor;
+    let target_text = match next_cursor {
+        Some(idx) => st.search_history[idx].clone(),
+        None => st.search_hist_draft.clone(),
+    };
+    apply_search_text_from_history(st, &target_text);
+    SetFocus(st.hwnd_edit);
+}
+
+unsafe fn show_search_history_menu(st: &mut GuiState) {
+    commit_current_query_to_history(st);
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    const CMD_HIST_CLEAR: usize = 9999;
+    let is_zh = st.i18n.lang_code().starts_with("zh");
+    let max_items = st.search_history.len().min(25);
+    if max_items == 0 {
+        let empty_lbl = if is_zh { "暂无搜索历史" } else { "No recent searches" };
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(empty_lbl).as_ptr());
+    } else {
+        for (idx, q) in st.search_history.iter().take(max_items).enumerate() {
+            let mut label = q.clone();
+            if label.chars().count() > 64 {
+                label = format!("{}…", label.chars().take(63).collect::<String>());
+            }
+            AppendMenuW(menu, MF_STRING, idx + 1, wide(&label).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let clr_lbl = if is_zh { "清空搜索历史" } else { "Clear Search History" };
+        AppendMenuW(menu, MF_STRING, CMD_HIST_CLEAR, wide(clr_lbl).as_ptr());
+    }
+
+    let mut anchor_rc: RECT = std::mem::zeroed();
+    GetWindowRect(st.hwnd_edit, &mut anchor_rc);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        anchor_rc.left,
+        anchor_rc.bottom + scale(2, window_dpi(st.hwnd_main)),
+        0,
+        st.hwnd_main,
+        null(),
+    ) as usize;
+    DestroyMenu(menu);
+
+    if cmd == CMD_HIST_CLEAR {
+        st.search_history.clear();
+        st.search_hist_cursor = None;
+        save_search_history(&st.search_history);
+        if !st.hwnd_hist_btn.is_null() {
+            InvalidateRect(st.hwnd_hist_btn, null(), 0);
+        }
+    } else if (1..=max_items).contains(&cmd) {
+        let chosen = st.search_history[cmd - 1].clone();
+        st.search_hist_cursor = Some(cmd - 1);
+        apply_search_text_from_history(st, &chosen);
+        SetFocus(st.hwnd_edit);
+    }
+}
+
+unsafe fn handle_hover_mouse_wheel(st: &mut GuiState, msg: &MSG) -> bool {
+    if msg.message != WM_MOUSEWHEEL {
+        return false;
+    }
+    let pt = POINT {
+        x: (msg.lParam as i16) as i32,
+        y: ((msg.lParam >> 16) as i16) as i32,
+    };
+    let under = WindowFromPoint(pt);
+    if under.is_null() {
+        return false;
+    }
+    let delta = ((msg.wParam >> 16) as i16) as i32;
+    if delta == 0 {
+        return false;
+    }
+    if (!st.hwnd_filter.is_null() && under == st.hwnd_filter)
+        || (!st.hwnd_chip.is_null() && under == st.hwnd_chip)
+    {
+        let next = if delta < 0 {
+            (st.filter_idx + 1) % FILTERS.len()
+        } else {
+            (st.filter_idx + FILTERS.len() - 1) % FILTERS.len()
+        };
+        set_filter_index(st, next);
+        return true;
+    }
+    if under == st.hwnd_edit || (!st.hwnd_hist_btn.is_null() && under == st.hwnd_hist_btn) {
+        step_search_history_by_wheel(st, delta);
+        return true;
+    }
+    false
+}
+
 fn set_filter_index(st: &mut GuiState, idx: usize) {
     let clamped = idx.min(FILTERS.len() - 1);
     if clamped != 0 {
@@ -3696,6 +3940,7 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             }
         }
         CMD_FILE_OPEN_ITEM => {
+            commit_current_query_to_history(st);
             if let Some((_, p, _)) = action_targets(st, true).first() {
                 execute_open_path(st, p, OpenMode::Open);
             }
@@ -4327,6 +4572,15 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
             .as_ref()
             .is_some_and(|p| GetFocus() == p.hwnd());
         if preview_focus {
+            if !alt
+                && !shift
+                && st
+                    .preview
+                    .as_mut()
+                    .is_some_and(|p| p.is_video_active() && p.handle_video_key(vk, ctrl))
+            {
+                return true;
+            }
             if ctrl
                 && !alt
                 && !shift
@@ -4413,6 +4667,16 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
     }
     if config::chord_matches(&st.cfg.shortcuts.toggle_folder_only, ctrl, alt, shift, vk) {
         let next = next_alt_f_filter(st.filter_idx);
+        set_filter_index(st, next);
+        return true;
+    }
+    if config::chord_matches(&st.cfg.shortcuts.toggle_media_filter, ctrl, alt, shift, vk) {
+        let next = next_alt_v_filter(st.filter_idx);
+        set_filter_index(st, next);
+        return true;
+    }
+    if config::chord_matches(&st.cfg.shortcuts.toggle_work_filter, ctrl, alt, shift, vk) {
+        let next = next_alt_a_filter(st.filter_idx);
         set_filter_index(st, next);
         return true;
     }
@@ -4505,6 +4769,7 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
                 return true;
             }
             VK_RETURN => {
+                commit_current_query_to_history(st);
                 let in_flight = st.debounce_pending || st.snap.gen != st.current_gen;
                 if in_flight {
                     KillTimer(st.hwnd_main, TIMER_DEBOUNCE);
@@ -4556,6 +4821,46 @@ unsafe extern "system" fn edit_subclass_proc(
         }
     }
     CallWindowProcW(ORIG_EDIT_PROC, hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn hist_btn_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut GuiState;
+    if !st_ptr.is_null() {
+        let st = &mut *st_ptr;
+        match msg {
+            WM_MOUSEMOVE => {
+                if !st.hist_btn_tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme) != 0 {
+                        st.hist_btn_tracking = true;
+                    }
+                }
+                if !st.hist_btn_hot {
+                    st.hist_btn_hot = true;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            WM_MOUSELEAVE => {
+                st.hist_btn_tracking = false;
+                if st.hist_btn_hot {
+                    st.hist_btn_hot = false;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            _ => {}
+        }
+    }
+    CallWindowProcW(ORIG_HIST_PROC, hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn list_subclass_proc(
@@ -5109,6 +5414,30 @@ unsafe extern "system" fn wnd_proc(
             );
             ORIG_EDIT_PROC = std::mem::transmute::<isize, WNDPROC>(old_proc);
 
+            st.hwnd_hist_btn = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                0,
+                0,
+                22,
+                26,
+                hwnd,
+                ID_SEARCH_HIST as _,
+                hinst,
+                null(),
+            );
+            if !st.hwnd_hist_btn.is_null() {
+                SetWindowLongPtrW(st.hwnd_hist_btn, GWLP_USERDATA, st_ptr as isize);
+                let old_hist = SetWindowLongPtrW(
+                    st.hwnd_hist_btn,
+                    GWLP_WNDPROC,
+                    hist_btn_subclass_proc as *const () as isize,
+                );
+                ORIG_HIST_PROC = std::mem::transmute::<isize, WNDPROC>(old_hist);
+            }
+
             st.hwnd_chip = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
@@ -5324,7 +5653,11 @@ unsafe extern "system" fn wnd_proc(
                     );
                     if !st.hwnd_splitter_tip.is_null() {
                         apply_control_theme(st.hwnd_splitter_tip, st.dark);
-                        let mut empty = wide("Preview Panel (Click to toggle / Drag to resize)");
+                        let tip = format!(
+                            "Preview Panel ({}) — Click to toggle / Drag to resize",
+                            st.cfg.shortcuts.toggle_preview
+                        );
+                        let mut empty = wide(&tip);
                         let mut ti: TTTOOLINFOW = std::mem::zeroed();
                         ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
                         ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
@@ -5414,6 +5747,17 @@ unsafe extern "system" fn wnd_proc(
                     );
                     return 1;
                 }
+                if dis.CtlID == ID_SEARCH_HIST as u32 {
+                    draw_search_hist_button(
+                        dis.hDC,
+                        &dis.rcItem,
+                        st.dark,
+                        dpi,
+                        st.hist_btn_hot,
+                        !st.search_history.is_empty(),
+                    );
+                    return 1;
+                }
             }
             0
         }
@@ -5488,6 +5832,10 @@ unsafe extern "system" fn wnd_proc(
                 let id = wparam & 0xFFFF;
                 let code = ((wparam >> 16) & 0xFFFF) as u32;
                 if id == ID_EDIT && code == EN_CHANGE {
+                    if st.search_hist_applying {
+                        return 0;
+                    }
+                    st.search_hist_cursor = None;
                     let t_en = std::time::Instant::now();
                     st.priority_gate.note_user_input();
                     st.req_gen.fetch_add(1, Ordering::SeqCst);
@@ -5495,6 +5843,11 @@ unsafe extern "system" fn wnd_proc(
                     st.debounce_pending = true;
                     st.pending_select_on_done = false;
                     let q_len = GetWindowTextLengthW(st.hwnd_edit);
+                    if q_len > 0 {
+                        SetTimer(hwnd, TIMER_HIST_COMMIT, 2500, None);
+                    } else {
+                        KillTimer(hwnd, TIMER_HIST_COMMIT);
+                    }
                     let debounce_ms = if q_len == 0 {
                         20
                     } else if q_len == 1 && st.snap.total_items >= 1_000_000 {
@@ -5513,6 +5866,8 @@ unsafe extern "system" fn wnd_proc(
                 } else if id == ID_FILTER_CHIP {
                     set_filter_index(st, 0);
                     focus_search_select_all(st);
+                } else if id == ID_SEARCH_HIST {
+                    show_search_history_menu(st);
                 } else {
                     handle_command(st, id);
                 }
@@ -5525,6 +5880,9 @@ unsafe extern "system" fn wnd_proc(
                 if wparam == TIMER_DEBOUNCE {
                     KillTimer(hwnd, TIMER_DEBOUNCE);
                     trigger_query(st);
+                } else if wparam == TIMER_HIST_COMMIT {
+                    KillTimer(hwnd, TIMER_HIST_COMMIT);
+                    commit_current_query_to_history(st);
                 } else if wparam == TIMER_WARMUP {
                     KillTimer(hwnd, TIMER_WARMUP);
                     spawn_shell_warmup(AppConfig::ini_path());
@@ -5825,6 +6183,18 @@ unsafe extern "system" fn wnd_proc(
                 st.cfg.preview_word_wrap = (wparam & 1) != 0;
                 st.cfg.preview_hover_full_line = (wparam & 2) != 0;
                 st.save_config();
+            }
+            0
+        }
+        video::WM_VIDEO_EVENT => {
+            if lparam != 0 {
+                let ev = *Box::from_raw(lparam as *mut video::VideoEvent);
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if let Some(p) = st.preview.as_mut() {
+                        p.apply_video_event(ev);
+                    }
+                }
             }
             0
         }
@@ -6461,6 +6831,7 @@ unsafe extern "system" fn wnd_proc(
                             set_sort_column(st, new_sort);
                         }
                         NM_DBLCLK => {
+                            commit_current_query_to_history(st);
                             if let Some((_, p, _)) = action_targets(st, false).first() {
                                 execute_open_path(st, p, OpenMode::Open);
                             }
@@ -6808,6 +7179,9 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_SHELL_RECONCILE);
                 let _ = KillTimer(hwnd, TIMER_WSL_PROGRESS);
                 let _ = KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
+                let _ = KillTimer(hwnd, TIMER_HIST_COMMIT);
+                commit_current_query_to_history(st);
+                save_search_history(&st.search_history);
                 st.live_sync = None;
                 st.tray = None;
                 st.preview = None;
@@ -7461,6 +7835,7 @@ fn main() {
     let mut state = Box::new(GuiState {
         hwnd_main: null_mut(),
         hwnd_edit: null_mut(),
+        hwnd_hist_btn: null_mut(),
         hwnd_filter: null_mut(),
         hwnd_chip: null_mut(),
         hwnd_list: null_mut(),
@@ -7469,6 +7844,12 @@ fn main() {
         hwnd_status_tip: null_mut(),
         status_icon: null_mut(),
         hmenu_main: null_mut(),
+        hist_btn_hot: false,
+        hist_btn_tracking: false,
+        search_history: if smoke_test { Vec::new() } else { load_search_history() },
+        search_hist_cursor: None,
+        search_hist_draft: String::new(),
+        search_hist_applying: false,
         font: null_mut(),
         font_bold: null_mut(),
         font_micro_bold: null_mut(),
@@ -7669,6 +8050,9 @@ fn main() {
             if dialogs::handle_modeless_key(&msg) {
                 continue;
             }
+            if handle_hover_mouse_wheel(&mut state, &msg) {
+                continue;
+            }
             if handle_accelerator(&mut state, &msg) {
                 continue;
             }
@@ -7714,5 +8098,37 @@ mod tests {
         assert_eq!(next_alt_f_filter(1), 2);
         assert_eq!(next_alt_f_filter(2), 0);
         assert_eq!(next_alt_f_filter(4), 1);
+
+        // Alt+V: Video (8) -> Image (7) -> Audio (3) -> All (0)
+        assert_eq!(next_alt_v_filter(0), 8);
+        assert_eq!(next_alt_v_filter(8), 7);
+        assert_eq!(next_alt_v_filter(7), 3);
+        assert_eq!(next_alt_v_filter(3), 0);
+        assert_eq!(next_alt_v_filter(1), 8);
+
+        // Alt+A: Document (5) -> Code (9) -> Compressed (4) -> All (0)
+        assert_eq!(next_alt_a_filter(0), 5);
+        assert_eq!(next_alt_a_filter(5), 9);
+        assert_eq!(next_alt_a_filter(9), 4);
+        assert_eq!(next_alt_a_filter(4), 0);
+        assert_eq!(next_alt_a_filter(8), 5);
+    }
+
+    #[test]
+    fn search_history_mru_dedup_and_cap() {
+        let mut h = Vec::new();
+        assert!(!push_search_history(&mut h, "   "));
+        assert!(h.is_empty());
+
+        assert!(push_search_history(&mut h, "alpha"));
+        assert!(push_search_history(&mut h, "beta"));
+        assert!(push_search_history(&mut h, "alpha"));
+        assert_eq!(h, vec!["alpha", "beta"]);
+
+        for i in 0..60 {
+            push_search_history(&mut h, &format!("item-{i}"));
+        }
+        assert_eq!(h.len(), MAX_SEARCH_HISTORY);
+        assert_eq!(h[0], "item-59");
     }
 }

@@ -416,6 +416,8 @@ pub fn chord_matches(spec: &str, ctrl: bool, alt: bool, shift: bool, vk: u16) ->
 #[serde(default)]
 pub struct ShortcutConfig {
     pub toggle_folder_only: String,
+    pub toggle_media_filter: String,
+    pub toggle_work_filter: String,
     pub toggle_match_path: String,
     pub toggle_whole_word: String,
     pub toggle_match_case: String,
@@ -460,6 +462,8 @@ impl Default for ShortcutConfig {
     fn default() -> Self {
         Self {
             toggle_folder_only: String::from("Alt+F"),
+            toggle_media_filter: String::from("Alt+V"),
+            toggle_work_filter: String::from("Alt+A"),
             toggle_match_path: String::from("Alt+Q"),
             toggle_whole_word: String::from("Alt+W"),
             toggle_match_case: String::from("Alt+C"),
@@ -489,7 +493,7 @@ impl Default for ShortcutConfig {
             export_results: String::from("Ctrl+S"),
             close_window: String::from("Ctrl+Shift+W"),
             exit_app: String::from("Ctrl+Shift+Q"),
-            reset_search: String::from("Alt+A"),
+            reset_search: String::from("Alt+Shift+A"),
             toggle_folders_first: String::from("Alt+G"),
             cycle_always_on_top: String::from("Alt+X"),
             toggle_storage_mode: String::from("Alt+B"),
@@ -969,6 +973,8 @@ impl AppConfig {
         let s = &mut self.shortcuts;
         let dst = match key {
             "toggle_folder_only" => &mut s.toggle_folder_only,
+            "toggle_media_filter" => &mut s.toggle_media_filter,
+            "toggle_work_filter" => &mut s.toggle_work_filter,
             "toggle_match_path" => &mut s.toggle_match_path,
             "toggle_whole_word" => &mut s.toggle_whole_word,
             "toggle_match_case" => &mut s.toggle_match_case,
@@ -1238,6 +1244,8 @@ global_hotkey = {}
 global_hotkey_show = {}
 global_hotkey_new = {}
 toggle_folder_only = {}
+toggle_media_filter = {}
+toggle_work_filter = {}
 toggle_match_path = {}
 toggle_whole_word = {}
 toggle_match_case = {}
@@ -1333,6 +1341,8 @@ include_only_files = {}
             self.global_hotkey_show,
             self.global_hotkey_new,
             sc.toggle_folder_only,
+            sc.toggle_media_filter,
+            sc.toggle_work_filter,
             sc.toggle_match_path,
             sc.toggle_whole_word,
             sc.toggle_match_case,
@@ -1687,6 +1697,9 @@ mod tests {
         cfg.push_recent_index(Path::new(r"C:\test\a.lthg"));
         cfg.push_recent_index(Path::new(r"D:\test\b.lthg"));
         assert_eq!(cfg.shortcuts.toggle_regex, "Alt+R");
+        assert_eq!(cfg.shortcuts.toggle_media_filter, "Alt+V");
+        assert_eq!(cfg.shortcuts.toggle_work_filter, "Alt+A");
+        assert_eq!(cfg.shortcuts.reset_search, "Alt+Shift+A");
         cfg.shortcuts.toggle_regex = "Ctrl+Alt+R".into();
         cfg.shortcuts.export_results = "Ctrl+Shift+E".into();
         cfg.save_to(&path).unwrap();

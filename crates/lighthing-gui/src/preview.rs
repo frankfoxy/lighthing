@@ -7,18 +7,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Once, OnceLock};
 use std::thread;
 
+use std::time::{Duration, Instant};
+
 use windows_sys::core::{GUID, PCWSTR};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Globalization::MultiByteToWideChar;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
-    GetDIBits, GetObjectW, GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, LineTo,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    GetDC, GetDIBits, GetObjectW, GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, LineTo,
     MoveToEx, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode, SetStretchBltMode,
     SetTextColor, StretchDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HALFTONE, HBITMAP, HDC, HFONT,
-    HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HALFTONE, HBITMAP,
+    HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     BitmapData, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromScan0,
@@ -65,11 +67,12 @@ const IDC_IBEAM_ID: usize = 32513;
 
 use crate::config::AppConfig;
 use crate::i18n::I18n;
-use crate::shell::copy_text_to_clipboard;
+use crate::shell::{copy_bgra_image_to_clipboard, copy_text_to_clipboard};
 use crate::theme::{
     apply_control_theme, create_micro_font_bold, create_ui_font, create_ui_font_bold, rgb, scale,
     wide, ThemePalette,
 };
+use crate::video::{format_timecode, DecodedVideoFrame, VideoController, VideoEvent, VideoMeta};
 
 pub const WM_PREVIEW_READY: u32 = WM_APP + 17;
 pub const WM_PREVIEW_OPTS_CHANGED: u32 = WM_APP + 19;
@@ -245,6 +248,7 @@ impl CodeLang {
 pub enum PreviewKind {
     Folder,
     Image,
+    Video,
     Code(CodeLang),
     ShellDoc,
     Other,
@@ -263,6 +267,8 @@ pub fn classify_preview_kind(path: &Path, is_dir: bool) -> PreviewKind {
         "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "ico" | "jfif" => {
             PreviewKind::Image
         }
+        "mp4" | "m4v" | "mov" | "wmv" | "avi" | "mkv" | "webm" | "m2ts" | "mts" | "mpg"
+        | "mpeg" | "3gp" | "asf" | "flv" => PreviewKind::Video,
         "v" | "sv" | "svh" | "vh" => PreviewKind::Code(CodeLang::Verilog),
         "vhd" | "vhdl" => PreviewKind::Code(CodeLang::Vhdl),
         "tcl" | "xdc" | "sdc" | "ucf" => PreviewKind::Code(CodeLang::Tcl),
@@ -338,10 +344,22 @@ pub struct FolderChildItem {
 }
 
 #[derive(Clone, Debug)]
+pub struct VideoViewState {
+    pub meta: VideoMeta,
+    pub frame: Arc<DecodedVideoFrame>,
+    pub playing: bool,
+    pub muted: bool,
+    pub speed: f32,
+    pub eof: bool,
+    pub copied_flash_until: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
 pub enum PreviewContent {
     Empty,
     Loading,
     Image(DecodedImage),
+    Video(VideoViewState),
     Code {
         lines: Vec<Vec<(TokenKind, String)>>,
         plain_lines: Vec<String>,
@@ -1592,6 +1610,17 @@ fn run_worker_job(req: &PreviewWorkerReq) -> PreviewContent {
                 }
             }
         }
+        PreviewKind::Video => {
+            if let Some(img) = load_shell_thumbnail(&req.path, req.max_dim as i32, true) {
+                PreviewContent::Image(img)
+            } else {
+                PreviewContent::MetaOnly {
+                    reason: String::from("Video preview unavailable"),
+                    hex_lines: Vec::new(),
+                    thumb: None,
+                }
+            }
+        }
         PreviewKind::Code(lang) => load_code_preview(&req.path, lang, req.max_text_kb),
         PreviewKind::ShellDoc | PreviewKind::Other => {
             if let Some(img) = load_shell_thumbnail(&req.path, req.max_dim as i32, false) {
@@ -1959,6 +1988,17 @@ struct PaneState {
     cfg_max_text_kb: usize,
     gen_slot: Arc<AtomicU64>,
     tx: mpsc::Sender<PreviewWorkerReq>,
+    video_ctrl: VideoController,
+    vid_muted: bool,
+    vid_speed: f32,
+    vid_canvas_rc: RECT,
+    vid_scrub_rc: RECT,
+    vid_btn_rects: [RECT; 7],
+    vid_hot_btn: Option<usize>,
+    vid_hot_scrub: bool,
+    vid_scrubbing: bool,
+    vid_last_scrub_send: Instant,
+    vid_scrub_preview_hns: Option<i64>,
 }
 
 fn create_mono_font(dpi: u32) -> HFONT {
@@ -2244,6 +2284,38 @@ unsafe fn paint_image_fitted(
     );
 }
 
+fn fmt_fps_short(fps: f64) -> String {
+    if (fps - fps.round()).abs() < 0.05 {
+        format!("{:.0}fps", fps.round())
+    } else {
+        format!("{fps:.2}fps")
+    }
+}
+
+fn speed_label(sp: f32) -> String {
+    if (sp - 0.5).abs() < 0.05 {
+        String::from("0.5×")
+    } else if (sp - 1.0).abs() < 0.05 {
+        String::from("1×")
+    } else if (sp - 1.5).abs() < 0.05 {
+        String::from("1.5×")
+    } else {
+        String::from("2×")
+    }
+}
+
+fn next_video_speed(cur: f32) -> f32 {
+    if cur < 0.8 {
+        1.0
+    } else if cur < 1.25 {
+        1.5
+    } else if cur < 1.75 {
+        2.0
+    } else {
+        0.5
+    }
+}
+
 unsafe fn paint_pane(st: &mut PaneState) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc_win = BeginPaint(st.hwnd, &mut ps);
@@ -2446,6 +2518,13 @@ unsafe fn paint_pane(st: &mut PaneState) {
                 im.orig_height,
                 fmt_size_short(st.current_size, st.current_is_dir)
             ),
+            PreviewContent::Video(v) => format!(
+                "Video · {}×{} · {} · {}",
+                v.meta.orig_width,
+                v.meta.orig_height,
+                fmt_fps_short(v.meta.fps()),
+                fmt_size_short(st.current_size, false)
+            ),
             PreviewContent::Code { encoding, lang, .. } => format!(
                 "{} · {} · {}",
                 lang.label(),
@@ -2513,6 +2592,12 @@ unsafe fn paint_pane(st: &mut PaneState) {
         right: w,
         bottom: h.max(hdr_h),
     };
+    let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if !matches!(st.content, PreviewContent::Video(_)) {
+        st.vid_canvas_rc = zero_rc;
+        st.vid_scrub_rc = zero_rc;
+        st.vid_btn_rects = [zero_rc; 7];
+    }
     match &st.content {
         PreviewContent::Empty | PreviewContent::Loading => {
             SelectObject(hdc, st.font_ui as _);
@@ -2558,6 +2643,221 @@ unsafe fn paint_pane(st: &mut PaneState) {
                 bottom: body.bottom,
             };
             DrawTextW(hdc, wi.as_ptr(), (wi.len() - 1) as i32, &mut rf, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        PreviewContent::Video(v) => {
+            let ctrl_h = scale(64, dpi).min((body.bottom - body.top).max(0));
+            let ctrl_top = (body.bottom - ctrl_h).max(body.top);
+            let canvas_rc = RECT {
+                left: body.left + scale(8, dpi),
+                top: body.top + scale(8, dpi),
+                right: (body.right - scale(8, dpi)).max(body.left + 1),
+                bottom: (ctrl_top - scale(6, dpi)).max(body.top + 1),
+            };
+            st.vid_canvas_rc = canvas_rc;
+            paint_image_fitted(hdc, &canvas_rc, &v.frame.image, st.dark, dpi);
+
+            let ctrl_bg = if st.dark { rgb(22, 24, 28) } else { rgb(241, 243, 247) };
+            let ctrl_rc = RECT { left: 0, top: ctrl_top, right: w, bottom: body.bottom };
+            let b_ctrl = CreateSolidBrush(ctrl_bg);
+            FillRect(hdc, &ctrl_rc, b_ctrl);
+            DeleteObject(b_ctrl as _);
+
+            let p_top = CreatePen(PS_SOLID, 1, border_col);
+            let old_p = SelectObject(hdc, p_top as _);
+            MoveToEx(hdc, 0, ctrl_top, null_mut());
+            LineTo(hdc, w, ctrl_top);
+            SelectObject(hdc, old_p);
+            DeleteObject(p_top as _);
+
+            // Row 1: Scrub track + timecode / frame index
+            let disp_hns = st.vid_scrub_preview_hns.unwrap_or(v.frame.pts_hns);
+            let dur_hns = v.meta.duration_hns;
+            let time_str = if dur_hns > 0 {
+                format!(
+                    "{} / {} · F{}",
+                    format_timecode(disp_hns, true),
+                    format_timecode(dur_hns, false),
+                    v.frame.frame_index
+                )
+            } else {
+                format!("{} · F{}", format_timecode(disp_hns, true), v.frame.frame_index)
+            };
+
+            let row1_y = ctrl_top + scale(6, dpi);
+            let row1_h = scale(18, dpi);
+            let time_w = scale(146, dpi).min(((w - pad * 2) / 2).max(scale(80, dpi)));
+            let scrub_right = (w - pad - time_w - scale(8, dpi)).max(pad + scale(36, dpi));
+            let scrub_rc = RECT {
+                left: pad,
+                top: row1_y,
+                right: scrub_right,
+                bottom: row1_y + row1_h,
+            };
+            st.vid_scrub_rc = scrub_rc;
+
+            let mut r_time = RECT {
+                left: scrub_right + scale(6, dpi),
+                top: row1_y,
+                right: (w - pad).max(scrub_right + scale(6, dpi)),
+                bottom: row1_y + row1_h,
+            };
+            SelectObject(hdc, st.font_micro as _);
+            SetTextColor(hdc, fg_muted);
+            let wtime = wide(&time_str);
+            DrawTextW(hdc, wtime.as_ptr(), (wtime.len() - 1) as i32, &mut r_time, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            let track_h = scale(4, dpi).max(3);
+            let track_cy = (scrub_rc.top + scrub_rc.bottom) / 2;
+            let track_top = track_cy - track_h / 2;
+            let track_w = (scrub_rc.right - scrub_rc.left).max(1);
+            let frac = if dur_hns > 0 {
+                (disp_hns as f64 / dur_hns as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let fill_x = scrub_rc.left + ((track_w as f64 * frac).round() as i32).clamp(0, track_w);
+
+            let track_bg = if st.dark { rgb(48, 52, 60) } else { rgb(206, 212, 222) };
+            let b_tr = CreateSolidBrush(track_bg);
+            let tr_rc = RECT { left: scrub_rc.left, top: track_top, right: scrub_rc.right, bottom: track_top + track_h };
+            FillRect(hdc, &tr_rc, b_tr);
+            DeleteObject(b_tr as _);
+
+            let accent = if st.dark { rgb(59, 130, 246) } else { rgb(37, 99, 235) };
+            if fill_x > scrub_rc.left {
+                let b_fl = CreateSolidBrush(accent);
+                let fl_rc = RECT { left: scrub_rc.left, top: track_top, right: fill_x, bottom: track_top + track_h };
+                FillRect(hdc, &fl_rc, b_fl);
+                DeleteObject(b_fl as _);
+            }
+
+            let kn_r = if st.vid_hot_scrub || st.vid_scrubbing {
+                scale(6, dpi)
+            } else {
+                scale(5, dpi)
+            };
+            let kn_br = CreateSolidBrush(if st.vid_hot_scrub || st.vid_scrubbing {
+                rgb(96, 165, 250)
+            } else {
+                accent
+            });
+            let kn_pen = CreatePen(PS_SOLID, 1, if st.dark { rgb(243, 244, 246) } else { rgb(255, 255, 255) });
+            let ob = SelectObject(hdc, kn_br as _);
+            let op = SelectObject(hdc, kn_pen as _);
+            Ellipse(hdc, fill_x - kn_r, track_cy - kn_r, fill_x + kn_r, track_cy + kn_r);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(kn_br as _);
+            DeleteObject(kn_pen as _);
+
+            // Row 2: 7 transport buttons centered
+            let row2_y = ctrl_top + scale(29, dpi);
+            let btn_h = scale(26, dpi);
+            let gap = scale(4, dpi);
+            let widths = [
+                scale(28, dpi),
+                scale(30, dpi),
+                scale(38, dpi),
+                scale(30, dpi),
+                scale(38, dpi),
+                scale(30, dpi),
+                scale(28, dpi),
+            ];
+            let total_bw: i32 = widths.iter().sum::<i32>() + gap * 6;
+            let mut bx = ((w - total_bw) / 2).max(pad);
+            let copied_active = v
+                .copied_flash_until
+                .is_some_and(|t| Instant::now() < t);
+
+            for (i, &bw) in widths.iter().enumerate() {
+                let r_b = RECT {
+                    left: bx,
+                    top: row2_y,
+                    right: (bx + bw).min(w - pad),
+                    bottom: row2_y + btn_h,
+                };
+                st.vid_btn_rects[i] = r_b;
+                bx += bw + gap;
+                if r_b.right <= r_b.left {
+                    continue;
+                }
+                let hot = st.vid_hot_btn == Some(i);
+                let bg = if i == 2 {
+                    if hot {
+                        rgb(59, 130, 246)
+                    } else if v.playing {
+                        if st.dark { rgb(29, 78, 216) } else { rgb(37, 99, 235) }
+                    } else if st.dark {
+                        rgb(38, 56, 86)
+                    } else {
+                        rgb(214, 228, 250)
+                    }
+                } else if i == 6 && copied_active {
+                    if st.dark { rgb(22, 101, 52) } else { rgb(187, 247, 208) }
+                } else if i == 5 && v.meta.has_audio && !v.muted {
+                    if hot {
+                        if st.dark { rgb(92, 62, 18) } else { rgb(253, 230, 138) }
+                    } else if st.dark {
+                        rgb(68, 46, 16)
+                    } else {
+                        rgb(254, 243, 199)
+                    }
+                } else if hot {
+                    if st.dark { rgb(56, 62, 74) } else { rgb(216, 224, 238) }
+                } else if st.dark {
+                    rgb(34, 37, 43)
+                } else {
+                    rgb(228, 232, 239)
+                };
+                let b_btn = CreateSolidBrush(bg);
+                FillRect(hdc, &r_b, b_btn);
+                DeleteObject(b_btn as _);
+
+                let (lbl, font_use, fg) = match i {
+                    0 => (String::from("⏮"), st.font_ui, if hot { fg_main } else { fg_muted }),
+                    1 => (String::from("◂|"), st.font_bold, fg_main),
+                    2 => (
+                        String::from(if v.playing { "⏸" } else { "▶" }),
+                        st.font_bold,
+                        if v.playing || hot {
+                            rgb(255, 255, 255)
+                        } else if st.dark {
+                            rgb(147, 197, 253)
+                        } else {
+                            rgb(29, 78, 216)
+                        },
+                    ),
+                    3 => (String::from("|▸"), st.font_bold, fg_main),
+                    4 => (speed_label(v.speed), st.font_micro, if hot { fg_main } else { fg_muted }),
+                    5 => (
+                        String::from(if !v.meta.has_audio || v.muted { "🔇" } else { "🔊" }),
+                        st.font_ui,
+                        if !v.meta.has_audio {
+                            if st.dark { rgb(75, 80, 90) } else { rgb(175, 182, 192) }
+                        } else if !v.muted {
+                            if st.dark { rgb(251, 191, 36) } else { rgb(180, 83, 9) }
+                        } else {
+                            fg_muted
+                        },
+                    ),
+                    _ => (
+                        String::from(if copied_active { "✓" } else { "📷" }),
+                        st.font_ui,
+                        if copied_active {
+                            if st.dark { rgb(134, 239, 172) } else { rgb(21, 128, 61) }
+                        } else if hot {
+                            fg_main
+                        } else {
+                            fg_muted
+                        },
+                    ),
+                };
+                SelectObject(hdc, font_use as _);
+                SetTextColor(hdc, fg);
+                let wl = wide(&lbl);
+                let mut r_lbl = r_b;
+                DrawTextW(hdc, wl.as_ptr(), (wl.len() - 1) as i32, &mut r_lbl, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
         }
         PreviewContent::Code {
             plain_lines,
@@ -2965,6 +3265,121 @@ unsafe fn show_code_context_menu(st: &mut PaneState) {
     }
 }
 
+unsafe fn scrub_x_to_hns(rc: &RECT, x: i32, dur_hns: i64) -> i64 {
+    let w = (rc.right - rc.left).max(1);
+    let frac = ((x - rc.left) as f64 / w as f64).clamp(0.0, 1.0);
+    ((dur_hns.max(0) as f64) * frac).round() as i64
+}
+
+unsafe fn copy_video_frame_to_clipboard(st: &mut PaneState) -> bool {
+    let PreviewContent::Video(v) = &mut st.content else {
+        return false;
+    };
+    let ok = copy_bgra_image_to_clipboard(
+        st.hwnd,
+        v.frame.image.width,
+        v.frame.image.height,
+        &v.frame.image.bgra,
+    );
+    if ok {
+        v.copied_flash_until = Some(Instant::now() + Duration::from_millis(900));
+        InvalidateRect(st.hwnd, null(), 0);
+    }
+    ok
+}
+
+unsafe fn trigger_video_btn(st: &mut PaneState, idx: usize) {
+    let PreviewContent::Video(v) = &mut st.content else {
+        return;
+    };
+    match idx {
+        0 => {
+            v.playing = false;
+            v.eof = false;
+            st.video_ctrl.set_playing(false);
+            st.video_ctrl.seek_hns(0);
+        }
+        1 => {
+            v.playing = false;
+            v.eof = false;
+            st.video_ctrl.step_prev();
+        }
+        2 => {
+            let next = !v.playing;
+            v.playing = next;
+            if next {
+                v.eof = false;
+            }
+            st.video_ctrl.set_playing(next);
+            InvalidateRect(st.hwnd, null(), 0);
+        }
+        3 => {
+            v.playing = false;
+            st.video_ctrl.step_next();
+        }
+        4 => {
+            let next_sp = next_video_speed(st.vid_speed);
+            st.vid_speed = next_sp;
+            v.speed = next_sp;
+            st.video_ctrl.set_speed(next_sp);
+            InvalidateRect(st.hwnd, null(), 0);
+        }
+        5 => {
+            if v.meta.has_audio {
+                let next_m = !st.vid_muted;
+                st.vid_muted = next_m;
+                v.muted = next_m;
+                st.video_ctrl.set_muted(next_m);
+                InvalidateRect(st.hwnd, null(), 0);
+            }
+        }
+        6 => {
+            let _ = copy_video_frame_to_clipboard(st);
+        }
+        _ => {}
+    }
+}
+
+unsafe fn handle_video_key_inner(st: &mut PaneState, vk: u16, ctrl: bool) -> bool {
+    if !matches!(st.content, PreviewContent::Video(_)) {
+        return false;
+    }
+    if ctrl && vk == b'C' as u16 {
+        return copy_video_frame_to_clipboard(st);
+    }
+    if ctrl {
+        return false;
+    }
+    match vk {
+        0x20 => {
+            // Space -> Play / Pause
+            trigger_video_btn(st, 2);
+            true
+        }
+        0x25 | 0xBC => {
+            // Left arrow or ',' -> Prev Frame
+            trigger_video_btn(st, 1);
+            true
+        }
+        0x27 | 0xBE => {
+            // Right arrow or '.' -> Next Frame
+            trigger_video_btn(st, 3);
+            true
+        }
+        0x24 => {
+            // Home -> Jump to frame 0
+            trigger_video_btn(st, 0);
+            true
+        }
+        0x4D => {
+            // M -> Mute / Unmute
+            trigger_video_btn(st, 5);
+            true
+        }
+        _ => false,
+    }
+}
+
 unsafe extern "system" fn preview_pane_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3010,6 +3425,19 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
             };
+            if st.vid_scrubbing {
+                hide_pane_tip(st);
+                if let PreviewContent::Video(v) = &st.content {
+                    let hns = scrub_x_to_hns(&st.vid_scrub_rc, pt.x, v.meta.duration_hns);
+                    st.vid_scrub_preview_hns = Some(hns);
+                    if st.vid_last_scrub_send.elapsed() >= Duration::from_millis(45) {
+                        st.vid_last_scrub_send = Instant::now();
+                        st.video_ctrl.seek_hns(hns);
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
             if st.sel_dragging {
                 hide_pane_tip(st);
                 if let Some((pos, _)) = hit_test_code_pos(st, pt, true) {
@@ -3035,6 +3463,19 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             let hm = pt_in_rect(&st.btn_mode_rect, pt);
             let hf = pt_in_rect(&st.btn_flip_rect, pt);
             let hc = pt_in_rect(&st.btn_close_rect, pt);
+            let mut new_vid_hot_btn: Option<usize> = None;
+            let mut new_vid_hot_scrub = false;
+            if matches!(st.content, PreviewContent::Video(_)) {
+                for (bi, r_b) in st.vid_btn_rects.iter().enumerate() {
+                    if pt_in_rect(r_b, pt) {
+                        new_vid_hot_btn = Some(bi);
+                        break;
+                    }
+                }
+                if new_vid_hot_btn.is_none() && pt_in_rect(&st.vid_scrub_rc, pt) {
+                    new_vid_hot_scrub = true;
+                }
+            }
 
             if hw || hh || hm || hf || hc {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
@@ -3066,6 +3507,66 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                     (10_005usize, st.btn_close_rect, "Close Preview (Alt+Shift+Q)")
                 };
                 show_pane_tip(st, tip_key, tip_txt, tip_rc.left, tip_rc.bottom + scale(4, st.dpi), false);
+            } else if let Some(vbi) = new_vid_hot_btn {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                let r_b = st.vid_btn_rects[vbi];
+                let (has_audio, is_playing, is_muted) = if let PreviewContent::Video(v) = &st.content {
+                    (v.meta.has_audio, v.playing, v.muted)
+                } else {
+                    (false, false, true)
+                };
+                let tip_txt = match vbi {
+                    0 => "回到第 1 帧 / Restart (Home)",
+                    1 => "前一帧 / Previous Frame (← 或 ,)",
+                    2 => {
+                        if is_playing {
+                            "暂停 / Pause (Space)"
+                        } else {
+                            "播放 / Play (Space)"
+                        }
+                    }
+                    3 => "后一帧 / Next Frame (→ 或 .)",
+                    4 => "切换播放倍速 (0.5× / 1× / 1.5× / 2×)",
+                    5 => {
+                        if !has_audio {
+                            "当前视频无音轨"
+                        } else if is_muted {
+                            "开启声音 / Unmute (M)"
+                        } else {
+                            "静音 / Mute (M)"
+                        }
+                    }
+                    _ => "复制当前帧截图 / Copy Frame (Ctrl+C)",
+                };
+                show_pane_tip(
+                    st,
+                    30_000 + vbi,
+                    tip_txt,
+                    r_b.left,
+                    r_b.top - scale(26, st.dpi),
+                    false,
+                );
+            } else if new_vid_hot_scrub {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                let tip = if let PreviewContent::Video(v) = &st.content {
+                    let hns = scrub_x_to_hns(&st.vid_scrub_rc, pt.x, v.meta.duration_hns);
+                    Some(format!("跳转到 {}", format_timecode(hns, true)))
+                } else {
+                    None
+                };
+                if let Some(t) = tip {
+                    show_pane_tip(
+                        st,
+                        30_100 + ((pt.x / 8) as usize),
+                        &t,
+                        pt.x,
+                        st.vid_scrub_rc.top - scale(24, st.dpi),
+                        false,
+                    );
+                }
+            } else if pt_in_rect(&st.vid_canvas_rc, pt) {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                hide_pane_tip(st);
             } else if let Some(((_, _), vis_idx)) = hit_test_code_pos(st, pt, false) {
                 SetCursor(LoadCursorW(null_mut(), IDC_IBEAM_ID as *const u16));
                 if !st.word_wrap && st.hover_full_line {
@@ -3097,12 +3598,21 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 hide_pane_tip(st);
             }
 
-            if hw != st.hot_wrap || hh != st.hot_hover || hm != st.hot_mode || hf != st.hot_flip || hc != st.hot_close {
+            if hw != st.hot_wrap
+                || hh != st.hot_hover
+                || hm != st.hot_mode
+                || hf != st.hot_flip
+                || hc != st.hot_close
+                || new_vid_hot_btn != st.vid_hot_btn
+                || new_vid_hot_scrub != st.vid_hot_scrub
+            {
                 st.hot_wrap = hw;
                 st.hot_hover = hh;
                 st.hot_mode = hm;
                 st.hot_flip = hf;
                 st.hot_close = hc;
+                st.vid_hot_btn = new_vid_hot_btn;
+                st.vid_hot_scrub = new_vid_hot_scrub;
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -3110,12 +3620,21 @@ unsafe extern "system" fn preview_pane_wnd_proc(
         WM_MOUSELEAVE => {
             st.tracking_mouse = false;
             hide_pane_tip(st);
-            if st.hot_wrap || st.hot_hover || st.hot_mode || st.hot_flip || st.hot_close {
+            if st.hot_wrap
+                || st.hot_hover
+                || st.hot_mode
+                || st.hot_flip
+                || st.hot_close
+                || st.vid_hot_btn.is_some()
+                || st.vid_hot_scrub
+            {
                 st.hot_wrap = false;
                 st.hot_hover = false;
                 st.hot_mode = false;
                 st.hot_flip = false;
                 st.hot_close = false;
+                st.vid_hot_btn = None;
+                st.vid_hot_scrub = false;
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -3134,6 +3653,27 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 || pt_in_rect(&st.btn_close_rect, pt)
             {
                 return 0;
+            }
+            if let PreviewContent::Video(v) = &st.content {
+                if pt_in_rect(&st.vid_scrub_rc, pt) {
+                    let hns = scrub_x_to_hns(&st.vid_scrub_rc, pt.x, v.meta.duration_hns);
+                    st.vid_scrubbing = true;
+                    st.vid_scrub_preview_hns = Some(hns);
+                    st.vid_last_scrub_send = Instant::now();
+                    st.video_ctrl.seek_hns(hns);
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+                for r_b in &st.vid_btn_rects {
+                    if pt_in_rect(r_b, pt) {
+                        return 0;
+                    }
+                }
+                if pt_in_rect(&st.vid_canvas_rc, pt) {
+                    trigger_video_btn(st, 2);
+                    return 0;
+                }
             }
             if let Some((pos, _)) = hit_test_code_pos(st, pt, false) {
                 st.sel_anchor = Some(pos);
@@ -3167,6 +3707,21 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_LBUTTONUP => {
+            if st.vid_scrubbing {
+                let pt = POINT {
+                    x: (lparam as i16) as i32,
+                    y: ((lparam >> 16) as i16) as i32,
+                };
+                st.vid_scrubbing = false;
+                ReleaseCapture();
+                if let PreviewContent::Video(v) = &st.content {
+                    let hns = scrub_x_to_hns(&st.vid_scrub_rc, pt.x, v.meta.duration_hns);
+                    st.vid_scrub_preview_hns = None;
+                    st.video_ctrl.seek_hns(hns);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
             if st.sel_dragging {
                 st.sel_dragging = false;
                 ReleaseCapture();
@@ -3208,6 +3763,13 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                     let max_kb = st.cfg_max_text_kb;
                     start_preview_load(st, &p, (is_dir, sz, mt), shell_on, max_kb, true);
                 }
+            } else if matches!(st.content, PreviewContent::Video(_)) {
+                for (idx, r_b) in st.vid_btn_rects.iter().enumerate() {
+                    if pt_in_rect(r_b, pt) {
+                        trigger_video_btn(st, idx);
+                        break;
+                    }
+                }
             }
             0
         }
@@ -3220,6 +3782,9 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             let vk = wparam as u32;
             let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
             let alt = (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+            if !alt && handle_video_key_inner(st, vk as u16, ctrl) {
+                return 0;
+            }
             if ctrl && !alt {
                 if vk == b'C' as u32 {
                     copy_selection_inner(st);
@@ -3287,6 +3852,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_NCDESTROY => {
+            st.video_ctrl.shutdown();
             if let Some(mut sh) = st.shell_host.take() {
                 sh.unload();
             }
@@ -3331,6 +3897,11 @@ unsafe fn start_preview_load(
     }
 
     hide_pane_tip(st);
+    st.video_ctrl.close();
+    st.vid_scrubbing = false;
+    st.vid_scrub_preview_hns = None;
+    st.vid_hot_btn = None;
+    st.vid_hot_scrub = false;
     st.visual_rows.clear();
     st.sel_anchor = None;
     st.sel_caret = None;
@@ -3393,6 +3964,17 @@ unsafe fn start_preview_load(
     st.content = PreviewContent::Loading;
     sync_pane_scrollbar(st);
     InvalidateRect(st.hwnd, null(), 0);
+
+    if kind == PreviewKind::Video && !try_shell {
+        st.video_ctrl.open(
+            gen,
+            path.to_path_buf(),
+            max_dim.min(960),
+            st.vid_muted,
+            st.vid_speed,
+        );
+        return;
+    }
 
     let _ = st.tx.send(PreviewWorkerReq {
         gen,
@@ -3462,6 +4044,7 @@ impl PreviewPane {
 
             let gen_slot = Arc::new(AtomicU64::new(0));
             let tx = spawn_preview_worker(parent, Arc::clone(&gen_slot));
+            let video_ctrl = VideoController::spawn(parent);
             let pal = ThemePalette::for_mode(dark, Default::default());
             let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             let mut state = Box::new(PaneState {
@@ -3517,6 +4100,17 @@ impl PreviewPane {
                 cfg_max_text_kb: 128,
                 gen_slot,
                 tx,
+                video_ctrl,
+                vid_muted: true,
+                vid_speed: 1.0,
+                vid_canvas_rc: zero_rc,
+                vid_scrub_rc: zero_rc,
+                vid_btn_rects: [zero_rc; 7],
+                vid_hot_btn: None,
+                vid_hot_scrub: false,
+                vid_scrubbing: false,
+                vid_last_scrub_send: Instant::now(),
+                vid_scrub_preview_hns: None,
             });
             let raw_ptr = &mut *state as *mut PaneState;
             let cls = wide(CLS_PREVIEW_PANE);
@@ -3746,6 +4340,11 @@ impl PreviewPane {
         unsafe {
             let st = &mut *self.state_ptr;
             st.gen_slot.fetch_add(1, Ordering::AcqRel);
+            st.video_ctrl.close();
+            st.vid_scrubbing = false;
+            st.vid_scrub_preview_hns = None;
+            st.vid_hot_btn = None;
+            st.vid_hot_scrub = false;
             if let Some(mut sh) = st.shell_host.take() {
                 sh.unload();
             }
@@ -3765,6 +4364,96 @@ impl PreviewPane {
             InvalidateRect(st.hwnd, null(), 0);
         }
     }
+
+    pub fn is_video_active(&self) -> bool {
+        unsafe { matches!((*self.state_ptr).content, PreviewContent::Video(_)) }
+    }
+
+    pub fn handle_video_key(&mut self, vk: u16, ctrl: bool) -> bool {
+        unsafe { handle_video_key_inner(&mut *self.state_ptr, vk, ctrl) }
+    }
+
+    pub fn apply_video_event(&mut self, ev: VideoEvent) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            let cur_gen = st.gen_slot.load(Ordering::Acquire);
+            match ev {
+                VideoEvent::Opened {
+                    gen,
+                    path,
+                    meta,
+                    frame,
+                    muted,
+                    speed,
+                } => {
+                    if gen != cur_gen || st.current_path.as_deref() != Some(path.as_path()) {
+                        return;
+                    }
+                    st.content = PreviewContent::Video(VideoViewState {
+                        meta,
+                        frame,
+                        playing: false,
+                        muted,
+                        speed,
+                        eof: false,
+                        copied_flash_until: None,
+                    });
+                    sync_pane_scrollbar(st);
+                    InvalidateRect(st.hwnd, null(), 0);
+                }
+                VideoEvent::Frame {
+                    gen,
+                    frame,
+                    playing,
+                    eof,
+                } => {
+                    if gen != cur_gen {
+                        return;
+                    }
+                    if let PreviewContent::Video(v) = &mut st.content {
+                        v.frame = frame;
+                        v.playing = playing;
+                        v.eof = eof;
+                        InvalidateRect(st.hwnd, null(), 0);
+                    }
+                }
+                VideoEvent::State {
+                    gen,
+                    playing,
+                    muted,
+                    speed,
+                    eof,
+                } => {
+                    if gen != cur_gen {
+                        return;
+                    }
+                    if let PreviewContent::Video(v) = &mut st.content {
+                        v.playing = playing;
+                        v.muted = muted;
+                        v.speed = speed;
+                        v.eof = eof;
+                        InvalidateRect(st.hwnd, null(), 0);
+                    }
+                }
+                VideoEvent::DecodeFailed { gen, path } => {
+                    if gen != cur_gen || st.current_path.as_deref() != Some(path.as_path()) {
+                        return;
+                    }
+                    let b = pane_body_rect(st);
+                    let max_dim = ((b.right - b.left).max(b.bottom - b.top).clamp(256, 1280)) as u32;
+                    let _ = st.tx.send(PreviewWorkerReq {
+                        gen,
+                        path,
+                        is_dir: st.current_is_dir,
+                        size: st.current_size,
+                        max_dim,
+                        max_text_kb: st.cfg_max_text_kb,
+                        shell_available: st.shell_available,
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3775,6 +4464,8 @@ mod tests {
     fn preview_kind_classification() {
         assert_eq!(classify_preview_kind(Path::new(r"C:\foo\bar"), true), PreviewKind::Folder);
         assert_eq!(classify_preview_kind(Path::new(r"C:\a.PNG"), false), PreviewKind::Image);
+        assert_eq!(classify_preview_kind(Path::new(r"C:\clip.mp4"), false), PreviewKind::Video);
+        assert_eq!(classify_preview_kind(Path::new(r"C:\clip.mkv"), false), PreviewKind::Video);
         assert_eq!(
             classify_preview_kind(Path::new(r"C:\top.sv"), false),
             PreviewKind::Code(CodeLang::Verilog)
@@ -3782,6 +4473,10 @@ mod tests {
         assert_eq!(
             classify_preview_kind(Path::new(r"C:\main.rs"), false),
             PreviewKind::Code(CodeLang::Rust)
+        );
+        assert_eq!(
+            classify_preview_kind(Path::new(r"C:\app.ts"), false),
+            PreviewKind::Code(CodeLang::JsTs)
         );
         assert_eq!(
             classify_preview_kind(Path::new(r"C:\spec.pdf"), false),

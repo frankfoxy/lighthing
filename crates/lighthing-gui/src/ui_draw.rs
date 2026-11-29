@@ -1843,6 +1843,78 @@ pub fn paint_preview_edge_bar(
     }
 }
 
+pub fn draw_search_hist_button(
+    hdc: HDC,
+    rc: &RECT,
+    dark: bool,
+    dpi: u32,
+    hovered: bool,
+    has_items: bool,
+) {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(mut cv) = (unsafe { Canvas::new(hdc, w, h) }) else {
+        return;
+    };
+    let bg = if hovered {
+        if dark { rgb(46, 51, 60) } else { rgb(228, 234, 244) }
+    } else if dark {
+        rgb(32, 34, 38)
+    } else {
+        rgb(246, 247, 250)
+    };
+    let border = if hovered {
+        if dark { rgb(96, 165, 250) } else { rgb(59, 130, 246) }
+    } else if dark {
+        rgb(62, 65, 72)
+    } else {
+        rgb(196, 200, 208)
+    };
+    let chev = if hovered {
+        if dark { rgb(243, 244, 246) } else { rgb(17, 24, 39) }
+    } else if has_items {
+        if dark { rgb(190, 198, 210) } else { rgb(55, 65, 81) }
+    } else if dark {
+        rgb(105, 110, 120)
+    } else {
+        rgb(160, 166, 175)
+    };
+
+    cv.fill_round_rect_aa(
+        0.5,
+        0.5,
+        w as f32 - 1.0,
+        h as f32 - 1.0,
+        scale(3, dpi) as f32,
+        bg,
+        1.0,
+    );
+    cv.stroke_round_rect_aa(
+        0.5,
+        0.5,
+        w as f32 - 1.0,
+        h as f32 - 1.0,
+        scale(3, dpi) as f32,
+        1.0,
+        border,
+        1.0,
+    );
+
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let cw = scale(4, dpi).max(3) as f32;
+    let ch = scale(2, dpi).max(2) as f32;
+    let pts = [(cx - cw, cy - ch * 0.5), (cx, cy + ch * 0.9), (cx + cw, cy - ch * 0.5)];
+    cv.stroke_polyline_aa(&pts, false, 1.5, chev, 1.0);
+
+    unsafe {
+        cv.blit_to(hdc, rc.left, rc.top);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StyledButtonKind {
     Primary,
