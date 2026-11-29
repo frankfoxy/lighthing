@@ -34,6 +34,7 @@ pub const CTX_TOP_COPY_NAME: u32 = 3;
 pub const CTX_TOP_COPY_PATH: u32 = 4;
 pub const CTX_TOP_COPY_WSL: u32 = 5;
 pub const CTX_TOP_DELETE_WSL: u32 = 6;
+pub const CTX_TOP_SET_RUN_COUNT: u32 = 7;
 
 const SHELL_ID_FIRST: u32 = 100;
 const SHELL_ID_LAST: u32 = 0x7FFF;
@@ -611,12 +612,13 @@ pub fn forward_menu_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
 }
 
 pub struct ShellTopLabels<'a> {
-    pub open_path: &'a str,
-    pub terminal: &'a str,
-    pub copy_name: &'a str,
-    pub copy_path: &'a str,
-    pub copy_wsl: &'a str,
-    pub delete_wsl: &'a str,
+    pub open_path: Option<&'a str>,
+    pub terminal: Option<&'a str>,
+    pub copy_name: Option<&'a str>,
+    pub copy_path: Option<&'a str>,
+    pub copy_wsl: Option<&'a str>,
+    pub set_run_count: Option<&'a str>,
+    pub delete_wsl: Option<&'a str>,
 }
 
 pub enum ShellMenuOutcome {
@@ -642,20 +644,19 @@ pub fn show_explorer_context_menu(
             return ShellMenuOutcome::FallbackNeeded;
         };
 
-        // Prepend Lighthing quick actions at the top of the native Explorer menu
-        let top_items: [(u32, u32, &str); 7] = [
-            (0, CTX_TOP_OPEN_PATH, top_labels.open_path),
-            (1, CTX_TOP_TERMINAL, top_labels.terminal),
-            (2, CTX_TOP_COPY_NAME, top_labels.copy_name),
-            (3, CTX_TOP_COPY_PATH, top_labels.copy_path),
-            (4, CTX_TOP_COPY_WSL, top_labels.copy_wsl),
-            (5, CTX_TOP_DELETE_WSL, top_labels.delete_wsl),
-            (6, 0, ""),
+        // Prepend enabled Lighthing quick actions at the top of the native Explorer menu
+        let top_items: [(u32, Option<&str>); 7] = [
+            (CTX_TOP_OPEN_PATH, top_labels.open_path),
+            (CTX_TOP_TERMINAL, top_labels.terminal),
+            (CTX_TOP_COPY_NAME, top_labels.copy_name),
+            (CTX_TOP_COPY_PATH, top_labels.copy_path),
+            (CTX_TOP_COPY_WSL, top_labels.copy_wsl),
+            (CTX_TOP_SET_RUN_COUNT, top_labels.set_run_count),
+            (CTX_TOP_DELETE_WSL, top_labels.delete_wsl),
         ];
-        for (pos, cid, label) in top_items {
-            if label.is_empty() {
-                InsertMenuW(hmenu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, null());
-            } else {
+        let mut pos = 0u32;
+        for (cid, label_opt) in top_items {
+            if let Some(label) = label_opt {
                 InsertMenuW(
                     hmenu,
                     pos,
@@ -663,7 +664,11 @@ pub fn show_explorer_context_menu(
                     cid as usize,
                     wide(label).as_ptr(),
                 );
+                pos += 1;
             }
+        }
+        if pos > 0 {
+            InsertMenuW(hmenu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, null());
         }
 
         let icm_vtbl = *(icm as *const *const IContextMenu3Vtbl);

@@ -43,6 +43,11 @@ impl WholeMatchMode {
     }
 }
 
+#[inline]
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchOptions {
@@ -61,6 +66,12 @@ pub struct SearchOptions {
     pub compute_total_size: bool,
     pub future_mtime_mode: FutureMtimeMode,
     pub now_unix_sec: Option<u32>,
+    #[serde(default = "default_true")]
+    pub match_whole_filename_wildcards: bool,
+    pub allow_literal_operators: bool,
+    #[serde(default = "default_true")]
+    pub replace_forward_slashes: bool,
+    pub or_precedence: bool,
 }
 
 impl SearchOptions {
@@ -93,6 +104,10 @@ impl Default for SearchOptions {
             compute_total_size: false,
             future_mtime_mode: FutureMtimeMode::PushToEnd,
             now_unix_sec: None,
+            match_whole_filename_wildcards: true,
+            allow_literal_operators: false,
+            replace_forward_slashes: true,
+            or_precedence: false,
         }
     }
 }
@@ -196,7 +211,7 @@ enum Token {
     RParen,
 }
 
-fn tokenize(input: &str) -> Vec<Token> {
+fn tokenize_with_opts(input: &str, allow_literal_ops: bool) -> Vec<Token> {
     let mut out = Vec::new();
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -248,7 +263,16 @@ fn tokenize(input: &str) -> Vec<Token> {
                 }
                 let word = &input[start..i];
                 if !word.is_empty() {
-                    out.push(Token::Word(word.to_string()));
+                    if allow_literal_ops {
+                        match word {
+                            "OR" => out.push(Token::Or),
+                            "NOT" => out.push(Token::Not),
+                            "AND" => {}
+                            _ => out.push(Token::Word(word.to_string())),
+                        }
+                    } else {
+                        out.push(Token::Word(word.to_string()));
+                    }
                 }
             }
         }
@@ -257,12 +281,12 @@ fn tokenize(input: &str) -> Vec<Token> {
 }
 
 pub fn parse_query(input: &str) -> Expr {
-    let tokens = tokenize(input);
+    let tokens = tokenize_with_opts(input, false);
     if tokens.is_empty() {
         return Expr::All;
     }
     let mut pos = 0usize;
-    parse_or(&tokens, &mut pos)
+    parse_top(&tokens, &mut pos, false, true, true)
 }
 
 pub fn parse_query_with_opts(input: &str, opts: &SearchOptions) -> Expr {
@@ -277,14 +301,49 @@ pub fn parse_query_with_opts(input: &str, opts: &SearchOptions) -> Expr {
             match_path: opts.match_path,
         };
     }
-    parse_query(input)
+    let effective: std::borrow::Cow<'_, str> = if opts.replace_forward_slashes && input.contains('/') {
+        std::borrow::Cow::Owned(input.replace('/', "\\"))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
+    let tokens = tokenize_with_opts(&effective, opts.allow_literal_operators);
+    if tokens.is_empty() {
+        return Expr::All;
+    }
+    let mut pos = 0usize;
+    parse_top(
+        &tokens,
+        &mut pos,
+        opts.or_precedence,
+        opts.replace_forward_slashes,
+        opts.match_whole_filename_wildcards,
+    )
 }
 
-fn parse_or(tokens: &[Token], pos: &mut usize) -> Expr {
-    let mut branches = vec![parse_and(tokens, pos)];
+fn parse_top(
+    tokens: &[Token],
+    pos: &mut usize,
+    or_precedence: bool,
+    replace_slashes: bool,
+    whole_wildcards: bool,
+) -> Expr {
+    if or_precedence {
+        parse_and_outer(tokens, pos, replace_slashes, whole_wildcards)
+    } else {
+        parse_or(tokens, pos, replace_slashes, whole_wildcards)
+    }
+}
+
+fn parse_or(
+    tokens: &[Token],
+    pos: &mut usize,
+    replace_slashes: bool,
+    whole_wildcards: bool,
+) -> Expr {
+    let mut branches = vec![parse_and(tokens, pos, replace_slashes, whole_wildcards)];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
-        branches.push(parse_and(tokens, pos));
+        branches.push(parse_and(tokens, pos, replace_slashes, whole_wildcards));
     }
     if branches.len() == 1 {
         branches.pop().unwrap()
@@ -293,12 +352,17 @@ fn parse_or(tokens: &[Token], pos: &mut usize) -> Expr {
     }
 }
 
-fn parse_and(tokens: &[Token], pos: &mut usize) -> Expr {
+fn parse_and(
+    tokens: &[Token],
+    pos: &mut usize,
+    replace_slashes: bool,
+    whole_wildcards: bool,
+) -> Expr {
     let mut parts = Vec::new();
     while *pos < tokens.len() {
         match &tokens[*pos] {
             Token::Or | Token::RParen => break,
-            _ => parts.push(parse_not(tokens, pos)),
+            _ => parts.push(parse_not(tokens, pos, false, replace_slashes, whole_wildcards)),
         }
     }
     if parts.is_empty() {
@@ -310,24 +374,76 @@ fn parse_and(tokens: &[Token], pos: &mut usize) -> Expr {
     }
 }
 
-fn parse_not(tokens: &[Token], pos: &mut usize) -> Expr {
-    if *pos < tokens.len() && tokens[*pos] == Token::Not {
-        *pos += 1;
-        let inner = parse_not(tokens, pos);
-        Expr::Not(Box::new(inner))
+fn parse_and_outer(
+    tokens: &[Token],
+    pos: &mut usize,
+    replace_slashes: bool,
+    whole_wildcards: bool,
+) -> Expr {
+    let mut parts = Vec::new();
+    while *pos < tokens.len() {
+        if tokens[*pos] == Token::RParen {
+            break;
+        }
+        parts.push(parse_or_inner(tokens, pos, replace_slashes, whole_wildcards));
+    }
+    if parts.is_empty() {
+        Expr::All
+    } else if parts.len() == 1 {
+        parts.pop().unwrap()
     } else {
-        parse_atom(tokens, pos)
+        Expr::And(parts)
     }
 }
 
-fn parse_atom(tokens: &[Token], pos: &mut usize) -> Expr {
+fn parse_or_inner(
+    tokens: &[Token],
+    pos: &mut usize,
+    replace_slashes: bool,
+    whole_wildcards: bool,
+) -> Expr {
+    let mut branches = vec![parse_not(tokens, pos, true, replace_slashes, whole_wildcards)];
+    while *pos < tokens.len() && tokens[*pos] == Token::Or {
+        *pos += 1;
+        branches.push(parse_not(tokens, pos, true, replace_slashes, whole_wildcards));
+    }
+    if branches.len() == 1 {
+        branches.pop().unwrap()
+    } else {
+        Expr::Or(branches)
+    }
+}
+
+fn parse_not(
+    tokens: &[Token],
+    pos: &mut usize,
+    or_precedence: bool,
+    replace_slashes: bool,
+    whole_wildcards: bool,
+) -> Expr {
+    if *pos < tokens.len() && tokens[*pos] == Token::Not {
+        *pos += 1;
+        let inner = parse_not(tokens, pos, or_precedence, replace_slashes, whole_wildcards);
+        Expr::Not(Box::new(inner))
+    } else {
+        parse_atom(tokens, pos, or_precedence, replace_slashes, whole_wildcards)
+    }
+}
+
+fn parse_atom(
+    tokens: &[Token],
+    pos: &mut usize,
+    or_precedence: bool,
+    replace_slashes: bool,
+    whole_wildcards: bool,
+) -> Expr {
     if *pos >= tokens.len() {
         return Expr::All;
     }
     match &tokens[*pos] {
         Token::LParen => {
             *pos += 1;
-            let e = parse_or(tokens, pos);
+            let e = parse_top(tokens, pos, or_precedence, replace_slashes, whole_wildcards);
             if *pos < tokens.len() && tokens[*pos] == Token::RParen {
                 *pos += 1;
             }
@@ -345,7 +461,7 @@ fn parse_atom(tokens: &[Token], pos: &mut usize) -> Expr {
         }
         Token::Word(w) => {
             *pos += 1;
-            parse_word(w)
+            parse_word(w, replace_slashes, whole_wildcards)
         }
         _ => {
             *pos += 1;
@@ -354,7 +470,7 @@ fn parse_atom(tokens: &[Token], pos: &mut usize) -> Expr {
     }
 }
 
-fn parse_word(w: &str) -> Expr {
+fn parse_word(w: &str, replace_slashes: bool, whole_wildcards: bool) -> Expr {
     let wl = w.to_lowercase();
     if wl == "file:" {
         return Expr::FileOnly;
@@ -376,7 +492,7 @@ fn parse_word(w: &str) -> Expr {
             return Expr::All;
         }
         if rest_l.contains('*') || rest_l.contains('?') {
-            return make_wildcard_expr(raw_rest, rest_l, true);
+            return make_wildcard_expr(raw_rest, rest_l, true, replace_slashes, whole_wildcards);
         }
         return Expr::PathText {
             raw: raw_rest.to_string(),
@@ -402,11 +518,11 @@ fn parse_word(w: &str) -> Expr {
         };
     }
     if wl.contains('*') || wl.contains('?') {
-        return make_wildcard_expr(w, &wl, false);
+        return make_wildcard_expr(w, &wl, false, replace_slashes, whole_wildcards);
     }
-    if wl.contains('\\') || wl.contains('/') {
-        let normalized_l = wl.replace('/', "\\");
-        let normalized_r = w.replace('/', "\\");
+    if wl.contains('\\') || (replace_slashes && wl.contains('/')) {
+        let normalized_l = if replace_slashes { wl.replace('/', "\\") } else { wl };
+        let normalized_r = if replace_slashes { w.replace('/', "\\") } else { w.to_string() };
         return Expr::PathText {
             raw: normalized_r,
             lower: normalized_l,
@@ -420,9 +536,15 @@ fn parse_word(w: &str) -> Expr {
     }
 }
 
-fn make_wildcard_expr(raw: &str, lower: &str, force_path: bool) -> Expr {
-    let mut norm_r = raw.replace('/', "\\");
-    let mut norm_l = lower.replace('/', "\\");
+fn make_wildcard_expr(
+    raw: &str,
+    lower: &str,
+    force_path: bool,
+    replace_slashes: bool,
+    whole_wildcards: bool,
+) -> Expr {
+    let mut norm_r = if replace_slashes { raw.replace('/', "\\") } else { raw.to_string() };
+    let mut norm_l = if replace_slashes { lower.replace('/', "\\") } else { lower.to_string() };
     let has_sep = force_path || norm_l.contains('\\');
     if norm_l.contains('\\') {
         let b = norm_l.as_bytes();
@@ -435,6 +557,15 @@ fn make_wildcard_expr(raw: &str, lower: &str, force_path: bool) -> Expr {
         } else if !has_anchor {
             norm_r = format!("*\\{norm_r}");
             norm_l = format!("*\\{norm_l}");
+        }
+    } else if !whole_wildcards && !has_sep {
+        if !norm_r.starts_with('*') {
+            norm_r.insert(0, '*');
+            norm_l.insert(0, '*');
+        }
+        if !norm_r.ends_with('*') {
+            norm_r.push('*');
+            norm_l.push('*');
         }
     }
     let is_ascii = norm_l.is_ascii();
@@ -1824,5 +1955,74 @@ mod tests {
             TrigramPlan::Trigrams(t) => assert!(!t.is_empty()),
             other => panic!("expected Trigrams plan for *.docx, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn search_p1_options_precedence_literal_ops_wildcards_and_slashes() {
+        let base = SearchOptions::default();
+
+        // 1. Operator precedence: AND > OR (default) vs OR > AND
+        let and_gt_or = SearchOptions {
+            query: "alpha | beta gamma".into(),
+            or_precedence: false,
+            ..base.clone()
+        };
+        assert!(matches_path_query(&and_gt_or, r"D:\alpha_only.txt", false, Some(1), 100));
+        assert!(!matches_path_query(&and_gt_or, r"D:\beta_only.txt", false, Some(1), 100));
+
+        let or_gt_and = SearchOptions {
+            query: "alpha | beta gamma".into(),
+            or_precedence: true,
+            ..base.clone()
+        };
+        assert!(!matches_path_query(&or_gt_and, r"D:\alpha_only.txt", false, Some(1), 100));
+        assert!(matches_path_query(&or_gt_and, r"D:\alpha_gamma.txt", false, Some(1), 100));
+        assert!(matches_path_query(&or_gt_and, r"D:\beta_gamma.txt", false, Some(1), 100));
+
+        // 2. Literal operators: OR / NOT / AND
+        let lit_off = SearchOptions {
+            query: "alpha OR beta".into(),
+            allow_literal_operators: false,
+            ..base.clone()
+        };
+        assert!(!matches_path_query(&lit_off, r"D:\alpha.txt", false, Some(1), 100));
+
+        let lit_on = SearchOptions {
+            query: "alpha OR beta NOT old".into(),
+            allow_literal_operators: true,
+            ..base.clone()
+        };
+        assert!(matches_path_query(&lit_on, r"D:\alpha.txt", false, Some(1), 100));
+        assert!(!matches_path_query(&lit_on, r"D:\beta_old.txt", false, Some(1), 100));
+
+        // 3. Match whole filename when using wildcards vs substring wildcard matching
+        let wc_whole = SearchOptions {
+            query: "foo*bar".into(),
+            match_whole_filename_wildcards: true,
+            ..base.clone()
+        };
+        assert!(!matches_path_query(&wc_whole, r"D:\pre_foo_1_bar_suf.txt", false, Some(1), 100));
+
+        let wc_sub = SearchOptions {
+            query: "foo*bar".into(),
+            match_whole_filename_wildcards: false,
+            ..base.clone()
+        };
+        assert!(matches_path_query(&wc_sub, r"D:\pre_foo_1_bar_suf.txt", false, Some(1), 100));
+
+        // 4. Replace forward slashes with backslashes
+        let slash_on = SearchOptions {
+            query: "docs/spec".into(),
+            replace_forward_slashes: true,
+            ..base.clone()
+        };
+        assert!(matches_path_query(&slash_on, r"D:\work\docs\spec.pdf", false, Some(1), 100));
+
+        let slash_off = SearchOptions {
+            query: "docs/spec".into(),
+            replace_forward_slashes: false,
+            ..base
+        };
+        assert!(!matches_path_query(&slash_off, r"D:\work\docs\spec.pdf", false, Some(1), 100));
     }
 }

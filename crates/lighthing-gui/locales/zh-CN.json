@@ -178,6 +178,7 @@
   "ctx.delete": "移至回收站",
   "ctx.delete_permanent": "永久删除",
   "ctx.delete_wsl": "通过 WSL 删除...",
+  "ctx.set_run_count": "设置运行次数...",
   "ctx.explorer_more": "系统资源管理器菜单 (Shift+右键)...",
 
   "dlg.open_index.title": "打开 Lighthing 索引文件 (.lthg)",
@@ -259,10 +260,14 @@
   "dlg.rename.title": "重命名 — Lighthing",
   "dlg.rename.prompt": "请输入新名称：",
   "dlg.rename.fail_msg": "重命名失败：\n{err}",
+  "dlg.run_count.title": "设置运行次数 — Lighthing",
+  "dlg.run_count.prompt": "设置 “{name}” 的运行次数（填 0 移除记录）：",
 
   "opt.title": "选项设置 - Lighthing",
   "opt.tab.general": "常规",
   "opt.tab.ui": "  界面与浮层",
+  "opt.tab.home": "  主页默认",
+  "opt.tab.search": "  搜索行为",
   "opt.tab.results": "  搜索结果",
   "opt.tab.preview": "  预览面板",
   "opt.tab.context_menu": "  右键菜单",

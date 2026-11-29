@@ -93,6 +93,60 @@ impl PreviewDock {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeTriState {
+    #[default]
+    UseLast,
+    Off,
+    On,
+}
+
+impl HomeTriState {
+    pub fn as_ini_str(self) -> &'static str {
+        match self {
+            Self::UseLast => "last",
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    pub fn parse_ini(val: &str) -> Self {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" => Self::Off,
+            "on" | "1" | "true" | "yes" => Self::On,
+            _ => Self::UseLast,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CtxItemVis {
+    #[default]
+    Show,
+    ShiftOnly,
+    Hide,
+}
+
+impl CtxItemVis {
+    pub fn as_ini_str(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::ShiftOnly => "shift",
+            Self::Hide => "hide",
+        }
+    }
+
+    pub fn parse_ini(val: &str) -> Self {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "shift" | "shiftonly" | "shift-only" => Self::ShiftOnly,
+            "hide" | "hidden" | "0" | "false" | "no" => Self::Hide,
+            _ => Self::Show,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncThrottleConfig {
@@ -201,6 +255,48 @@ pub struct AppConfig {
     pub shortcuts: ShortcutConfig,
     pub sync_throttle: SyncThrottleConfig,
     pub exclude: ExcludeConfig,
+    // Stage 2: UI / Tray
+    pub run_in_background: bool,
+    pub show_tray_icon: bool,
+    pub single_click_tray: bool,
+    pub new_window_from_tray: bool,
+    // Stage 2: Home startup policy
+    pub home_match_case: HomeTriState,
+    pub home_whole_word: HomeTriState,
+    pub home_match_path: HomeTriState,
+    pub home_regex: HomeTriState,
+    pub home_pinyin: HomeTriState,
+    pub home_filter: i32,
+    pub home_sort: i32,
+    pub home_search: String,
+    // Stage 2: Search
+    pub search_as_you_type: bool,
+    pub search_delay_ms: u32,
+    pub select_search_on_click: bool,
+    pub focus_search_on_activate: bool,
+    pub match_whole_filename_wildcards: bool,
+    pub allow_literal_operators: bool,
+    pub replace_forward_slashes: bool,
+    pub operator_or_precedence: bool,
+    // Stage 2: Results
+    pub hide_results_when_empty: bool,
+    pub clear_selection_on_search: bool,
+    pub open_path_dblclk_path_col: bool,
+    pub rename_skip_ext: bool,
+    pub sort_date_desc_first: bool,
+    pub sort_size_desc_first: bool,
+    pub full_row_select: bool,
+    // Stage 2: History
+    pub enable_search_history: bool,
+    pub max_search_history: usize,
+    // Stage 2: Context Menu item visibility
+    pub ctx_vis_open_path: CtxItemVis,
+    pub ctx_vis_terminal: CtxItemVis,
+    pub ctx_vis_copy_name: CtxItemVis,
+    pub ctx_vis_copy_path: CtxItemVis,
+    pub ctx_vis_copy_wsl: CtxItemVis,
+    pub ctx_vis_delete_wsl: CtxItemVis,
+    pub ctx_vis_set_run_count: CtxItemVis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -566,6 +662,42 @@ impl Default for AppConfig {
             shortcuts: ShortcutConfig::default(),
             sync_throttle: SyncThrottleConfig::default(),
             exclude: ExcludeConfig::default(),
+            run_in_background: true,
+            show_tray_icon: true,
+            single_click_tray: true,
+            new_window_from_tray: false,
+            home_match_case: HomeTriState::UseLast,
+            home_whole_word: HomeTriState::UseLast,
+            home_match_path: HomeTriState::UseLast,
+            home_regex: HomeTriState::UseLast,
+            home_pinyin: HomeTriState::UseLast,
+            home_filter: -1,
+            home_sort: -1,
+            home_search: String::new(),
+            search_as_you_type: true,
+            search_delay_ms: 0,
+            select_search_on_click: false,
+            focus_search_on_activate: false,
+            match_whole_filename_wildcards: true,
+            allow_literal_operators: false,
+            replace_forward_slashes: true,
+            operator_or_precedence: false,
+            hide_results_when_empty: false,
+            clear_selection_on_search: true,
+            open_path_dblclk_path_col: true,
+            rename_skip_ext: true,
+            sort_date_desc_first: true,
+            sort_size_desc_first: true,
+            full_row_select: true,
+            enable_search_history: true,
+            max_search_history: 50,
+            ctx_vis_open_path: CtxItemVis::Show,
+            ctx_vis_terminal: CtxItemVis::Show,
+            ctx_vis_copy_name: CtxItemVis::Show,
+            ctx_vis_copy_path: CtxItemVis::Show,
+            ctx_vis_copy_wsl: CtxItemVis::Show,
+            ctx_vis_delete_wsl: CtxItemVis::Show,
+            ctx_vis_set_run_count: CtxItemVis::Show,
         }
     }
 }
@@ -650,7 +782,9 @@ impl AppConfig {
             let key = raw_k.trim().to_ascii_lowercase();
             let val = raw_v.trim();
             match section.as_str() {
-                "general" => cfg.apply_general_kv(&key, val),
+                "general" | "ui" | "home" | "search" | "results" | "contextmenu" | "history" => {
+                    cfg.apply_general_kv(&key, val);
+                }
                 "shortcuts" => cfg.apply_shortcut_kv(&key, val),
                 "syncthrottle" | "sync_throttle" => cfg.apply_throttle_kv(&key, val),
                 "exclude" => cfg.apply_exclude_kv(&key, val),
@@ -957,6 +1091,136 @@ impl AppConfig {
                     .map(str::to_string)
                     .collect();
             }
+            "run_in_background" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.run_in_background = b;
+                }
+            }
+            "show_tray_icon" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.show_tray_icon = b;
+                }
+            }
+            "single_click_tray" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.single_click_tray = b;
+                }
+            }
+            "new_window_from_tray" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.new_window_from_tray = b;
+                }
+            }
+            "home_match_case" => self.home_match_case = HomeTriState::parse_ini(val),
+            "home_whole_word" => self.home_whole_word = HomeTriState::parse_ini(val),
+            "home_match_path" => self.home_match_path = HomeTriState::parse_ini(val),
+            "home_regex" => self.home_regex = HomeTriState::parse_ini(val),
+            "home_pinyin" => self.home_pinyin = HomeTriState::parse_ini(val),
+            "home_filter" => {
+                if let Ok(v) = val.trim().parse::<i32>() {
+                    self.home_filter = v.clamp(-1, 9);
+                }
+            }
+            "home_sort" => {
+                if let Ok(v) = val.trim().parse::<i32>() {
+                    self.home_sort = v.clamp(-1, 3);
+                }
+            }
+            "home_search" => {
+                self.home_search = val.to_string();
+            }
+            "search_as_you_type" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.search_as_you_type = b;
+                }
+            }
+            "search_delay_ms" => {
+                if let Ok(v) = val.trim().parse::<u32>() {
+                    self.search_delay_ms = v.min(5000);
+                }
+            }
+            "select_search_on_click" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.select_search_on_click = b;
+                }
+            }
+            "focus_search_on_activate" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.focus_search_on_activate = b;
+                }
+            }
+            "match_whole_filename_wildcards" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.match_whole_filename_wildcards = b;
+                }
+            }
+            "allow_literal_operators" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.allow_literal_operators = b;
+                }
+            }
+            "replace_forward_slashes" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.replace_forward_slashes = b;
+                }
+            }
+            "operator_or_precedence" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.operator_or_precedence = b;
+                }
+            }
+            "hide_results_when_empty" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.hide_results_when_empty = b;
+                }
+            }
+            "clear_selection_on_search" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.clear_selection_on_search = b;
+                }
+            }
+            "open_path_dblclk_path_col" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.open_path_dblclk_path_col = b;
+                }
+            }
+            "rename_skip_ext" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.rename_skip_ext = b;
+                }
+            }
+            "sort_date_desc_first" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.sort_date_desc_first = b;
+                }
+            }
+            "sort_size_desc_first" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.sort_size_desc_first = b;
+                }
+            }
+            "full_row_select" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.full_row_select = b;
+                }
+            }
+            "enable_search_history" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.enable_search_history = b;
+                }
+            }
+            "max_search_history" => {
+                if let Ok(v) = val.trim().parse::<usize>() {
+                    self.max_search_history = v.clamp(5, 500);
+                }
+            }
+            "ctx_vis_open_path" => self.ctx_vis_open_path = CtxItemVis::parse_ini(val),
+            "ctx_vis_terminal" => self.ctx_vis_terminal = CtxItemVis::parse_ini(val),
+            "ctx_vis_copy_name" => self.ctx_vis_copy_name = CtxItemVis::parse_ini(val),
+            "ctx_vis_copy_path" => self.ctx_vis_copy_path = CtxItemVis::parse_ini(val),
+            "ctx_vis_copy_wsl" => self.ctx_vis_copy_wsl = CtxItemVis::parse_ini(val),
+            "ctx_vis_delete_wsl" => self.ctx_vis_delete_wsl = CtxItemVis::parse_ini(val),
+            "ctx_vis_set_run_count" => self.ctx_vis_set_run_count = CtxItemVis::parse_ini(val),
             _ => {}
         }
     }
@@ -1183,6 +1447,42 @@ impl AppConfig {
         let sc = &self.shortcuts;
         let st = &self.sync_throttle;
         let ex = &self.exclude;
+        let run_in_bg = self.run_in_background;
+        let show_tray = self.show_tray_icon;
+        let single_tray = self.single_click_tray;
+        let new_win_tray = self.new_window_from_tray;
+        let h_mc = self.home_match_case.as_ini_str();
+        let h_ww = self.home_whole_word.as_ini_str();
+        let h_mp = self.home_match_path.as_ini_str();
+        let h_re = self.home_regex.as_ini_str();
+        let h_py = self.home_pinyin.as_ini_str();
+        let h_flt = self.home_filter.clamp(-1, 9);
+        let h_srt = self.home_sort.clamp(-1, 3);
+        let h_q = &self.home_search;
+        let s_as_type = self.search_as_you_type;
+        let s_delay = self.search_delay_ms.min(5000);
+        let s_sel_click = self.select_search_on_click;
+        let s_focus_act = self.focus_search_on_activate;
+        let s_whole_wc = self.match_whole_filename_wildcards;
+        let s_lit_ops = self.allow_literal_operators;
+        let s_slashes = self.replace_forward_slashes;
+        let s_or_prec = self.operator_or_precedence;
+        let r_hide_empty = self.hide_results_when_empty;
+        let r_clear_sel = self.clear_selection_on_search;
+        let r_dbl_path = self.open_path_dblclk_path_col;
+        let r_ren_skip = self.rename_skip_ext;
+        let r_date_desc = self.sort_date_desc_first;
+        let r_size_desc = self.sort_size_desc_first;
+        let r_full_row = self.full_row_select;
+        let hi_search_en = self.enable_search_history;
+        let hi_search_max = self.max_search_history.clamp(5, 500);
+        let cv_open = self.ctx_vis_open_path.as_ini_str();
+        let cv_term = self.ctx_vis_terminal.as_ini_str();
+        let cv_name = self.ctx_vis_copy_name.as_ini_str();
+        let cv_path = self.ctx_vis_copy_path.as_ini_str();
+        let cv_wsl = self.ctx_vis_copy_wsl.as_ini_str();
+        let cv_del_wsl = self.ctx_vis_delete_wsl.as_ini_str();
+        let cv_rc = self.ctx_vis_set_run_count.as_ini_str();
 
         format!(
             "\
@@ -1320,6 +1620,54 @@ exclude_hidden_and_system = {}
 exclude_files = {}
 exclude_folders = {exclude_folders_joined}
 include_only_files = {}
+
+[Home]
+home_match_case = {h_mc}
+home_whole_word = {h_ww}
+home_match_path = {h_mp}
+home_regex = {h_re}
+home_pinyin = {h_py}
+home_filter = {h_flt}
+home_sort = {h_srt}
+home_search = {h_q}
+
+[Search]
+search_as_you_type = {s_as_type}
+search_delay_ms = {s_delay}
+select_search_on_click = {s_sel_click}
+focus_search_on_activate = {s_focus_act}
+match_whole_filename_wildcards = {s_whole_wc}
+allow_literal_operators = {s_lit_ops}
+replace_forward_slashes = {s_slashes}
+operator_or_precedence = {s_or_prec}
+
+[Results]
+hide_results_when_empty = {r_hide_empty}
+clear_selection_on_search = {r_clear_sel}
+open_path_dblclk_path_col = {r_dbl_path}
+rename_skip_ext = {r_ren_skip}
+sort_date_desc_first = {r_date_desc}
+sort_size_desc_first = {r_size_desc}
+full_row_select = {r_full_row}
+
+[UI]
+run_in_background = {run_in_bg}
+show_tray_icon = {show_tray}
+single_click_tray = {single_tray}
+new_window_from_tray = {new_win_tray}
+
+[History]
+enable_search_history = {hi_search_en}
+max_search_history = {hi_search_max}
+
+[ContextMenu]
+ctx_vis_open_path = {cv_open}
+ctx_vis_terminal = {cv_term}
+ctx_vis_copy_name = {cv_name}
+ctx_vis_copy_path = {cv_path}
+ctx_vis_copy_wsl = {cv_wsl}
+ctx_vis_delete_wsl = {cv_del_wsl}
+ctx_vis_set_run_count = {cv_rc}
 ",
             self.language,
             self.show_menu_bar,
@@ -1712,6 +2060,17 @@ mod tests {
                 exclude_folders: vec![r"C:\Windows\Temp".into(), "node_modules".into()],
                 include_only_files: String::new(),
             },
+            run_in_background: false,
+            single_click_tray: false,
+            home_match_case: HomeTriState::Off,
+            home_filter: 2,
+            home_search: "ext:rs".into(),
+            search_delay_ms: 250,
+            operator_or_precedence: true,
+            hide_results_when_empty: true,
+            open_path_dblclk_path_col: false,
+            max_search_history: 120,
+            ctx_vis_delete_wsl: CtxItemVis::ShiftOnly,
             ..Default::default()
         };
         cfg.push_recent_index(Path::new(r"C:\test\a.lthg"));

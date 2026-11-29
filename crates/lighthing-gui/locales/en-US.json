@@ -178,6 +178,7 @@
   "ctx.delete": "Move to Recycle Bin",
   "ctx.delete_permanent": "Delete Permanently",
   "ctx.delete_wsl": "Delete by WSL...",
+  "ctx.set_run_count": "Set Run Count...",
   "ctx.explorer_more": "System Explorer Menu (Shift+Right-Click)...",
 
   "dlg.open_index.title": "Open Lighthing Index (.lthg)",
@@ -259,10 +260,14 @@
   "dlg.rename.title": "Rename — Lighthing",
   "dlg.rename.prompt": "Enter new name:",
   "dlg.rename.fail_msg": "Failed to rename item:\n{err}",
+  "dlg.run_count.title": "Set Run Count — Lighthing",
+  "dlg.run_count.prompt": "Run count for {name} (0 removes from history):",
 
   "opt.title": "Options - Lighthing",
   "opt.tab.general": "General",
   "opt.tab.ui": "  UI",
+  "opt.tab.home": "  Home",
+  "opt.tab.search": "  Search",
   "opt.tab.results": "  Results",
   "opt.tab.preview": "  Preview",
   "opt.tab.context_menu": "  Context Menu",

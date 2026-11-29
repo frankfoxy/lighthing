@@ -78,7 +78,13 @@ fn register_single_hotkey(hwnd: HWND, id: i32, spec: &str) -> Result<bool, u32> 
 }
 
 impl TrayHandle {
-    pub fn init(hwnd: HWND, toggle_spec: &str, show_spec: &str, new_spec: &str) -> Self {
+    pub fn init(
+        hwnd: HWND,
+        toggle_spec: &str,
+        show_spec: &str,
+        new_spec: &str,
+        show_icon: bool,
+    ) -> Self {
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -89,7 +95,11 @@ impl TrayHandle {
         nid.hIcon = icon;
         fill_tip(&mut nid, &format_tray_tip(toggle_spec));
 
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
+        let added = if show_icon {
+            unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 }
+        } else {
+            false
+        };
         let mut handle = Self {
             hwnd,
             icon,
@@ -100,6 +110,28 @@ impl TrayHandle {
         };
         let _ = handle.update_all_hotkeys(toggle_spec, show_spec, new_spec);
         handle
+    }
+
+    pub fn set_icon_visible(&mut self, visible: bool, toggle_spec: &str) {
+        if visible == self.added {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = 1;
+            if visible {
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.uCallbackMessage = WM_TRAY;
+                nid.hIcon = self.icon;
+                fill_tip(&mut nid, &format_tray_tip(toggle_spec));
+                self.added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+            } else {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                self.added = false;
+            }
+        }
     }
 
     pub fn suspend_all_hotkeys(&mut self) {

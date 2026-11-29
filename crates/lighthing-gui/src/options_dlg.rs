@@ -46,9 +46,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    is_run_at_startup, AppConfig, ContextMenuMode, EnterScrollAlign, FilterIndicatorStyle,
-    HighlightStyle, KeyChord, OnTopMode, PreviewDock, ShortcutConfig, SidePos, StatusBarStyle,
-    ThemeMode,
+    is_run_at_startup, AppConfig, ContextMenuMode, CtxItemVis, EnterScrollAlign,
+    FilterIndicatorStyle, HighlightStyle, HomeTriState, KeyChord, OnTopMode, PreviewDock,
+    ShortcutConfig, SidePos, StatusBarStyle, ThemeMode,
 };
 use crate::dialogs::{
     center_on_parent, edit_text, find_existing_dialog, register_hotkey_capture_edit,
@@ -62,7 +62,7 @@ use crate::theme::{
 
 const BST_UNCHECKED: WPARAM = 0;
 const BST_CHECKED: WPARAM = 1;
-const NUM_PAGES: usize = 10;
+const NUM_PAGES: usize = 12;
 
 // Trackbar messages / styles (msctls_trackbar32)
 const TBS_AUTOTICKS: u32 = 0x0001;
@@ -103,14 +103,16 @@ pub struct OptionsResult {
 pub enum OptionsTab {
     General = 0,
     Ui = 1,
-    Results = 2,
-    Preview = 3,
-    ContextMenu = 4,
-    Keyboard = 5,
-    History = 6,
-    Indexes = 7,
-    Exclude = 8,
-    Advanced = 9,
+    Home = 2,
+    Search = 3,
+    Results = 4,
+    Preview = 5,
+    ContextMenu = 6,
+    Keyboard = 7,
+    History = 8,
+    Indexes = 9,
+    Exclude = 10,
+    Advanced = 11,
 }
 
 const CLS_OPTIONS: &str = "LighthingOptionsDlg";
@@ -151,16 +153,47 @@ const ID_UI_STATUS_BAR: usize = 1129;
 const ID_UI_SHORTCUT_OSD: usize = 1130;
 const ID_UI_OSD_SLIDER: usize = 1131;
 const ID_UI_OSD_OPACITY_EDIT: usize = 1132;
+const ID_UI_RUN_BG: usize = 1133;
+const ID_UI_TRAY_ICON: usize = 1134;
+const ID_UI_SINGLE_TRAY: usize = 1135;
+const ID_UI_NEW_WIN_TRAY: usize = 1136;
 
-// Page 2: Results
+// Page 2: Home
+const ID_HOME_CASE: usize = 1141;
+const ID_HOME_WHOLE: usize = 1142;
+const ID_HOME_PATH: usize = 1143;
+const ID_HOME_REGEX: usize = 1144;
+const ID_HOME_PINYIN: usize = 1145;
+const ID_HOME_FILTER: usize = 1146;
+const ID_HOME_SORT: usize = 1147;
+const ID_HOME_SEARCH: usize = 1148;
+
+// Page 3: Search
+const ID_SRC_AS_TYPE: usize = 1161;
+const ID_SRC_DELAY: usize = 1162;
+const ID_SRC_SEL_CLICK: usize = 1163;
+const ID_SRC_FOCUS_ACT: usize = 1164;
+const ID_SRC_WHOLE_WC: usize = 1165;
+const ID_SRC_LIT_OPS: usize = 1166;
+const ID_SRC_SLASHES: usize = 1167;
+const ID_SRC_OP_PREC: usize = 1168;
+
+// Page 4: Results
 const ID_RES_SCROLL: usize = 1151;
 const ID_RES_FUTURE_MTIME: usize = 1152;
 const ID_RES_CLOSE_EXEC: usize = 1153;
 const ID_RES_ENTER_TOP: usize = 1154;
 const ID_RES_QUOTE_PATH: usize = 1155;
 const ID_RES_FOLDERS_FIRST: usize = 1156;
+const ID_RES_HIDE_EMPTY: usize = 1157;
+const ID_RES_CLEAR_SEL: usize = 1158;
+const ID_RES_DBL_PATH: usize = 1159;
+const ID_RES_REN_SKIP_EXT: usize = 1160;
+const ID_RES_DATE_DESC: usize = 1171;
+const ID_RES_SIZE_DESC: usize = 1172;
+const ID_RES_FULL_ROW: usize = 1173;
 
-// Page 3: Preview
+// Page 5: Preview
 const ID_PRV_SHOW: usize = 1301;
 const ID_PRV_SHELL: usize = 1302;
 const ID_PRV_FIT_PATH: usize = 1303;
@@ -171,12 +204,14 @@ const ID_PRV_HEIGHT: usize = 1307;
 const ID_PRV_WRAP: usize = 1308;
 const ID_PRV_HOVER: usize = 1309;
 
-// Page 4: Context Menu
+// Page 6: Context Menu
 const ID_CTX_MODE: usize = 1351;
 const ID_CTX_WARMUP: usize = 1352;
 const ID_CTX_TERMINAL: usize = 1353;
+const ID_CTX_ITEM_LIST: usize = 1354;
+const ID_CTX_ITEM_VIS: usize = 1355;
 
-// Page 5: Keyboard
+// Page 7: Keyboard
 const ID_KB_TOGGLE_EDIT: usize = 1201;
 const ID_KB_TOGGLE_CLR: usize = 1202;
 const ID_KB_SHOW_EDIT: usize = 1203;
@@ -194,10 +229,12 @@ const ID_KB_CMD_EDIT: usize = 1214;
 const ID_KB_CMD_CLR: usize = 1215;
 const ID_KB_CMD_DEF: usize = 1216;
 
-// Page 6: History
+// Page 8: History
 const ID_HIST_ENABLE_RUN: usize = 1451;
 const ID_HIST_BTN_OPEN_RUN: usize = 1452;
 const ID_HIST_BTN_CLEAR_SEARCH: usize = 1453;
+const ID_HIST_ENABLE_SEARCH: usize = 1454;
+const ID_HIST_MAX_SEARCH: usize = 1455;
 
 // Page 7: Indexes
 const ID_IDX_MODE: usize = 1401;
@@ -296,6 +333,7 @@ struct OptionsState {
     active_tab: usize,
     active_global_slot: usize, // 0 = toggle, 1 = show, 2 = new
     selected_cmd_idx: Option<usize>,
+    selected_ctx_item: usize,
     dirty: bool,
     syncing_ui: bool,
     closed_via_ok: bool,
@@ -329,16 +367,47 @@ struct OptionsState {
     hwnd_shortcut_osd: HWND,
     hwnd_osd_slider: HWND,
     hwnd_osd_opacity_edit: HWND,
+    hwnd_ui_run_bg: HWND,
+    hwnd_ui_tray_icon: HWND,
+    hwnd_ui_single_tray: HWND,
+    hwnd_ui_new_win_tray: HWND,
 
-    // Page 2: Results
+    // Page 2: Home
+    hwnd_home_case: HWND,
+    hwnd_home_whole: HWND,
+    hwnd_home_path: HWND,
+    hwnd_home_regex: HWND,
+    hwnd_home_pinyin: HWND,
+    hwnd_home_filter: HWND,
+    hwnd_home_sort: HWND,
+    hwnd_home_search: HWND,
+
+    // Page 3: Search
+    hwnd_src_as_type: HWND,
+    hwnd_src_delay: HWND,
+    hwnd_src_sel_click: HWND,
+    hwnd_src_focus_act: HWND,
+    hwnd_src_whole_wc: HWND,
+    hwnd_src_lit_ops: HWND,
+    hwnd_src_slashes: HWND,
+    hwnd_src_op_prec: HWND,
+
+    // Page 4: Results
     hwnd_scroll: HWND,
     hwnd_future_mtime: HWND,
     hwnd_close_exec: HWND,
     hwnd_enter_top: HWND,
     hwnd_quote_path: HWND,
     hwnd_folders_first: HWND,
+    hwnd_res_hide_empty: HWND,
+    hwnd_res_clear_sel: HWND,
+    hwnd_res_dbl_path: HWND,
+    hwnd_res_ren_skip_ext: HWND,
+    hwnd_res_date_desc: HWND,
+    hwnd_res_size_desc: HWND,
+    hwnd_res_full_row: HWND,
 
-    // Page 3: Preview
+    // Page 5: Preview
     hwnd_prv_show: HWND,
     hwnd_prv_dock: HWND,
     hwnd_prv_shell: HWND,
@@ -349,12 +418,14 @@ struct OptionsState {
     hwnd_prv_height: HWND,
     hwnd_prv_maxkb: HWND,
 
-    // Page 4: Context Menu
+    // Page 6: Context Menu
     hwnd_ctx_mode: HWND,
     hwnd_ctx_warmup: HWND,
     hwnd_ctx_terminal: HWND,
+    hwnd_ctx_item_list: HWND,
+    hwnd_ctx_item_vis: HWND,
 
-    // Page 5: Keyboard
+    // Page 7: Keyboard
     hwnd_hk_toggle: HWND,
     hwnd_hk_show: HWND,
     hwnd_hk_new: HWND,
@@ -366,8 +437,10 @@ struct OptionsState {
     hwnd_kb_list: HWND,
     hwnd_kb_cmd_edit: HWND,
 
-    // Page 6: History
+    // Page 8: History
     hwnd_hist_enable_run: HWND,
+    hwnd_hist_enable_search: HWND,
+    hwnd_hist_max_search: HWND,
 
     // Page 7: Indexes
     hwnd_idx_mode: HWND,
@@ -574,6 +647,76 @@ unsafe fn pick_exclude_folder(owner: HWND, is_zh: bool) -> Option<String> {
     }
 }
 
+#[inline]
+fn tri_to_idx(v: HomeTriState) -> usize {
+    match v {
+        HomeTriState::UseLast => 0,
+        HomeTriState::Off => 1,
+        HomeTriState::On => 2,
+    }
+}
+
+#[inline]
+fn idx_to_tri(idx: isize) -> HomeTriState {
+    match idx {
+        1 => HomeTriState::Off,
+        2 => HomeTriState::On,
+        _ => HomeTriState::UseLast,
+    }
+}
+
+#[inline]
+fn vis_to_idx(v: CtxItemVis) -> usize {
+    match v {
+        CtxItemVis::Show => 0,
+        CtxItemVis::ShiftOnly => 1,
+        CtxItemVis::Hide => 2,
+    }
+}
+
+#[inline]
+fn idx_to_vis(idx: isize) -> CtxItemVis {
+    match idx {
+        1 => CtxItemVis::ShiftOnly,
+        2 => CtxItemVis::Hide,
+        _ => CtxItemVis::Show,
+    }
+}
+
+fn ctx_item_vis_mut(cfg: &mut AppConfig, idx: usize) -> Option<&mut CtxItemVis> {
+    match idx {
+        0 => Some(&mut cfg.ctx_vis_open_path),
+        1 => Some(&mut cfg.ctx_vis_terminal),
+        2 => Some(&mut cfg.ctx_vis_copy_name),
+        3 => Some(&mut cfg.ctx_vis_copy_path),
+        4 => Some(&mut cfg.ctx_vis_copy_wsl),
+        5 => Some(&mut cfg.ctx_vis_set_run_count),
+        6 => Some(&mut cfg.ctx_vis_delete_wsl),
+        _ => None,
+    }
+}
+
+fn ctx_item_vis_get(cfg: &AppConfig, idx: usize) -> CtxItemVis {
+    match idx {
+        0 => cfg.ctx_vis_open_path,
+        1 => cfg.ctx_vis_terminal,
+        2 => cfg.ctx_vis_copy_name,
+        3 => cfg.ctx_vis_copy_path,
+        4 => cfg.ctx_vis_copy_wsl,
+        5 => cfg.ctx_vis_set_run_count,
+        6 => cfg.ctx_vis_delete_wsl,
+        _ => CtxItemVis::Show,
+    }
+}
+
+unsafe fn sync_ctx_item_vis_combo(st: &mut OptionsState) {
+    let prev = st.syncing_ui;
+    st.syncing_ui = true;
+    let vis = ctx_item_vis_get(&st.cfg, st.selected_ctx_item);
+    SendMessageW(st.hwnd_ctx_item_vis, CB_SETCURSEL, vis_to_idx(vis), 0);
+    st.syncing_ui = prev;
+}
+
 unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
     st.syncing_ui = true;
     let set_chk = |h: HWND, b: bool| {
@@ -642,8 +785,34 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
     SendMessageW(st.hwnd_osd_slider, TBM_SETPOS, 1, op as isize);
     SetWindowTextW(st.hwnd_osd_opacity_edit, wide(&op.to_string()).as_ptr());
     sync_osd_opacity_enabled(st);
+    set_chk(st.hwnd_ui_run_bg, st.cfg.run_in_background);
+    set_chk(st.hwnd_ui_tray_icon, st.cfg.show_tray_icon);
+    set_chk(st.hwnd_ui_single_tray, st.cfg.single_click_tray);
+    set_chk(st.hwnd_ui_new_win_tray, st.cfg.new_window_from_tray);
 
-    // Page 2: Results
+    // Page 2: Home
+    SendMessageW(st.hwnd_home_case, CB_SETCURSEL, tri_to_idx(st.cfg.home_match_case), 0);
+    SendMessageW(st.hwnd_home_whole, CB_SETCURSEL, tri_to_idx(st.cfg.home_whole_word), 0);
+    SendMessageW(st.hwnd_home_path, CB_SETCURSEL, tri_to_idx(st.cfg.home_match_path), 0);
+    SendMessageW(st.hwnd_home_regex, CB_SETCURSEL, tri_to_idx(st.cfg.home_regex), 0);
+    SendMessageW(st.hwnd_home_pinyin, CB_SETCURSEL, tri_to_idx(st.cfg.home_pinyin), 0);
+    let hf_idx = if st.cfg.home_filter < 0 { 0 } else { (st.cfg.home_filter as usize + 1).min(10) };
+    SendMessageW(st.hwnd_home_filter, CB_SETCURSEL, hf_idx, 0);
+    let hs_idx = if st.cfg.home_sort < 0 { 0 } else { (st.cfg.home_sort as usize + 1).min(4) };
+    SendMessageW(st.hwnd_home_sort, CB_SETCURSEL, hs_idx, 0);
+    SetWindowTextW(st.hwnd_home_search, wide(&st.cfg.home_search).as_ptr());
+
+    // Page 3: Search
+    set_chk(st.hwnd_src_as_type, st.cfg.search_as_you_type);
+    SetWindowTextW(st.hwnd_src_delay, wide(&st.cfg.search_delay_ms.to_string()).as_ptr());
+    set_chk(st.hwnd_src_sel_click, st.cfg.select_search_on_click);
+    set_chk(st.hwnd_src_focus_act, st.cfg.focus_search_on_activate);
+    set_chk(st.hwnd_src_whole_wc, st.cfg.match_whole_filename_wildcards);
+    set_chk(st.hwnd_src_lit_ops, st.cfg.allow_literal_operators);
+    set_chk(st.hwnd_src_slashes, st.cfg.replace_forward_slashes);
+    SendMessageW(st.hwnd_src_op_prec, CB_SETCURSEL, if st.cfg.operator_or_precedence { 1 } else { 0 }, 0);
+
+    // Page 4: Results
     let sc_idx = match st.cfg.enter_scroll_align {
         EnterScrollAlign::Top => 0,
         EnterScrollAlign::Center => 1,
@@ -660,8 +829,15 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
     set_chk(st.hwnd_enter_top, st.cfg.run_count_enter_top);
     set_chk(st.hwnd_quote_path, st.cfg.double_quote_copy_path);
     set_chk(st.hwnd_folders_first, st.cfg.folders_first);
+    set_chk(st.hwnd_res_hide_empty, st.cfg.hide_results_when_empty);
+    set_chk(st.hwnd_res_clear_sel, st.cfg.clear_selection_on_search);
+    set_chk(st.hwnd_res_dbl_path, st.cfg.open_path_dblclk_path_col);
+    set_chk(st.hwnd_res_ren_skip_ext, st.cfg.rename_skip_ext);
+    set_chk(st.hwnd_res_date_desc, st.cfg.sort_date_desc_first);
+    set_chk(st.hwnd_res_size_desc, st.cfg.sort_size_desc_first);
+    set_chk(st.hwnd_res_full_row, st.cfg.full_row_select);
 
-    // Page 3: Preview
+    // Page 5: Preview
     set_chk(st.hwnd_prv_show, st.cfg.show_preview_panel);
     let dock_idx = match st.cfg.preview_side {
         PreviewDock::Left => 0,
@@ -677,22 +853,26 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
     SetWindowTextW(st.hwnd_prv_height, wide(&st.cfg.preview_panel_height.to_string()).as_ptr());
     SetWindowTextW(st.hwnd_prv_maxkb, wide(&st.cfg.preview_max_text_kb.to_string()).as_ptr());
 
-    // Page 4: Context Menu
+    // Page 6: Context Menu
     let cm_idx = if st.cfg.context_menu_mode == ContextMenuMode::Fast { 1 } else { 0 };
     SendMessageW(st.hwnd_ctx_mode, CB_SETCURSEL, cm_idx, 0);
     set_chk(st.hwnd_ctx_warmup, st.cfg.shell_menu_warmup);
     SetWindowTextW(st.hwnd_ctx_terminal, wide(&st.cfg.terminal_cmd).as_ptr());
+    SendMessageW(st.hwnd_ctx_item_list, LB_SETCURSEL, st.selected_ctx_item, 0);
+    sync_ctx_item_vis_combo(st);
 
-    // Page 6: History
+    // Page 8: History
     set_chk(st.hwnd_hist_enable_run, st.cfg.enable_run_history);
+    set_chk(st.hwnd_hist_enable_search, st.cfg.enable_search_history);
+    SetWindowTextW(st.hwnd_hist_max_search, wide(&st.cfg.max_search_history.to_string()).as_ptr());
 
-    // Page 7: Indexes
+    // Page 9: Indexes
     let mode_idx = if st.cfg.storage_mode == StorageMode::InMemory { 1 } else { 0 };
     SendMessageW(st.hwnd_idx_mode, CB_SETCURSEL, mode_idx, 0);
     set_chk(st.hwnd_idx_live, st.cfg.auto_refresh);
     SetWindowTextW(st.hwnd_idx_drives, wide(&st.cfg.watched_drives).as_ptr());
 
-    // Page 8: Exclude
+    // Page 10: Exclude
     set_chk(st.hwnd_excl_en, st.cfg.exclude.enable_exclude);
     set_chk(st.hwnd_excl_hidden, st.cfg.exclude.exclude_hidden_and_system);
     sync_excl_folders_listbox(st.hwnd_excl_folders_list, &st.cfg.exclude.exclude_folders);
@@ -700,7 +880,7 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
     SetWindowTextW(st.hwnd_excl_include_only, wide(&st.cfg.exclude.include_only_files).as_ptr());
     SetWindowTextW(st.hwnd_excl_files, wide(&st.cfg.exclude.exclude_files).as_ptr());
 
-    // Page 9: Advanced ([SyncThrottle])
+    // Page 11: Advanced ([SyncThrottle])
     let t = &st.cfg.sync_throttle;
     set_chk(st.hwnd_adv_burst_en, t.enable_burst_cooldown);
     set_chk(st.hwnd_adv_track_size, t.track_size_updates);
@@ -789,8 +969,36 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         let pos = SendMessageW(st.hwnd_osd_slider, TBM_GETPOS, 0, 0);
         st.cfg.shortcut_osd_opacity = (pos as i32).clamp(10, 95) as u8;
     }
+    st.cfg.run_in_background = get_chk(st.hwnd_ui_run_bg);
+    st.cfg.show_tray_icon = get_chk(st.hwnd_ui_tray_icon);
+    st.cfg.single_click_tray = get_chk(st.hwnd_ui_single_tray);
+    st.cfg.new_window_from_tray = get_chk(st.hwnd_ui_new_win_tray);
 
-    // Page 2: Results
+    // Page 2: Home
+    st.cfg.home_match_case = idx_to_tri(SendMessageW(st.hwnd_home_case, CB_GETCURSEL, 0, 0));
+    st.cfg.home_whole_word = idx_to_tri(SendMessageW(st.hwnd_home_whole, CB_GETCURSEL, 0, 0));
+    st.cfg.home_match_path = idx_to_tri(SendMessageW(st.hwnd_home_path, CB_GETCURSEL, 0, 0));
+    st.cfg.home_regex = idx_to_tri(SendMessageW(st.hwnd_home_regex, CB_GETCURSEL, 0, 0));
+    st.cfg.home_pinyin = idx_to_tri(SendMessageW(st.hwnd_home_pinyin, CB_GETCURSEL, 0, 0));
+    let hf_sel = SendMessageW(st.hwnd_home_filter, CB_GETCURSEL, 0, 0);
+    st.cfg.home_filter = if hf_sel <= 0 { -1 } else { (hf_sel as i32 - 1).clamp(0, 9) };
+    let hs_sel = SendMessageW(st.hwnd_home_sort, CB_GETCURSEL, 0, 0);
+    st.cfg.home_sort = if hs_sel <= 0 { -1 } else { (hs_sel as i32 - 1).clamp(0, 3) };
+    st.cfg.home_search = edit_text(st.hwnd_home_search);
+
+    // Page 3: Search
+    st.cfg.search_as_you_type = get_chk(st.hwnd_src_as_type);
+    if let Ok(d) = edit_text(st.hwnd_src_delay).trim().parse::<u32>() {
+        st.cfg.search_delay_ms = d.min(5000);
+    }
+    st.cfg.select_search_on_click = get_chk(st.hwnd_src_sel_click);
+    st.cfg.focus_search_on_activate = get_chk(st.hwnd_src_focus_act);
+    st.cfg.match_whole_filename_wildcards = get_chk(st.hwnd_src_whole_wc);
+    st.cfg.allow_literal_operators = get_chk(st.hwnd_src_lit_ops);
+    st.cfg.replace_forward_slashes = get_chk(st.hwnd_src_slashes);
+    st.cfg.operator_or_precedence = SendMessageW(st.hwnd_src_op_prec, CB_GETCURSEL, 0, 0) == 1;
+
+    // Page 4: Results
     st.cfg.enter_scroll_align = match SendMessageW(st.hwnd_scroll, CB_GETCURSEL, 0, 0) {
         0 => EnterScrollAlign::Top,
         2 => EnterScrollAlign::Bottom,
@@ -805,8 +1013,15 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
     st.cfg.run_count_enter_top = get_chk(st.hwnd_enter_top);
     st.cfg.double_quote_copy_path = get_chk(st.hwnd_quote_path);
     st.cfg.folders_first = get_chk(st.hwnd_folders_first);
+    st.cfg.hide_results_when_empty = get_chk(st.hwnd_res_hide_empty);
+    st.cfg.clear_selection_on_search = get_chk(st.hwnd_res_clear_sel);
+    st.cfg.open_path_dblclk_path_col = get_chk(st.hwnd_res_dbl_path);
+    st.cfg.rename_skip_ext = get_chk(st.hwnd_res_ren_skip_ext);
+    st.cfg.sort_date_desc_first = get_chk(st.hwnd_res_date_desc);
+    st.cfg.sort_size_desc_first = get_chk(st.hwnd_res_size_desc);
+    st.cfg.full_row_select = get_chk(st.hwnd_res_full_row);
 
-    // Page 3: Preview
+    // Page 5: Preview
     st.cfg.show_preview_panel = get_chk(st.hwnd_prv_show);
     st.cfg.preview_side = match SendMessageW(st.hwnd_prv_dock, CB_GETCURSEL, 0, 0) {
         1 => PreviewDock::Bottom,
@@ -827,7 +1042,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.cfg.preview_max_text_kb = kb.clamp(16, 1024);
     }
 
-    // Page 4: Context Menu
+    // Page 6: Context Menu
     st.cfg.context_menu_mode = if SendMessageW(st.hwnd_ctx_mode, CB_GETCURSEL, 0, 0) == 1 {
         ContextMenuMode::Fast
     } else {
@@ -839,10 +1054,14 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.cfg.terminal_cmd = term;
     }
 
-    // Page 6: History
+    // Page 8: History
     st.cfg.enable_run_history = get_chk(st.hwnd_hist_enable_run);
+    st.cfg.enable_search_history = get_chk(st.hwnd_hist_enable_search);
+    if let Ok(m) = edit_text(st.hwnd_hist_max_search).trim().parse::<usize>() {
+        st.cfg.max_search_history = m.clamp(5, 500);
+    }
 
-    // Page 7: Indexes
+    // Page 9: Indexes
     st.cfg.storage_mode = if SendMessageW(st.hwnd_idx_mode, CB_GETCURSEL, 0, 0) == 1 {
         StorageMode::InMemory
     } else {
@@ -856,14 +1075,14 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         drv
     };
 
-    // Page 8: Exclude
+    // Page 10: Exclude
     st.cfg.exclude.enable_exclude = get_chk(st.hwnd_excl_en);
     st.cfg.exclude.exclude_hidden_and_system = get_chk(st.hwnd_excl_hidden);
     st.cfg.exclude.exclude_folders = read_excl_folders_listbox(st.hwnd_excl_folders_list);
     st.cfg.exclude.include_only_files = edit_text(st.hwnd_excl_include_only).trim().to_string();
     st.cfg.exclude.exclude_files = edit_text(st.hwnd_excl_files).trim().to_string();
 
-    // Page 9: Advanced ([SyncThrottle])
+    // Page 11: Advanced ([SyncThrottle])
     let t = &mut st.cfg.sync_throttle;
     t.enable_burst_cooldown = get_chk(st.hwnd_adv_burst_en);
     t.track_size_updates = get_chk(st.hwnd_adv_track_size);
@@ -1406,10 +1625,134 @@ unsafe extern "system" fn options_wnd_proc(
             1,
             &mut ctrls,
         );
+        uy += scale(28, dpi);
+        st.hwnd_ui_run_bg = make_chk(ID_UI_RUN_BG, px, uy, pw, tr(is_zh, "Run in background when window is closed", "关闭窗口时保持后台运行"), 1, &mut ctrls);
+        uy += scale(23, dpi);
+        st.hwnd_ui_tray_icon = make_chk(ID_UI_TRAY_ICON, px, uy, pw, tr(is_zh, "Show system tray icon", "在系统托盘显示图标"), 1, &mut ctrls);
+        uy += scale(23, dpi);
+        st.hwnd_ui_single_tray = make_chk(ID_UI_SINGLE_TRAY, px, uy, pw, tr(is_zh, "Single-click tray icon to open", "单击托盘图标打开主窗口（取消则双击）"), 1, &mut ctrls);
+        uy += scale(23, dpi);
+        st.hwnd_ui_new_win_tray = make_chk(ID_UI_NEW_WIN_TRAY, px, uy, pw, tr(is_zh, "Create a new window from the system tray", "从托盘打开时新建窗口"), 1, &mut ctrls);
 
-        // --- Page 2: Results ---
+        // --- Page 2: Home ---
+        let mut hmy = top_y;
+        let tri_items = [
+            tr(is_zh, "Use last value", "使用上次状态"),
+            tr(is_zh, "Off", "关闭"),
+            tr(is_zh, "On", "开启"),
+        ];
+        make_lbl(px, hmy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Match case:", "区分大小写："), 2, &mut ctrls);
+        st.hwnd_home_case = make_combo(ID_HOME_CASE, ctrl_x, hmy, combo_w, &tri_items, 2, &mut ctrls);
+        hmy += row_h;
+
+        make_lbl(px, hmy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Match whole word:", "全字匹配："), 2, &mut ctrls);
+        st.hwnd_home_whole = make_combo(ID_HOME_WHOLE, ctrl_x, hmy, combo_w, &tri_items, 2, &mut ctrls);
+        hmy += row_h;
+
+        make_lbl(px, hmy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Match path:", "匹配完整路径："), 2, &mut ctrls);
+        st.hwnd_home_path = make_combo(ID_HOME_PATH, ctrl_x, hmy, combo_w, &tri_items, 2, &mut ctrls);
+        hmy += row_h;
+
+        make_lbl(px, hmy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Enable regex:", "启用正则表达式："), 2, &mut ctrls);
+        st.hwnd_home_regex = make_combo(ID_HOME_REGEX, ctrl_x, hmy, combo_w, &tri_items, 2, &mut ctrls);
+        hmy += row_h;
+
+        make_lbl(px, hmy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Pinyin search:", "启用拼音首字母匹配："), 2, &mut ctrls);
+        st.hwnd_home_pinyin = make_combo(ID_HOME_PINYIN, ctrl_x, hmy, combo_w, &tri_items, 2, &mut ctrls);
+        hmy += row_h;
+
+        make_lbl(px, hmy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Default filter:", "默认筛选类型："), 2, &mut ctrls);
+        st.hwnd_home_filter = make_combo(
+            ID_HOME_FILTER,
+            ctrl_x,
+            hmy,
+            combo_w,
+            &[
+                tr(is_zh, "Use last value", "使用上次状态"),
+                tr(is_zh, "All", "全部"),
+                tr(is_zh, "Folder", "文件夹"),
+                tr(is_zh, "File", "文件"),
+                tr(is_zh, "Audio", "音频"),
+                tr(is_zh, "Compressed", "压缩包"),
+                tr(is_zh, "Document", "文档"),
+                tr(is_zh, "Executable", "可执行文件"),
+                tr(is_zh, "Image", "图片"),
+                tr(is_zh, "Video", "视频"),
+                tr(is_zh, "Code", "代码"),
+            ],
+            2,
+            &mut ctrls,
+        );
+        hmy += row_h;
+
+        make_lbl(px, hmy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Default sort:", "默认排序方式："), 2, &mut ctrls);
+        st.hwnd_home_sort = make_combo(
+            ID_HOME_SORT,
+            ctrl_x,
+            hmy,
+            combo_w,
+            &[
+                tr(is_zh, "Use last value", "使用上次状态"),
+                tr(is_zh, "Name", "名称"),
+                tr(is_zh, "Path", "路径"),
+                tr(is_zh, "Size", "大小"),
+                tr(is_zh, "Date Modified", "修改日期"),
+            ],
+            2,
+            &mut ctrls,
+        );
+        hmy += row_h;
+
+        make_lbl(px, hmy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Default search:", "默认初始搜索词："), 2, &mut ctrls);
+        st.hwnd_home_search = make_edit(ID_HOME_SEARCH, ctrl_x, hmy, ctrl_w, scale(23, dpi), 0, 2, &mut ctrls);
+
+        // --- Page 3: Search ---
+        let mut sy = top_y;
+        st.hwnd_src_as_type = make_chk(ID_SRC_AS_TYPE, px, sy, pw, tr(is_zh, "Search as you type", "输入时实时搜索"), 3, &mut ctrls);
+        sy += scale(28, dpi);
+
+        make_lbl(px, sy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Search delay (ms):", "搜索防抖延迟 (ms)："), 3, &mut ctrls);
+        let delay_w = scale(80, dpi);
+        st.hwnd_src_delay = make_edit(ID_SRC_DELAY, ctrl_x, sy, delay_w, scale(23, dpi), ES_NUMBER as u32, 3, &mut ctrls);
+        make_lbl(
+            ctrl_x + delay_w + scale(8, dpi),
+            sy + scale(3, dpi),
+            scale(200, dpi),
+            scale(20, dpi),
+            tr(is_zh, "(0 = auto, max 5000)", "（0 = 自动，最大 5000）"),
+            3,
+            &mut ctrls,
+        );
+        sy += row_h + scale(4, dpi);
+
+        st.hwnd_src_sel_click = make_chk(ID_SRC_SEL_CLICK, px, sy, pw, tr(is_zh, "Select search text on mouse click", "鼠标单击搜索框时全选搜索文本"), 3, &mut ctrls);
+        sy += scale(24, dpi);
+        st.hwnd_src_focus_act = make_chk(ID_SRC_FOCUS_ACT, px, sy, pw, tr(is_zh, "Focus search box on window activate", "激活窗口时自动聚焦搜索框"), 3, &mut ctrls);
+        sy += scale(24, dpi);
+        st.hwnd_src_whole_wc = make_chk(ID_SRC_WHOLE_WC, px, sy, pw, tr(is_zh, "Match whole filename when using wildcards (* / ?)", "使用通配符 (* / ?) 时匹配完整文件名"), 3, &mut ctrls);
+        sy += scale(24, dpi);
+        st.hwnd_src_lit_ops = make_chk(ID_SRC_LIT_OPS, px, sy, pw, tr(is_zh, "Allow literal AND / OR / NOT operators", "支持英文关键字 AND / OR / NOT 逻辑运算符"), 3, &mut ctrls);
+        sy += scale(24, dpi);
+        st.hwnd_src_slashes = make_chk(ID_SRC_SLASHES, px, sy, pw, tr(is_zh, "Replace forward slashes (/) with backslashes (\\)", "自动将正斜杠 (/) 视作路径反斜杠 (\\)"), 3, &mut ctrls);
+        sy += scale(28, dpi);
+
+        make_lbl(px, sy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Operator precedence:", "逻辑运算符优先级："), 3, &mut ctrls);
+        st.hwnd_src_op_prec = make_combo(
+            ID_SRC_OP_PREC,
+            ctrl_x,
+            sy,
+            combo_w,
+            &[
+                tr(is_zh, "AND > OR (Default)", "AND > OR（默认）"),
+                tr(is_zh, "OR > AND", "OR > AND"),
+            ],
+            3,
+            &mut ctrls,
+        );
+
+        // --- Page 4: Results ---
         let mut ry = top_y;
-        make_lbl(px, ry + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Enter Select Scroll:", "回车定位滚动位置："), 2, &mut ctrls);
+        make_lbl(px, ry + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Enter Select Scroll:", "回车定位滚动位置："), 4, &mut ctrls);
         st.hwnd_scroll = make_combo(
             ID_RES_SCROLL,
             ctrl_x,
@@ -1420,12 +1763,12 @@ unsafe extern "system" fn options_wnd_proc(
                 tr(is_zh, "Center (Default)", "滚动到中部（默认）"),
                 tr(is_zh, "Bottom", "滚动到下方"),
             ],
-            2,
+            4,
             &mut ctrls,
         );
         ry += row_h;
 
-        make_lbl(px, ry + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Future Modified Time:", "未来修改时间排序："), 2, &mut ctrls);
+        make_lbl(px, ry + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Future Modified Time:", "未来修改时间排序："), 4, &mut ctrls);
         st.hwnd_future_mtime = make_combo(
             ID_RES_FUTURE_MTIME,
             ctrl_x,
@@ -1436,27 +1779,41 @@ unsafe extern "system" fn options_wnd_proc(
                 tr(is_zh, "Auto Exclude", "自动排除未来时间"),
                 tr(is_zh, "Sort Normally", "按时间戳正常排序"),
             ],
-            2,
+            4,
             &mut ctrls,
         );
-        ry += row_h + scale(6, dpi);
+        ry += row_h + scale(4, dpi);
 
-        st.hwnd_close_exec = make_chk(ID_RES_CLOSE_EXEC, px, ry, pw, tr(is_zh, "Hide window after opening an item", "打开文件或目录后自动隐藏窗口"), 2, &mut ctrls);
-        ry += scale(26, dpi);
-        st.hwnd_enter_top = make_chk(ID_RES_ENTER_TOP, px, ry, pw, tr(is_zh, "Enter jumps to highest Run Count match when unselected", "未选中结果时按回车定位并高亮运行次数最高项"), 2, &mut ctrls);
-        ry += scale(26, dpi);
-        st.hwnd_quote_path = make_chk(ID_RES_QUOTE_PATH, px, ry, pw, tr(is_zh, "Wrap copied paths in double quotes", "复制路径时自动包裹双引号"), 2, &mut ctrls);
-        ry += scale(26, dpi);
-        st.hwnd_folders_first = make_chk(ID_RES_FOLDERS_FIRST, px, ry, pw, tr(is_zh, "Always sort folders before files", "始终将文件夹排在文件前面"), 2, &mut ctrls);
+        st.hwnd_close_exec = make_chk(ID_RES_CLOSE_EXEC, px, ry, pw, tr(is_zh, "Hide window after opening an item", "打开文件或目录后自动隐藏窗口"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_enter_top = make_chk(ID_RES_ENTER_TOP, px, ry, pw, tr(is_zh, "Enter jumps to highest Run Count match when unselected", "未选中结果时按回车定位并高亮运行次数最高项"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_quote_path = make_chk(ID_RES_QUOTE_PATH, px, ry, pw, tr(is_zh, "Wrap copied paths in double quotes", "复制路径时自动包裹双引号"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_folders_first = make_chk(ID_RES_FOLDERS_FIRST, px, ry, pw, tr(is_zh, "Always sort folders before files", "始终将文件夹排在文件前面"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_res_hide_empty = make_chk(ID_RES_HIDE_EMPTY, px, ry, pw, tr(is_zh, "Hide results when search is empty", "搜索框为空时隐藏结果列表"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_res_clear_sel = make_chk(ID_RES_CLEAR_SEL, px, ry, pw, tr(is_zh, "Clear selection on search", "重新搜索时清空选中项"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_res_dbl_path = make_chk(ID_RES_DBL_PATH, px, ry, pw, tr(is_zh, "Open path with double-click in Path column", "双击“路径”列时直接打开所在目录"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_res_ren_skip_ext = make_chk(ID_RES_REN_SKIP_EXT, px, ry, pw, tr(is_zh, "Select filename without extension on rename (F2)", "重命名 (F2) 时默认仅选中文件名（不含扩展名）"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_res_date_desc = make_chk(ID_RES_DATE_DESC, px, ry, pw, tr(is_zh, "Sort Date Modified descending first", "点击“修改日期”列时优先按降序排列"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_res_size_desc = make_chk(ID_RES_SIZE_DESC, px, ry, pw, tr(is_zh, "Sort Size descending first", "点击“大小”列时优先按降序排列"), 4, &mut ctrls);
+        ry += scale(23, dpi);
+        st.hwnd_res_full_row = make_chk(ID_RES_FULL_ROW, px, ry, pw, tr(is_zh, "Full row select", "整行选中结果列表"), 4, &mut ctrls);
 
-        // --- Page 3: Preview ---
+        // --- Page 5: Preview ---
         let mut py = top_y;
         let prv_lbl_w = scale(216, dpi);
         let prv_x = px + prv_lbl_w + scale(6, dpi);
-        st.hwnd_prv_show = make_chk(ID_PRV_SHOW, px, py, pw, tr(is_zh, "Show Preview Panel (Alt+Shift+Q)", "显示预览面板 (Alt+Shift+Q)"), 3, &mut ctrls);
+        st.hwnd_prv_show = make_chk(ID_PRV_SHOW, px, py, pw, tr(is_zh, "Show Preview Panel (Alt+Shift+Q)", "显示预览面板 (Alt+Shift+Q)"), 5, &mut ctrls);
         py += scale(28, dpi);
 
-        make_lbl(px, py + scale(3, dpi), prv_lbl_w, scale(20, dpi), tr(is_zh, "Preview Panel Dock:", "预览面板停靠位置："), 3, &mut ctrls);
+        make_lbl(px, py + scale(3, dpi), prv_lbl_w, scale(20, dpi), tr(is_zh, "Preview Panel Dock:", "预览面板停靠位置："), 5, &mut ctrls);
         st.hwnd_prv_dock = make_combo(
             ID_PRV_DOCK,
             prv_x,
@@ -1467,30 +1824,30 @@ unsafe extern "system" fn options_wnd_proc(
                 tr(is_zh, "Bottom", "底部"),
                 tr(is_zh, "Right", "右侧"),
             ],
-            3,
+            5,
             &mut ctrls,
         );
         py += scale(28, dpi);
 
-        st.hwnd_prv_shell = make_chk(ID_PRV_SHELL, px, py, pw, tr(is_zh, "Use Windows Preview Handler for PDF / Office / SVG (out-of-process)", "使用 Windows 预览扩展渲染 PDF / Office / SVG"), 3, &mut ctrls);
+        st.hwnd_prv_shell = make_chk(ID_PRV_SHELL, px, py, pw, tr(is_zh, "Use Windows Preview Handler for PDF / Office / SVG (out-of-process)", "使用 Windows 预览扩展渲染 PDF / Office / SVG"), 5, &mut ctrls);
         py += scale(26, dpi);
-        st.hwnd_prv_fit = make_chk(ID_PRV_FIT_PATH, px, py, pw, tr(is_zh, "Auto-fit Path column to fill window width", "路径列自动撑满窗口宽度（消除右侧留白）"), 3, &mut ctrls);
+        st.hwnd_prv_fit = make_chk(ID_PRV_FIT_PATH, px, py, pw, tr(is_zh, "Auto-fit Path column to fill window width", "路径列自动撑满窗口宽度（消除右侧留白）"), 5, &mut ctrls);
         py += scale(26, dpi);
-        st.hwnd_prv_wrap = make_chk(ID_PRV_WRAP, px, py, pw, tr(is_zh, "Auto word-wrap long text / code lines", "长代码 / 文本行自动换行"), 3, &mut ctrls);
+        st.hwnd_prv_wrap = make_chk(ID_PRV_WRAP, px, py, pw, tr(is_zh, "Auto word-wrap long text / code lines", "长代码 / 文本行自动换行"), 5, &mut ctrls);
         py += scale(26, dpi);
-        st.hwnd_prv_hover = make_chk(ID_PRV_HOVER, px, py, pw, tr(is_zh, "Show full-line tooltip on hover when truncated", "文本截断时悬停显示完整行气泡提示"), 3, &mut ctrls);
+        st.hwnd_prv_hover = make_chk(ID_PRV_HOVER, px, py, pw, tr(is_zh, "Show full-line tooltip on hover when truncated", "文本截断时悬停显示完整行气泡提示"), 5, &mut ctrls);
         py += scale(30, dpi);
 
-        make_lbl(px, py + scale(3, dpi), prv_lbl_w, scale(20, dpi), tr(is_zh, "Preview Panel width (px):", "侧栏预览宽度 (px)："), 3, &mut ctrls);
-        st.hwnd_prv_width = make_edit(ID_PRV_WIDTH, prv_x, py, scale(90, dpi), scale(23, dpi), ES_NUMBER as u32, 3, &mut ctrls);
+        make_lbl(px, py + scale(3, dpi), prv_lbl_w, scale(20, dpi), tr(is_zh, "Preview Panel width (px):", "侧栏预览宽度 (px)："), 5, &mut ctrls);
+        st.hwnd_prv_width = make_edit(ID_PRV_WIDTH, prv_x, py, scale(90, dpi), scale(23, dpi), ES_NUMBER as u32, 5, &mut ctrls);
         py += scale(28, dpi);
 
-        make_lbl(px, py + scale(3, dpi), prv_lbl_w, scale(20, dpi), tr(is_zh, "Preview Panel bottom height (px):", "底部停靠预览高度 (px)："), 3, &mut ctrls);
-        st.hwnd_prv_height = make_edit(ID_PRV_HEIGHT, prv_x, py, scale(90, dpi), scale(23, dpi), ES_NUMBER as u32, 3, &mut ctrls);
+        make_lbl(px, py + scale(3, dpi), prv_lbl_w, scale(20, dpi), tr(is_zh, "Preview Panel bottom height (px):", "底部停靠预览高度 (px)："), 5, &mut ctrls);
+        st.hwnd_prv_height = make_edit(ID_PRV_HEIGHT, prv_x, py, scale(90, dpi), scale(23, dpi), ES_NUMBER as u32, 5, &mut ctrls);
         py += scale(28, dpi);
 
-        make_lbl(px, py + scale(3, dpi), prv_lbl_w, scale(20, dpi), tr(is_zh, "Max Code / Text preview (KiB):", "文本/代码预览上限 (KiB)："), 3, &mut ctrls);
-        st.hwnd_prv_maxkb = make_edit(ID_PRV_MAXKB, prv_x, py, scale(90, dpi), scale(23, dpi), ES_NUMBER as u32, 3, &mut ctrls);
+        make_lbl(px, py + scale(3, dpi), prv_lbl_w, scale(20, dpi), tr(is_zh, "Max Code / Text preview (KiB):", "文本/代码预览上限 (KiB)："), 5, &mut ctrls);
+        st.hwnd_prv_maxkb = make_edit(ID_PRV_MAXKB, prv_x, py, scale(90, dpi), scale(23, dpi), ES_NUMBER as u32, 5, &mut ctrls);
         py += scale(34, dpi);
 
         make_lbl(
@@ -1503,13 +1860,13 @@ unsafe extern "system" fn options_wnd_proc(
                 "Memory policy: Code, text, images, and folders use Lighthing's fast built-in renderer (~1-2 MiB peak). Windows Shell handlers unload immediately on switch, hide, or close.",
                 "内存策略：文本、代码、图片与目录均使用内置轻量渲染器（峰值约 1-2 MiB）；系统 Shell 预览扩展在切换文件、隐藏面板或关闭时立即卸载释放。",
             ),
-            3,
+            5,
             &mut ctrls,
         );
 
-        // --- Page 4: Context Menu ---
+        // --- Page 6: Context Menu ---
         let mut cy = top_y;
-        make_lbl(px, cy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Context Menu Mode:", "列表右键响应模式："), 4, &mut ctrls);
+        make_lbl(px, cy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Context Menu Mode:", "列表右键响应模式："), 6, &mut ctrls);
         st.hwnd_ctx_mode = make_combo(
             ID_CTX_MODE,
             ctrl_x,
@@ -1519,7 +1876,7 @@ unsafe extern "system" fn options_wnd_proc(
                 tr(is_zh, "Full Explorer Menu (Recommended)", "完整资源管理器菜单（推荐）"),
                 tr(is_zh, "Fast Menu (<2 ms, Shift=Full)", "极速菜单（<2ms，Shift+右键开完整）"),
             ],
-            4,
+            6,
             &mut ctrls,
         );
         cy += row_h + scale(4, dpi);
@@ -1530,13 +1887,13 @@ unsafe extern "system" fn options_wnd_proc(
             cy,
             pw,
             tr(is_zh, "Background shell menu warmup on startup (zero wait on first right-click)", "启动后后台静默预热 Shell 右键扩展（首次右键不卡顿）"),
-            4,
+            6,
             &mut ctrls,
         );
         cy += scale(30, dpi);
 
-        make_lbl(px, cy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Terminal Command:", "打开终端命令行模板："), 4, &mut ctrls);
-        st.hwnd_ctx_terminal = make_edit(ID_CTX_TERMINAL, ctrl_x, cy, ctrl_w, scale(23, dpi), 0, 4, &mut ctrls);
+        make_lbl(px, cy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Terminal Command:", "打开终端命令行模板："), 6, &mut ctrls);
+        st.hwnd_ctx_terminal = make_edit(ID_CTX_TERMINAL, ctrl_x, cy, ctrl_w, scale(23, dpi), 0, 6, &mut ctrls);
         cy += scale(28, dpi);
         make_lbl(
             ctrl_x,
@@ -1544,11 +1901,60 @@ unsafe extern "system" fn options_wnd_proc(
             ctrl_w,
             scale(36, dpi),
             tr(is_zh, "Placeholder: {dir} resolves to item folder, e.g. wt -d \"{dir}\"", "占位符：{dir} 会替换为目标所在目录，例如 wt -d \"{dir}\""),
-            4,
+            6,
+            &mut ctrls,
+        );
+        cy += scale(42, dpi);
+
+        make_lbl(px, cy, pw, scale(20, dpi), tr(is_zh, "Context menu items:", "自定义右键菜单项显示控制："), 6, &mut ctrls);
+        cy += scale(22, dpi);
+        let ctx_lb_h = scale(148, dpi);
+        st.hwnd_ctx_item_list = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            wide("LISTBOX").as_ptr(),
+            wide("").as_ptr(),
+            WS_CHILD | WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY as u32) | (LBS_NOINTEGRALHEIGHT as u32),
+            px,
+            cy,
+            pw,
+            ctx_lb_h,
+            hwnd,
+            ID_CTX_ITEM_LIST as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_ctx_item_list, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_ctx_item_list, st.dark);
+        for item in [
+            tr(is_zh, "Open Path", "打开所在目录"),
+            tr(is_zh, "Open in Terminal", "在终端中打开"),
+            tr(is_zh, "Copy Name", "复制文件名"),
+            tr(is_zh, "Copy Full Path", "复制完整路径"),
+            tr(is_zh, "Copy WSL Path", "复制 WSL 路径"),
+            tr(is_zh, "Set Run Count...", "设置运行次数..."),
+            tr(is_zh, "Delete via WSL", "通过 WSL 删除"),
+        ] {
+            SendMessageW(st.hwnd_ctx_item_list, LB_ADDSTRING, 0, wide(item).as_ptr() as LPARAM);
+        }
+        ctrls[6].push(st.hwnd_ctx_item_list);
+        cy += ctx_lb_h + scale(10, dpi);
+
+        make_lbl(px, cy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Item visibility:", "选中项显示方式："), 6, &mut ctrls);
+        st.hwnd_ctx_item_vis = make_combo(
+            ID_CTX_ITEM_VIS,
+            ctrl_x,
+            cy,
+            combo_w,
+            &[
+                tr(is_zh, "Show this item", "显示此项"),
+                tr(is_zh, "Show only when holding Shift", "仅按住 Shift 时显示"),
+                tr(is_zh, "Do not show this item", "隐藏此项"),
+            ],
+            6,
             &mut ctrls,
         );
 
-        // --- Page 5: Keyboard (Everything-style) ---
+        // --- Page 7: Keyboard (Everything-style) ---
         let mut ky = top_y;
         let hk_lbl_w = scale(152, dpi);
         let clr_w = scale(58, dpi);
@@ -1564,34 +1970,34 @@ unsafe extern "system" fn options_wnd_proc(
             }
         };
 
-        make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "Toggle window Hotkey:", "呼出/隐藏全局热键："), 5, &mut ctrls);
-        st.hwnd_hk_toggle = make_edit(ID_KB_TOGGLE_EDIT, hk_edit_x, ky, hk_edit_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, 5, &mut ctrls);
+        make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "Toggle window Hotkey:", "呼出/隐藏全局热键："), 7, &mut ctrls);
+        st.hwnd_hk_toggle = make_edit(ID_KB_TOGGLE_EDIT, hk_edit_x, ky, hk_edit_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, 7, &mut ctrls);
         attach_hk_subclass(st.hwnd_hk_toggle);
-        make_btn(ID_KB_TOGGLE_CLR, hk_clr_x, ky, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), Some(5), false, &mut ctrls);
+        make_btn(ID_KB_TOGGLE_CLR, hk_clr_x, ky, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), Some(7), false, &mut ctrls);
         ky += scale(28, dpi);
 
-        make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "Show window Hotkey:", "显示主窗口热键："), 5, &mut ctrls);
-        st.hwnd_hk_show = make_edit(ID_KB_SHOW_EDIT, hk_edit_x, ky, hk_edit_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, 5, &mut ctrls);
+        make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "Show window Hotkey:", "显示主窗口热键："), 7, &mut ctrls);
+        st.hwnd_hk_show = make_edit(ID_KB_SHOW_EDIT, hk_edit_x, ky, hk_edit_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, 7, &mut ctrls);
         attach_hk_subclass(st.hwnd_hk_show);
-        make_btn(ID_KB_SHOW_CLR, hk_clr_x, ky, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), Some(5), false, &mut ctrls);
+        make_btn(ID_KB_SHOW_CLR, hk_clr_x, ky, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), Some(7), false, &mut ctrls);
         ky += scale(28, dpi);
 
-        make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "New window Hotkey:", "新建窗口热键："), 5, &mut ctrls);
-        st.hwnd_hk_new = make_edit(ID_KB_NEW_EDIT, hk_edit_x, ky, hk_edit_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, 5, &mut ctrls);
+        make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "New window Hotkey:", "新建窗口热键："), 7, &mut ctrls);
+        st.hwnd_hk_new = make_edit(ID_KB_NEW_EDIT, hk_edit_x, ky, hk_edit_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, 7, &mut ctrls);
         attach_hk_subclass(st.hwnd_hk_new);
-        make_btn(ID_KB_NEW_CLR, hk_clr_x, ky, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), Some(5), false, &mut ctrls);
+        make_btn(ID_KB_NEW_CLR, hk_clr_x, ky, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), Some(7), false, &mut ctrls);
         ky += scale(28, dpi);
 
         let mw = scale(58, dpi);
-        st.hwnd_mod_ctrl = make_chk(ID_KB_MOD_CTRL, hk_edit_x, ky, mw, "Ctrl", 5, &mut ctrls);
-        st.hwnd_mod_alt = make_chk(ID_KB_MOD_ALT, hk_edit_x + mw, ky, mw - scale(6, dpi), "Alt", 5, &mut ctrls);
-        st.hwnd_mod_shift = make_chk(ID_KB_MOD_SHIFT, hk_edit_x + mw * 2 - scale(6, dpi), ky, mw, "Shift", 5, &mut ctrls);
-        st.hwnd_mod_win = make_chk(ID_KB_MOD_WIN, hk_edit_x + mw * 3 - scale(6, dpi), ky, mw - scale(4, dpi), "Win", 5, &mut ctrls);
-        make_btn(ID_KB_WIN_GRAVE, hk_edit_x + mw * 4 - scale(8, dpi), ky, scale(70, dpi), scale(22, dpi), "Win+`", Some(5), false, &mut ctrls);
+        st.hwnd_mod_ctrl = make_chk(ID_KB_MOD_CTRL, hk_edit_x, ky, mw, "Ctrl", 7, &mut ctrls);
+        st.hwnd_mod_alt = make_chk(ID_KB_MOD_ALT, hk_edit_x + mw, ky, mw - scale(6, dpi), "Alt", 7, &mut ctrls);
+        st.hwnd_mod_shift = make_chk(ID_KB_MOD_SHIFT, hk_edit_x + mw * 2 - scale(6, dpi), ky, mw, "Shift", 7, &mut ctrls);
+        st.hwnd_mod_win = make_chk(ID_KB_MOD_WIN, hk_edit_x + mw * 3 - scale(6, dpi), ky, mw - scale(4, dpi), "Win", 7, &mut ctrls);
+        make_btn(ID_KB_WIN_GRAVE, hk_edit_x + mw * 4 - scale(8, dpi), ky, scale(70, dpi), scale(22, dpi), "Win+`", Some(7), false, &mut ctrls);
         ky += scale(28, dpi);
 
-        make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "Show commands containing:", "过滤命令："), 5, &mut ctrls);
-        st.hwnd_kb_filter = make_edit(ID_KB_FILTER, hk_edit_x, ky, pw - hk_lbl_w - scale(6, dpi), scale(22, dpi), 0, 5, &mut ctrls);
+        make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "Show commands containing:", "过滤命令："), 7, &mut ctrls);
+        st.hwnd_kb_filter = make_edit(ID_KB_FILTER, hk_edit_x, ky, pw - hk_lbl_w - scale(6, dpi), scale(22, dpi), 0, 7, &mut ctrls);
         ky += scale(28, dpi);
 
         let cmd_row_y = pad + body_h - scale(26, dpi);
@@ -1633,18 +2039,18 @@ unsafe extern "system" fn options_wnd_proc(
         c1.cx = scale(140, dpi);
         c1.pszText = t1.as_mut_ptr();
         SendMessageW(st.hwnd_kb_list, LVM_INSERTCOLUMNW, 1, &c1 as *const _ as LPARAM);
-        ctrls[5].push(st.hwnd_kb_list);
+        ctrls[7].push(st.hwnd_kb_list);
 
-        make_lbl(px, cmd_row_y + scale(3, dpi), scale(110, dpi), scale(20, dpi), tr(is_zh, "Shortcut key:", "绑定快捷键："), 5, &mut ctrls);
+        make_lbl(px, cmd_row_y + scale(3, dpi), scale(110, dpi), scale(20, dpi), tr(is_zh, "Shortcut key:", "绑定快捷键："), 7, &mut ctrls);
         let cmd_ed_x = px + scale(114, dpi);
         let def_w = scale(72, dpi);
         let cmd_ed_w = (pw - scale(114, dpi) - clr_w - def_w - scale(12, dpi)).max(scale(140, dpi));
-        st.hwnd_kb_cmd_edit = make_edit(ID_KB_CMD_EDIT, cmd_ed_x, cmd_row_y, cmd_ed_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, 5, &mut ctrls);
+        st.hwnd_kb_cmd_edit = make_edit(ID_KB_CMD_EDIT, cmd_ed_x, cmd_row_y, cmd_ed_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, 7, &mut ctrls);
         attach_hk_subclass(st.hwnd_kb_cmd_edit);
-        make_btn(ID_KB_CMD_CLR, cmd_ed_x + cmd_ed_w + scale(6, dpi), cmd_row_y, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), Some(5), false, &mut ctrls);
-        make_btn(ID_KB_CMD_DEF, cmd_ed_x + cmd_ed_w + clr_w + scale(12, dpi), cmd_row_y, def_w, scale(23, dpi), tr(is_zh, "Default", "默认"), Some(5), false, &mut ctrls);
+        make_btn(ID_KB_CMD_CLR, cmd_ed_x + cmd_ed_w + scale(6, dpi), cmd_row_y, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), Some(7), false, &mut ctrls);
+        make_btn(ID_KB_CMD_DEF, cmd_ed_x + cmd_ed_w + clr_w + scale(12, dpi), cmd_row_y, def_w, scale(23, dpi), tr(is_zh, "Default", "默认"), Some(7), false, &mut ctrls);
 
-        // --- Page 6: History ---
+        // --- Page 8: History ---
         let mut hy = top_y;
         st.hwnd_hist_enable_run = make_chk(
             ID_HIST_ENABLE_RUN,
@@ -1652,10 +2058,23 @@ unsafe extern "system" fn options_wnd_proc(
             hy,
             pw,
             tr(is_zh, "Enable Run History & Run Count tracking", "启用运行历史记录与打开次数 (Run Count) 统计"),
-            6,
+            8,
             &mut ctrls,
         );
-        hy += scale(34, dpi);
+        hy += scale(26, dpi);
+        st.hwnd_hist_enable_search = make_chk(
+            ID_HIST_ENABLE_SEARCH,
+            px,
+            hy,
+            pw,
+            tr(is_zh, "Enable Search History", "启用搜索历史下拉记录"),
+            8,
+            &mut ctrls,
+        );
+        hy += scale(28, dpi);
+        make_lbl(px, hy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Max search history items:", "最大搜索历史条数："), 8, &mut ctrls);
+        st.hwnd_hist_max_search = make_edit(ID_HIST_MAX_SEARCH, ctrl_x, hy, scale(80, dpi), scale(23, dpi), ES_NUMBER as u32, 8, &mut ctrls);
+        hy += scale(36, dpi);
         make_btn(
             ID_HIST_BTN_OPEN_RUN,
             px,
@@ -1663,7 +2082,7 @@ unsafe extern "system" fn options_wnd_proc(
             scale(190, dpi),
             scale(28, dpi),
             tr(is_zh, "Open Run History Manager...", "打开运行历史与热度管理..."),
-            Some(6),
+            Some(8),
             false,
             &mut ctrls,
         );
@@ -1674,7 +2093,7 @@ unsafe extern "system" fn options_wnd_proc(
             scale(190, dpi),
             scale(28, dpi),
             tr(is_zh, "Clear Search History", "清空搜索历史下拉记录"),
-            Some(6),
+            Some(8),
             false,
             &mut ctrls,
         );
@@ -1686,16 +2105,16 @@ unsafe extern "system" fn options_wnd_proc(
             scale(44, dpi),
             tr(
                 is_zh,
-                "Search History stores up to 50 recent queries (search_history.txt). Run History supports importing Everything Run History.csv via the manager.",
-                "搜索历史最多保留最近 50 条查询（保存在 search_history.txt）。运行历史管理器支持直接导入 Everything Run History.csv。",
+                "Search History stores recent queries in search_history.txt (up to configured limit). Run History supports importing Everything Run History.csv via the manager.",
+                "搜索历史会将近期查询保存在 search_history.txt（最多保留设定条数）。运行历史管理器支持直接导入 Everything Run History.csv。",
             ),
-            6,
+            8,
             &mut ctrls,
         );
 
-        // --- Page 7: Indexes ---
+        // --- Page 9: Indexes ---
         let mut iy = top_y;
-        make_lbl(px, iy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Storage Mode:", "存储模式："), 7, &mut ctrls);
+        make_lbl(px, iy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Storage Mode:", "存储模式："), 9, &mut ctrls);
         st.hwnd_idx_mode = make_combo(
             ID_IDX_MODE,
             ctrl_x,
@@ -1705,16 +2124,16 @@ unsafe extern "system" fn options_wnd_proc(
                 tr(is_zh, "Hybrid (Low RAM, Disk-Backed)", "Hybrid 混合模式（低内存，磁盘映射）"),
                 tr(is_zh, "In-RAM (Full Memory Cache)", "In-RAM 全内存模式（全量常驻）"),
             ],
-            7,
+            9,
             &mut ctrls,
         );
         iy += row_h + scale(4, dpi);
 
-        st.hwnd_idx_live = make_chk(ID_IDX_LIVE, px, iy, pw, tr(is_zh, "Enable live NTFS / USN auto-refresh", "启用实时 NTFS / USN 自动同步"), 7, &mut ctrls);
+        st.hwnd_idx_live = make_chk(ID_IDX_LIVE, px, iy, pw, tr(is_zh, "Enable live NTFS / USN auto-refresh", "启用实时 NTFS / USN 自动同步"), 9, &mut ctrls);
         iy += scale(28, dpi);
 
-        make_lbl(px, iy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Watched drives:", "监听驱动器："), 7, &mut ctrls);
-        st.hwnd_idx_drives = make_edit(ID_IDX_DRIVES, ctrl_x, iy, ctrl_w, scale(23, dpi), 0, 7, &mut ctrls);
+        make_lbl(px, iy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Watched drives:", "监听驱动器："), 9, &mut ctrls);
+        st.hwnd_idx_drives = make_edit(ID_IDX_DRIVES, ctrl_x, iy, ctrl_w, scale(23, dpi), 0, 9, &mut ctrls);
         iy += scale(26, dpi);
         make_lbl(
             ctrl_x,
@@ -1722,7 +2141,7 @@ unsafe extern "system" fn options_wnd_proc(
             ctrl_w,
             scale(20, dpi),
             tr(is_zh, "auto = all fixed local NTFS drives, or e.g. C,D,E", "auto = 全部固定本地 NTFS 分区，也可填如 C,D,E"),
-            7,
+            9,
             &mut ctrls,
         );
         iy += scale(30, dpi);
@@ -1734,7 +2153,7 @@ unsafe extern "system" fn options_wnd_proc(
             scale(230, dpi),
             scale(28, dpi),
             tr(is_zh, "Force Rebuild (Fast NTFS MFT)...", "强制重建索引（NTFS MFT 极速）..."),
-            Some(7),
+            Some(9),
             false,
             &mut ctrls,
         );
@@ -1746,7 +2165,7 @@ unsafe extern "system" fn options_wnd_proc(
             scale(230, dpi),
             scale(28, dpi),
             tr(is_zh, "Force Rebuild (Full Scan + Sizes)...", "强制重建索引（全盘扫描含文件大小）..."),
-            Some(7),
+            Some(9),
             false,
             &mut ctrls,
         );
@@ -1758,19 +2177,19 @@ unsafe extern "system" fn options_wnd_proc(
             scale(230, dpi),
             scale(28, dpi),
             tr(is_zh, "Compact Live Changes Now", "立即合并增量变更到主索引"),
-            Some(7),
+            Some(9),
             false,
             &mut ctrls,
         );
 
-        // --- Page 8: Exclude ---
+        // --- Page 10: Exclude ---
         let mut ey = top_y;
-        st.hwnd_excl_en = make_chk(ID_EXCL_EN, px, ey, pw, tr(is_zh, "Enable file/folder exclusions", "启用文件 / 目录排除列表"), 8, &mut ctrls);
+        st.hwnd_excl_en = make_chk(ID_EXCL_EN, px, ey, pw, tr(is_zh, "Enable file/folder exclusions", "启用文件 / 目录排除列表"), 10, &mut ctrls);
         ey += scale(24, dpi);
-        st.hwnd_excl_hidden = make_chk(ID_EXCL_HIDDEN, px, ey, pw, tr(is_zh, "Exclude hidden and system files", "排除隐藏及系统属性文件"), 8, &mut ctrls);
+        st.hwnd_excl_hidden = make_chk(ID_EXCL_HIDDEN, px, ey, pw, tr(is_zh, "Exclude hidden and system files", "排除隐藏及系统属性文件"), 10, &mut ctrls);
         ey += scale(28, dpi);
 
-        make_lbl(px, ey, pw, scale(20, dpi), tr(is_zh, "Exclude folders:", "排除目录列表："), 8, &mut ctrls);
+        make_lbl(px, ey, pw, scale(20, dpi), tr(is_zh, "Exclude folders:", "排除目录列表："), 10, &mut ctrls);
         ey += scale(22, dpi);
 
         let side_btn_w = scale(110, dpi);
@@ -1792,28 +2211,28 @@ unsafe extern "system" fn options_wnd_proc(
         );
         SendMessageW(st.hwnd_excl_folders_list, WM_SETFONT, st.font as WPARAM, 1);
         apply_control_theme(st.hwnd_excl_folders_list, st.dark);
-        ctrls[8].push(st.hwnd_excl_folders_list);
+        ctrls[10].push(st.hwnd_excl_folders_list);
 
         let sb_x = px + lb_w + scale(8, dpi);
-        make_btn(ID_EXCL_ADD_FOLDER, sb_x, ey, side_btn_w, scale(26, dpi), tr(is_zh, "Add Folder...", "添加目录..."), Some(8), false, &mut ctrls);
-        make_btn(ID_EXCL_REM_FOLDER, sb_x, ey + scale(32, dpi), side_btn_w, scale(26, dpi), tr(is_zh, "Remove", "移除选中"), Some(8), false, &mut ctrls);
+        make_btn(ID_EXCL_ADD_FOLDER, sb_x, ey, side_btn_w, scale(26, dpi), tr(is_zh, "Add Folder...", "添加目录..."), Some(10), false, &mut ctrls);
+        make_btn(ID_EXCL_REM_FOLDER, sb_x, ey + scale(32, dpi), side_btn_w, scale(26, dpi), tr(is_zh, "Remove", "移除选中"), Some(10), false, &mut ctrls);
         ey += lb_h + scale(8, dpi);
 
         let pat_btn_w = side_btn_w;
         let pat_ed_w = (lb_w - scale(140, dpi)).max(scale(140, dpi));
-        make_lbl(px, ey + scale(3, dpi), scale(134, dpi), scale(20, dpi), tr(is_zh, "Add pattern / path:", "添加路径或通配："), 8, &mut ctrls);
-        st.hwnd_excl_pat_edit = make_edit(ID_EXCL_PAT_EDIT, px + scale(140, dpi), ey, pat_ed_w, scale(23, dpi), 0, 8, &mut ctrls);
-        make_btn(ID_EXCL_ADD_PAT, sb_x, ey, pat_btn_w, scale(24, dpi), tr(is_zh, "Add", "添加"), Some(8), false, &mut ctrls);
+        make_lbl(px, ey + scale(3, dpi), scale(134, dpi), scale(20, dpi), tr(is_zh, "Add pattern / path:", "添加路径或通配："), 10, &mut ctrls);
+        st.hwnd_excl_pat_edit = make_edit(ID_EXCL_PAT_EDIT, px + scale(140, dpi), ey, pat_ed_w, scale(23, dpi), 0, 10, &mut ctrls);
+        make_btn(ID_EXCL_ADD_PAT, sb_x, ey, pat_btn_w, scale(24, dpi), tr(is_zh, "Add", "添加"), Some(10), false, &mut ctrls);
         ey += scale(32, dpi);
 
-        make_lbl(px, ey + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Include only files:", "仅包含文件 (glob)："), 8, &mut ctrls);
-        st.hwnd_excl_include_only = make_edit(ID_EXCL_INCLUDE_ONLY, ctrl_x, ey, ctrl_w, scale(23, dpi), 0, 8, &mut ctrls);
+        make_lbl(px, ey + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Include only files:", "仅包含文件 (glob)："), 10, &mut ctrls);
+        st.hwnd_excl_include_only = make_edit(ID_EXCL_INCLUDE_ONLY, ctrl_x, ey, ctrl_w, scale(23, dpi), 0, 10, &mut ctrls);
         ey += scale(30, dpi);
 
-        make_lbl(px, ey + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Exclude files:", "排除文件 (glob)："), 8, &mut ctrls);
-        st.hwnd_excl_files = make_edit(ID_EXCL_FILES, ctrl_x, ey, ctrl_w, scale(23, dpi), 0, 8, &mut ctrls);
+        make_lbl(px, ey + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Exclude files:", "排除文件 (glob)："), 10, &mut ctrls);
+        st.hwnd_excl_files = make_edit(ID_EXCL_FILES, ctrl_x, ey, ctrl_w, scale(23, dpi), 0, 10, &mut ctrls);
 
-        // --- Page 9: Advanced ([SyncThrottle]) ---
+        // --- Page 11: Advanced ([SyncThrottle]) ---
         let mut ay = top_y;
         make_lbl(
             px,
@@ -1821,15 +2240,15 @@ unsafe extern "system" fn options_wnd_proc(
             pw,
             scale(20, dpi),
             tr(is_zh, "Live Sync Throttle & Protection ([SyncThrottle]):", "实时同步节流与防卡顿保护 ([SyncThrottle])："),
-            9,
+            11,
             &mut ctrls,
         );
         ay += scale(26, dpi);
-        st.hwnd_adv_burst_en = make_chk(ID_ADV_BURST_EN, px, ay, pw, tr(is_zh, "Enable high-frequency mutation burst cooldown", "启用高频文件增删改名冷却保护"), 9, &mut ctrls);
+        st.hwnd_adv_burst_en = make_chk(ID_ADV_BURST_EN, px, ay, pw, tr(is_zh, "Enable high-frequency mutation burst cooldown", "启用高频文件增删改名冷却保护"), 11, &mut ctrls);
         ay += scale(25, dpi);
-        st.hwnd_adv_track_size = make_chk(ID_ADV_TRACK_SIZE, px, ay, pw, tr(is_zh, "Track file size updates (debounced after write pause)", "跟踪文件大小变更（写入停顿防抖后更新）"), 9, &mut ctrls);
+        st.hwnd_adv_track_size = make_chk(ID_ADV_TRACK_SIZE, px, ay, pw, tr(is_zh, "Track file size updates (debounced after write pause)", "跟踪文件大小变更（写入停顿防抖后更新）"), 11, &mut ctrls);
         ay += scale(25, dpi);
-        st.hwnd_adv_coalesce = make_chk(ID_ADV_COALESCE, px, ay, pw, tr(is_zh, "Enable FRN / path lifecycle coalescing", "启用 FRN / 同路径生命周期事件折叠去重"), 9, &mut ctrls);
+        st.hwnd_adv_coalesce = make_chk(ID_ADV_COALESCE, px, ay, pw, tr(is_zh, "Enable FRN / path lifecycle coalescing", "启用 FRN / 同路径生命周期事件折叠去重"), 11, &mut ctrls);
         ay += scale(32, dpi);
 
         let col2_gap = scale(18, dpi);
@@ -1841,26 +2260,26 @@ unsafe extern "system" fn options_wnd_proc(
         let c2_x = px + half_w + col2_gap;
         let c2_ex = c2_x + adv_lbl_w + scale(6, dpi);
 
-        make_lbl(c1_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Burst threshold (ops/s):", "突发阈值 (ops/s)："), 9, &mut ctrls);
-        st.hwnd_adv_burst_ops = make_edit(ID_ADV_BURST_OPS, c1_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 9, &mut ctrls);
-        make_lbl(c2_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Burst settle (s):", "冷却稳定时长 (秒)："), 9, &mut ctrls);
-        st.hwnd_adv_burst_settle = make_edit(ID_ADV_BURST_SETTLE, c2_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 9, &mut ctrls);
+        make_lbl(c1_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Burst threshold (ops/s):", "突发阈值 (ops/s)："), 11, &mut ctrls);
+        st.hwnd_adv_burst_ops = make_edit(ID_ADV_BURST_OPS, c1_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 11, &mut ctrls);
+        make_lbl(c2_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Burst settle (s):", "冷却稳定时长 (秒)："), 11, &mut ctrls);
+        st.hwnd_adv_burst_settle = make_edit(ID_ADV_BURST_SETTLE, c2_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 11, &mut ctrls);
         ay += scale(30, dpi);
 
-        make_lbl(c1_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Burst max wait (s):", "突发最长等待 (秒)："), 9, &mut ctrls);
-        st.hwnd_adv_burst_max = make_edit(ID_ADV_BURST_MAX, c1_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 9, &mut ctrls);
-        make_lbl(c2_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Modify debounce (ms):", "修改防抖间隔 (ms)："), 9, &mut ctrls);
-        st.hwnd_adv_mod_ms = make_edit(ID_ADV_MOD_MS, c2_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 9, &mut ctrls);
+        make_lbl(c1_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Burst max wait (s):", "突发最长等待 (秒)："), 11, &mut ctrls);
+        st.hwnd_adv_burst_max = make_edit(ID_ADV_BURST_MAX, c1_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 11, &mut ctrls);
+        make_lbl(c2_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Modify debounce (ms):", "修改防抖间隔 (ms)："), 11, &mut ctrls);
+        st.hwnd_adv_mod_ms = make_edit(ID_ADV_MOD_MS, c2_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 11, &mut ctrls);
         ay += scale(30, dpi);
 
-        make_lbl(c1_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "CPU throttle (%):", "CPU 节流阈值 (%)："), 9, &mut ctrls);
-        st.hwnd_adv_cpu_throttle = make_edit(ID_ADV_CPU_THROTTLE, c1_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 9, &mut ctrls);
-        make_lbl(c2_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "CPU defer (%):", "CPU 避让暂停 (%)："), 9, &mut ctrls);
-        st.hwnd_adv_cpu_defer = make_edit(ID_ADV_CPU_DEFER, c2_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 9, &mut ctrls);
+        make_lbl(c1_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "CPU throttle (%):", "CPU 节流阈值 (%)："), 11, &mut ctrls);
+        st.hwnd_adv_cpu_throttle = make_edit(ID_ADV_CPU_THROTTLE, c1_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 11, &mut ctrls);
+        make_lbl(c2_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "CPU defer (%):", "CPU 避让暂停 (%)："), 11, &mut ctrls);
+        st.hwnd_adv_cpu_defer = make_edit(ID_ADV_CPU_DEFER, c2_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 11, &mut ctrls);
         ay += scale(30, dpi);
 
-        make_lbl(c1_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Idle auto-compact (s):", "空闲自动合并 (秒)："), 9, &mut ctrls);
-        st.hwnd_adv_idle_compact = make_edit(ID_ADV_IDLE_COMPACT, c1_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 9, &mut ctrls);
+        make_lbl(c1_x, ay + scale(3, dpi), adv_lbl_w, scale(20, dpi), tr(is_zh, "Idle auto-compact (s):", "空闲自动合并 (秒)："), 11, &mut ctrls);
+        st.hwnd_adv_idle_compact = make_edit(ID_ADV_IDLE_COMPACT, c1_ex, ay, adv_ed_w, scale(23, dpi), ES_NUMBER as u32, 11, &mut ctrls);
         ay += scale(38, dpi);
 
         make_btn(
@@ -1870,7 +2289,7 @@ unsafe extern "system" fn options_wnd_proc(
             scale(210, dpi),
             scale(28, dpi),
             tr(is_zh, "Open lighthing.ini in Editor...", "用编辑器打开 lighthing.ini..."),
-            Some(9),
+            Some(11),
             false,
             &mut ctrls,
         );
@@ -1961,6 +2380,24 @@ unsafe extern "system" fn options_wnd_proc(
                 ID_UI_SHORTCUT_OSD => {
                     sync_osd_opacity_enabled(st);
                     mark_dirty(st);
+                }
+                ID_CTX_ITEM_LIST => {
+                    if code == LBN_SELCHANGE {
+                        let sel = SendMessageW(st.hwnd_ctx_item_list, LB_GETCURSEL, 0, 0);
+                        if sel >= 0 {
+                            st.selected_ctx_item = sel as usize;
+                            sync_ctx_item_vis_combo(st);
+                        }
+                    }
+                }
+                ID_CTX_ITEM_VIS if code == CBN_SELCHANGE => {
+                    if !st.syncing_ui {
+                        let idx = SendMessageW(st.hwnd_ctx_item_vis, CB_GETCURSEL, 0, 0);
+                        if let Some(slot) = ctx_item_vis_mut(&mut st.cfg, st.selected_ctx_item) {
+                            *slot = idx_to_vis(idx);
+                            mark_dirty(st);
+                        }
+                    }
                 }
                 ID_UI_OSD_OPACITY_EDIT if code == EN_CHANGE => {
                     if !st.syncing_ui {
@@ -2337,12 +2774,14 @@ pub fn open_options_window(
     let pal = ThemePalette::for_mode(dark, cfg.highlight_style);
     let dpi = crate::theme::window_dpi(parent);
     let win_w = scale(780, dpi);
-    let win_h = scale(590, dpi);
+    let win_h = scale(610, dpi);
     let is_zh = i18n.lang_code().starts_with("zh");
 
     let tab_titles: [String; NUM_PAGES] = [
         i18n.t("opt.tab.general").to_string(),
         i18n.t("opt.tab.ui").to_string(),
+        i18n.t("opt.tab.home").to_string(),
+        i18n.t("opt.tab.search").to_string(),
         i18n.t("opt.tab.results").to_string(),
         i18n.t("opt.tab.preview").to_string(),
         i18n.t("opt.tab.context_menu").to_string(),
@@ -2368,6 +2807,7 @@ pub fn open_options_window(
         active_tab: initial_tab as usize,
         active_global_slot: 0,
         selected_cmd_idx: Some(0),
+        selected_ctx_item: 0,
         dirty: false,
         syncing_ui: false,
         closed_via_ok: false,
@@ -2394,12 +2834,39 @@ pub fn open_options_window(
         hwnd_shortcut_osd: null_mut(),
         hwnd_osd_slider: null_mut(),
         hwnd_osd_opacity_edit: null_mut(),
+        hwnd_ui_run_bg: null_mut(),
+        hwnd_ui_tray_icon: null_mut(),
+        hwnd_ui_single_tray: null_mut(),
+        hwnd_ui_new_win_tray: null_mut(),
+        hwnd_home_case: null_mut(),
+        hwnd_home_whole: null_mut(),
+        hwnd_home_path: null_mut(),
+        hwnd_home_regex: null_mut(),
+        hwnd_home_pinyin: null_mut(),
+        hwnd_home_filter: null_mut(),
+        hwnd_home_sort: null_mut(),
+        hwnd_home_search: null_mut(),
+        hwnd_src_as_type: null_mut(),
+        hwnd_src_delay: null_mut(),
+        hwnd_src_sel_click: null_mut(),
+        hwnd_src_focus_act: null_mut(),
+        hwnd_src_whole_wc: null_mut(),
+        hwnd_src_lit_ops: null_mut(),
+        hwnd_src_slashes: null_mut(),
+        hwnd_src_op_prec: null_mut(),
         hwnd_scroll: null_mut(),
         hwnd_future_mtime: null_mut(),
         hwnd_close_exec: null_mut(),
         hwnd_enter_top: null_mut(),
         hwnd_quote_path: null_mut(),
         hwnd_folders_first: null_mut(),
+        hwnd_res_hide_empty: null_mut(),
+        hwnd_res_clear_sel: null_mut(),
+        hwnd_res_dbl_path: null_mut(),
+        hwnd_res_ren_skip_ext: null_mut(),
+        hwnd_res_date_desc: null_mut(),
+        hwnd_res_size_desc: null_mut(),
+        hwnd_res_full_row: null_mut(),
         hwnd_prv_show: null_mut(),
         hwnd_prv_dock: null_mut(),
         hwnd_prv_shell: null_mut(),
@@ -2412,6 +2879,8 @@ pub fn open_options_window(
         hwnd_ctx_mode: null_mut(),
         hwnd_ctx_warmup: null_mut(),
         hwnd_ctx_terminal: null_mut(),
+        hwnd_ctx_item_list: null_mut(),
+        hwnd_ctx_item_vis: null_mut(),
         hwnd_hk_toggle: null_mut(),
         hwnd_hk_show: null_mut(),
         hwnd_hk_new: null_mut(),
@@ -2423,6 +2892,8 @@ pub fn open_options_window(
         hwnd_kb_list: null_mut(),
         hwnd_kb_cmd_edit: null_mut(),
         hwnd_hist_enable_run: null_mut(),
+        hwnd_hist_enable_search: null_mut(),
+        hwnd_hist_max_search: null_mut(),
         hwnd_idx_mode: null_mut(),
         hwnd_idx_live: null_mut(),
         hwnd_idx_drives: null_mut(),

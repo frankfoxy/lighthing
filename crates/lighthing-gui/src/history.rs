@@ -207,6 +207,31 @@ impl RunHistory {
         next
     }
 
+    pub fn set_count(&mut self, full_path: &str, count: u32) {
+        if count == 0 {
+            self.remove(full_path);
+            return;
+        }
+        let key = norm_key(full_path);
+        let ts = now_unix();
+        self.entries.insert(
+            key,
+            RunRecord {
+                full_path: full_path.to_string(),
+                run_count: count,
+                last_run_unix: ts,
+            },
+        );
+        let payload = format!("{count}\t{ts}\t{full_path}");
+        let line = format!("R\t{:08x}\t{payload}\n", crc32(payload.as_bytes()));
+        self.append_line(&line);
+        self.dirty_ops += 1;
+        if self.dirty_ops > (self.entries.len() * 4).max(1024) {
+            self.compact();
+            self.dirty_ops = 0;
+        }
+    }
+
     pub fn remove(&mut self, full_path: &str) {
         if self.entries.remove(&norm_key(full_path)).is_some() {
             let line = format!("D\t{:08x}\t{full_path}\n", crc32(full_path.as_bytes()));
@@ -220,7 +245,6 @@ impl RunHistory {
         self.compact();
     }
 
-    #[cfg(test)]
     pub fn count_of(&self, full_path: &str) -> u32 {
         self.entries
             .get(&norm_key(full_path))
@@ -413,6 +437,13 @@ mod tests {
         assert_eq!(best.run_count, 2);
 
         loaded.remove(&f2.to_string_lossy());
+        assert_eq!(loaded.count_of(&f2.to_string_lossy()), 0);
+
+        loaded.set_count(&f2.to_string_lossy(), 42);
+        assert_eq!(loaded.count_of(&f2.to_string_lossy()), 42);
+        let reloaded = RunHistory::load_from(wal.clone());
+        assert_eq!(reloaded.count_of(&f2.to_string_lossy()), 42);
+        loaded.set_count(&f2.to_string_lossy(), 0);
         assert_eq!(loaded.count_of(&f2.to_string_lossy()), 0);
 
         // Test Everything Run History CSV import (BOM, quoted comma, FILETIME, idempotent merge, Pinyin match)
