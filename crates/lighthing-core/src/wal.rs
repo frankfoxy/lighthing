@@ -255,6 +255,8 @@ impl IndexWal {
             }
         }
 
+        overlay.shrink_to_fit();
+
         stats.frames_replayed = valid_frames;
         stats.file_bytes = valid_end;
 

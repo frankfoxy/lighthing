@@ -1,21 +1,127 @@
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashTable};
 
 use crate::engine::HybridEngine;
 
 #[derive(Clone, Debug)]
 pub struct DeltaEntry {
-    pub name: String,
-    pub parent_path: String,
-    pub full_path: String,
+    full_path: Box<str>,
+    name_off: u32,
     pub is_dir: bool,
     pub size: Option<u64>,
     pub mtime_sec: u32,
     pub ext_id: u16,
     pub deleted: bool,
+}
+
+impl DeltaEntry {
+    pub fn new(
+        full_path: String,
+        is_dir: bool,
+        size: Option<u64>,
+        mtime_sec: u32,
+        ext_id: u16,
+    ) -> Self {
+        let name_off = full_path.rfind('\\').map_or(0, |p| (p + 1) as u32);
+        Self {
+            full_path: full_path.into_boxed_str(),
+            name_off,
+            is_dir,
+            size,
+            mtime_sec,
+            ext_id,
+            deleted: false,
+        }
+    }
+
+    pub fn tombstone() -> Self {
+        Self {
+            full_path: String::new().into_boxed_str(),
+            name_off: 0,
+            is_dir: false,
+            size: None,
+            mtime_sec: 0,
+            ext_id: 0,
+            deleted: true,
+        }
+    }
+
+    #[inline]
+    pub fn full_path(&self) -> &str {
+        &self.full_path
+    }
+
+    #[inline]
+    pub fn name(&self) -> &str {
+        &self.full_path[self.name_off as usize..]
+    }
+
+    #[inline]
+    pub fn parent_path(&self) -> &str {
+        if self.name_off == 0 {
+            ""
+        } else {
+            &self.full_path[..(self.name_off as usize - 1)]
+        }
+    }
+}
+
+fn shared_tombstone() -> &'static Arc<DeltaEntry> {
+    static TOMB: OnceLock<Arc<DeltaEntry>> = OnceLock::new();
+    TOMB.get_or_init(|| Arc::new(DeltaEntry::tombstone()))
+}
+
+#[inline]
+fn hash_path_ci(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    if s.is_ascii() {
+        for &b in s.as_bytes() {
+            h ^= b.to_ascii_lowercase() as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        return h;
+    }
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        for lc in ch.to_lowercase() {
+            for &b in lc.encode_utf8(&mut buf).as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    h
+}
+
+#[inline]
+fn eq_path_ci(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
+#[inline]
+fn starts_with_dir_prefix_ci(path: &str, dir_clean: &str) -> bool {
+    if path.is_ascii() && dir_clean.is_ascii() {
+        let pb = path.as_bytes();
+        let db = dir_clean.as_bytes();
+        return pb.len() > db.len()
+            && pb[db.len()] == b'\\'
+            && pb[..db.len()].eq_ignore_ascii_case(db);
+    }
+    let mut pit = path.chars().flat_map(char::to_lowercase);
+    for dc in dir_clean.chars().flat_map(char::to_lowercase) {
+        if pit.next() != Some(dc) {
+            return false;
+        }
+    }
+    pit.next() == Some('\\')
 }
 
 pub fn normalize_win_path(raw: &str) -> String {
@@ -169,10 +275,11 @@ impl DeltaSnapshot {
         let added_entries: usize = self
             .iter_added()
             .map(|e| {
-                std::mem::size_of::<DeltaEntry>()
-                    + e.name.capacity()
-                    + e.parent_path.capacity()
-                    + e.full_path.capacity()
+                if e.deleted {
+                    0
+                } else {
+                    std::mem::size_of::<DeltaEntry>() + e.full_path.len()
+                }
             })
             .sum();
         tomb_outer + tomb_chunks + added_outer + added_inner + added_entries
@@ -182,8 +289,8 @@ impl DeltaSnapshot {
 /// Mutable writer state backing `SharedOverlay` (Chunked Copy-on-Write over `DeltaSnapshot`).
 pub struct DeltaOverlay {
     snap: DeltaSnapshot,
-    added_by_path: HashMap<String, usize>,
-    added_ancestor_counts: HashMap<String, usize>,
+    added_by_path: HashTable<usize>,
+    added_ancestor_counts: HashMap<u64, u32>,
 }
 
 impl Deref for DeltaOverlay {
@@ -199,7 +306,7 @@ impl DeltaOverlay {
     pub fn new(base_entries: usize) -> Self {
         Self {
             snap: DeltaSnapshot::new(base_entries),
-            added_by_path: HashMap::new(),
+            added_by_path: HashTable::new(),
             added_ancestor_counts: HashMap::new(),
         }
     }
@@ -215,34 +322,40 @@ impl DeltaOverlay {
         self.snap.added_chunks = Arc::new(Vec::new());
         self.snap.added_len = 0;
         self.added_by_path.clear();
+        self.added_by_path.shrink_to(0, |_| 0);
         self.added_ancestor_counts.clear();
+        self.added_ancestor_counts.shrink_to_fit();
         self.snap.live_added_count = 0;
         self.snap.deleted_count = 0;
         self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
     }
 
-    fn inc_ancestors(&mut self, key: &str) {
-        let bytes = key.as_bytes();
+    pub fn shrink_to_fit(&mut self) {
+        let snap = &self.snap;
+        self.added_by_path.shrink_to_fit(|&idx| {
+            snap.added_get(idx).map_or(0, |e| hash_path_ci(e.full_path()))
+        });
+        self.added_ancestor_counts.shrink_to_fit();
+    }
+
+    fn inc_ancestors(&mut self, clean: &str) {
+        let bytes = clean.as_bytes();
         for (pos, &b) in bytes.iter().enumerate() {
             if b == b'\\' && pos > 0 {
-                let anc = &key[..pos];
-                if let Some(cnt) = self.added_ancestor_counts.get_mut(anc) {
-                    *cnt += 1;
-                } else {
-                    self.added_ancestor_counts.insert(anc.to_string(), 1);
-                }
+                let h = hash_path_ci(&clean[..pos]);
+                *self.added_ancestor_counts.entry(h).or_insert(0) += 1;
             }
         }
     }
 
-    fn dec_ancestors(&mut self, key: &str) {
-        let bytes = key.as_bytes();
+    fn dec_ancestors(&mut self, clean: &str) {
+        let bytes = clean.as_bytes();
         for (pos, &b) in bytes.iter().enumerate() {
             if b == b'\\' && pos > 0 {
-                let anc = &key[..pos];
-                if let Some(cnt) = self.added_ancestor_counts.get_mut(anc) {
+                let h = hash_path_ci(&clean[..pos]);
+                if let Some(cnt) = self.added_ancestor_counts.get_mut(&h) {
                     if *cnt <= 1 {
-                        self.added_ancestor_counts.remove(anc);
+                        self.added_ancestor_counts.remove(&h);
                     } else {
                         *cnt -= 1;
                     }
@@ -278,9 +391,11 @@ impl DeltaOverlay {
         if prev.deleted {
             return false;
         }
-        let mut updated = prev.clone();
-        updated.deleted = true;
-        self.set_added_entry(idx, updated);
+        let cidx = idx >> ADDED_CHUNK_SHIFT;
+        let slot = idx & ADDED_CHUNK_MASK;
+        let chunks = Arc::make_mut(&mut self.snap.added_chunks);
+        let chunk = Arc::make_mut(&mut chunks[cidx]);
+        chunk[slot] = Arc::clone(shared_tombstone());
         self.snap.live_added_count = self.snap.live_added_count.saturating_sub(1);
         true
     }
@@ -336,37 +451,34 @@ impl DeltaOverlay {
         if clean.is_empty() {
             return false;
         }
-        let key = clean.to_lowercase();
-        let (parent_path, name) = split_parent_and_name(&clean);
         let norm_size = if is_dir { None } else { size };
+        let h = hash_path_ci(&clean);
 
-        if let Some(&idx) = self.added_by_path.get(&key) {
+        let existing = {
+            let snap = &self.snap;
+            self.added_by_path
+                .find(h, |&idx| {
+                    snap.added_get(idx).is_some_and(|e| eq_path_ci(e.full_path(), &clean))
+                })
+                .copied()
+        };
+
+        if let Some(idx) = existing {
             if let Some(prev) = self.snap.added_get(idx) {
                 if !prev.deleted
                     && prev.is_dir == is_dir
                     && prev.size == norm_size
                     && prev.mtime_sec == mtime_sec
-                    && prev.full_path == clean
+                    && prev.full_path() == clean
                 {
                     return false;
                 }
                 let was_deleted = prev.deleted;
-                self.set_added_entry(
-                    idx,
-                    DeltaEntry {
-                        name,
-                        parent_path,
-                        full_path: clean,
-                        is_dir,
-                        size: norm_size,
-                        mtime_sec,
-                        ext_id,
-                        deleted: false,
-                    },
-                );
+                let entry = DeltaEntry::new(clean.clone(), is_dir, norm_size, mtime_sec, ext_id);
+                self.set_added_entry(idx, entry);
                 if was_deleted {
                     self.snap.live_added_count += 1;
-                    self.inc_ancestors(&key);
+                    self.inc_ancestors(&clean);
                 }
                 self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
                 return true;
@@ -378,18 +490,13 @@ impl DeltaOverlay {
             self.apply_delete(base_id as usize);
         }
 
-        let idx = self.push_added_entry(DeltaEntry {
-            name,
-            parent_path,
-            full_path: clean,
-            is_dir,
-            size: norm_size,
-            mtime_sec,
-            ext_id,
-            deleted: false,
+        let entry = DeltaEntry::new(clean.clone(), is_dir, norm_size, mtime_sec, ext_id);
+        let idx = self.push_added_entry(entry);
+        let snap = &self.snap;
+        self.added_by_path.insert_unique(h, idx, |&i| {
+            snap.added_get(i).map_or(0, |e| hash_path_ci(e.full_path()))
         });
-        self.added_by_path.insert(key.clone(), idx);
-        self.inc_ancestors(&key);
+        self.inc_ancestors(&clean);
         self.snap.live_added_count += 1;
         self.snap.mutation_seq = self.snap.mutation_seq.wrapping_add(1);
         true
@@ -409,36 +516,55 @@ impl DeltaOverlay {
         if clean.is_empty() {
             return false;
         }
-        let key = clean.to_lowercase();
+        let h = hash_path_ci(&clean);
         let mut changed = false;
         let mut removed_live = false;
 
-        if let Some(idx) = self.added_by_path.remove(&key) {
+        let removed_idx = {
+            let snap = &self.snap;
+            self.added_by_path
+                .find_entry(h, |&idx| {
+                    snap.added_get(idx).is_some_and(|e| eq_path_ci(e.full_path(), &clean))
+                })
+                .ok()
+                .map(|occ| occ.remove().0)
+        };
+        if let Some(idx) = removed_idx {
             if self.mark_added_deleted(idx) {
                 changed = true;
                 removed_live = true;
             }
         }
         if removed_live {
-            self.dec_ancestors(&key);
+            self.dec_ancestors(&clean);
         }
 
         // Cascade deletion to any live added descendants under "<dir>\\" only if any exist.
-        if self.added_ancestor_counts.contains_key(&key) {
-            let child_prefix = format!("{key}\\");
-            let child_keys: Vec<String> = self
+        if self.added_ancestor_counts.contains_key(&h) {
+            let child_indices: Vec<usize> = self
                 .added_by_path
-                .keys()
-                .filter(|k| k.starts_with(&child_prefix))
-                .cloned()
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    self.snap
+                        .added_get(idx)
+                        .is_some_and(|e| !e.deleted && starts_with_dir_prefix_ci(e.full_path(), &clean))
+                })
                 .collect();
-            if !child_keys.is_empty() {
-                for ck in child_keys {
-                    if let Some(cidx) = self.added_by_path.remove(&ck) {
-                        if self.mark_added_deleted(cidx) {
-                            changed = true;
-                            self.dec_ancestors(&ck);
+            for cidx in child_indices {
+                if let Some(child_path) = self.snap.added_get(cidx).map(|e| e.full_path().to_owned()) {
+                    let ch = hash_path_ci(&child_path);
+                    {
+                        let snap = &self.snap;
+                        if let Ok(occ) = self.added_by_path.find_entry(ch, |&i| {
+                            snap.added_get(i).is_some_and(|e| eq_path_ci(e.full_path(), &child_path))
+                        }) {
+                            occ.remove();
                         }
+                    }
+                    if self.mark_added_deleted(cidx) {
+                        changed = true;
+                        self.dec_ancestors(&child_path);
                     }
                 }
             }
@@ -459,8 +585,10 @@ impl DeltaOverlay {
     pub fn contains_live_path(&self, engine: &HybridEngine, full_path: &Path) -> bool {
         let s = full_path.to_string_lossy();
         let clean = normalize_win_path(&s);
-        let key = clean.to_lowercase();
-        if let Some(&idx) = self.added_by_path.get(&key) {
+        let h = hash_path_ci(&clean);
+        if let Some(&idx) = self.added_by_path.find(h, |&i| {
+            self.snap.added_get(i).is_some_and(|e| eq_path_ci(e.full_path(), &clean))
+        }) {
             return self.snap.added_get(idx).is_some_and(|e| !e.deleted);
         }
         if let Some(base_id) = engine.find_entry_id_by_path(&clean) {
@@ -558,5 +686,48 @@ mod tests {
         assert_eq!(ov.added_len(), 0);
         assert_eq!(ov.live_added_count(), 0);
         assert_eq!(ov.deleted_count(), 0);
+    }
+
+    #[test]
+    fn compact_entry_tombstone_and_unicode_ci_lookup() {
+        let mut ov = DeltaOverlay::new(1000);
+        assert!(ov.apply_upsert_prepared(
+            r"D:\项目\Öffentlich\Report.PDF",
+            false,
+            Some(4096),
+            1234,
+            1,
+            &[],
+        ));
+        let e = ov.added_get(0).unwrap();
+        assert_eq!(e.full_path(), r"D:\项目\Öffentlich\Report.PDF");
+        assert_eq!(e.parent_path(), r"D:\项目\Öffentlich");
+        assert_eq!(e.name(), "Report.PDF");
+
+        let mem_live = ov.memory_bytes();
+        // Case-insensitive Unicode upsert updates same slot in place
+        assert!(ov.apply_upsert_prepared(
+            r"d:\项目\öffentlich\report.pdf",
+            false,
+            Some(8192),
+            1235,
+            1,
+            &[],
+        ));
+        assert_eq!(ov.added_len(), 1);
+        assert_eq!(ov.added_get(0).unwrap().size, Some(8192));
+
+        // Directory cascade removal frees tombstone string memory via shared_tombstone()
+        assert!(ov.apply_remove_prepared(r"D:\项目\ÖFFENTLICH", &[]));
+        assert_eq!(ov.live_added_count(), 0);
+        assert!(ov.added_get(0).unwrap().deleted);
+        assert!(ov.memory_bytes() < mem_live);
+
+        // shrink_to_fit preserves lookups on remaining live entries
+        assert!(ov.apply_upsert_prepared(r"D:\Keep\a.txt", false, Some(1), 10, 1, &[]));
+        ov.shrink_to_fit();
+        assert_eq!(ov.live_added_count(), 1);
+        assert!(ov.apply_remove_prepared(r"d:\keep\a.txt", &[]));
+        assert_eq!(ov.live_added_count(), 0);
     }
 }

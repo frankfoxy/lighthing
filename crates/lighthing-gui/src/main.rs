@@ -1111,8 +1111,8 @@ fn maybe_start_idle_compaction(st: &mut GuiState) {
     } else {
         0
     };
-    let should_compact = delta_ops >= 25_000
-        || wal_bytes >= 16 * 1024 * 1024
+    let should_compact = delta_ops >= 15_000
+        || wal_bytes >= 8 * 1024 * 1024
         || (delta_ops >= 2048 && ratio_pct >= 5);
     if !should_compact {
         return;
@@ -4850,7 +4850,9 @@ fn dismiss_shortcut_osd(st: &mut GuiState) {
 
 unsafe fn update_osd_from_live_keys(st: &mut GuiState) {
     let Some(mod_kind) = current_osd_modifier(st) else {
-        st.osd_shown_for_alt = false;
+        if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) == 0 {
+            st.osd_shown_for_alt = false;
+        }
         dismiss_shortcut_osd(st);
         return;
     };
@@ -6060,7 +6062,12 @@ unsafe extern "system" fn wnd_proc(
                     }
                 } else {
                     st.inactive_since.get_or_insert_with(std::time::Instant::now);
+                    st.osd_shown_for_alt = false;
                     dismiss_shortcut_osd(st);
+                    hide_search_tip(st);
+                    if let Some(p) = st.preview.as_mut() {
+                        p.on_main_deactivate();
+                    }
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -8364,7 +8371,7 @@ fn main() {
                 for norm in &norms {
                     if let Some(idx) = (0..ov.added_len()).rev().find(|&idx| {
                         ov.added_get(idx).is_some_and(|e| {
-                            !e.deleted && e.full_path.eq_ignore_ascii_case(norm)
+                            !e.deleted && e.full_path().eq_ignore_ascii_case(norm)
                         })
                     }) {
                         return Some(DELTA_BIT | (idx as u32));

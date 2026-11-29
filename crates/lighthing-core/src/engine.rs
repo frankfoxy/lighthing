@@ -638,7 +638,7 @@ impl HybridEngine {
             for de in ov.iter_added() {
                 if !de.deleted {
                     merged.push(RawInputEntry {
-                        full_path: de.full_path.clone(),
+                        full_path: de.full_path().to_string(),
                         is_dir: de.is_dir,
                         size: de.size,
                         mtime_sec: de.mtime_sec,
@@ -838,7 +838,7 @@ impl HybridEngine {
             };
 
             for de in live_deltas {
-                let norm = normalize_bytes(&de.full_path);
+                let norm = normalize_bytes(de.full_path());
                 let pbytes = norm.as_bytes();
                 if pbytes.is_empty() {
                     continue;
@@ -2176,8 +2176,8 @@ impl HybridEngine {
             let idx = (entry_id & !DELTA_BIT) as usize;
             if let Some(de) = overlay.and_then(|ov| ov.added_get(idx)) {
                 return SearchHit {
-                    name: de.name.clone(),
-                    path: de.parent_path.clone(),
+                    name: de.name().to_string(),
+                    path: de.parent_path().to_string(),
                     size: de.size,
                     mtime_sec: de.mtime_sec,
                     is_dir: de.is_dir,
@@ -4062,7 +4062,7 @@ impl HybridEngine {
             if de.deleted || is_excluded_future_mtime(de.mtime_sec, opts, max_valid) {
                 continue;
             }
-            if matcher.matches(&de.full_path, de.is_dir, de.size, de.mtime_sec) {
+            if matcher.matches(de.full_path(), de.is_dir, de.size, de.mtime_sec) {
                 total_hits += 1;
                 if opts.compute_total_size && !de.is_dir {
                     total_size = total_size.saturating_add(de.size.unwrap_or(0));
@@ -4097,7 +4097,7 @@ impl HybridEngine {
             let db = ov.added_get((b.id & !DELTA_BIT) as usize).unwrap();
             match opts.sort {
                 SortKey::Name => {
-                    let ord = cmp_ascii_ci(da.name.as_bytes(), db.name.as_bytes());
+                    let ord = cmp_ascii_ci(da.name().as_bytes(), db.name().as_bytes());
                     let ord = if opts.ascending { ord } else { ord.reverse() };
                     ord.then_with(|| tie_cmp(a.id, b.id))
                 }
@@ -4122,8 +4122,8 @@ impl HybridEngine {
                     ra.cmp(&rb).then_with(|| tie_cmp(a.id, b.id))
                 }
                 SortKey::Path => {
-                    let ord = cmp_path_ci(&da.parent_path, &db.parent_path)
-                        .then_with(|| cmp_ascii_ci(da.name.as_bytes(), db.name.as_bytes()));
+                    let ord = cmp_path_ci(da.parent_path(), db.parent_path())
+                        .then_with(|| cmp_ascii_ci(da.name().as_bytes(), db.name().as_bytes()));
                     let ord = if opts.ascending { ord } else { ord.reverse() };
                     ord.then_with(|| tie_cmp(a.id, b.id))
                 }
@@ -4153,7 +4153,7 @@ impl HybridEngine {
                 let ord = match opts.sort {
                     SortKey::Name => {
                         let bn = cache.name_of(bk.id as usize);
-                        let c = cmp_ascii_ci(bn, de.name.as_bytes());
+                        let c = cmp_ascii_ci(bn, de.name().as_bytes());
                         if opts.ascending { c } else { c.reverse() }
                     }
                     SortKey::Size => {
@@ -4179,8 +4179,8 @@ impl HybridEngine {
                     SortKey::Path => {
                         let bp = self.parent_path_for_key(bk.id, ov);
                         let bn = cache.name_of(bk.id as usize);
-                        let c = cmp_path_ci(&bp, &de.parent_path)
-                            .then_with(|| cmp_ascii_ci(bn, de.name.as_bytes()));
+                        let c = cmp_path_ci(&bp, de.parent_path())
+                            .then_with(|| cmp_ascii_ci(bn, de.name().as_bytes()));
                         if opts.ascending { c } else { c.reverse() }
                     }
                 };
@@ -4251,7 +4251,7 @@ impl HybridEngine {
     fn parent_path_for_key(&self, id: u32, ov: &DeltaSnapshot) -> String {
         if (id & DELTA_BIT) != 0 {
             ov.added_get((id & !DELTA_BIT) as usize)
-                .map_or_else(String::new, |d| d.parent_path.clone())
+                .map_or_else(String::new, |d| d.parent_path().to_string())
         } else {
             let pid = self.paf_slice()[id as usize] & PARENT_MASK;
             let mut s = String::with_capacity(128);

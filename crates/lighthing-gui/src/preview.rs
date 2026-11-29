@@ -50,21 +50,22 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetScrollInfo, IsWindowVisible, LoadCursorW, MoveWindow, PostMessageW,
-    RegisterClassExW, SendMessageW, SetCursor, SetWindowPos, ShowWindow, TrackPopupMenu,
-    CREATESTRUCTW, CS_DBLCLKS, GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, MF_GRAYED, MF_STRING,
-    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
-    SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SWP_NOACTIVATE,
-    SWP_NOCOPYBITS, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
+    GetClientRect, GetCursorPos, GetScrollInfo, IsWindowVisible, KillTimer, LoadCursorW,
+    MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetTimer, SetWindowPos,
+    ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, GWLP_USERDATA, HMENU, IDC_ARROW,
+    IDC_HAND, MF_GRAYED, MF_STRING, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
+    SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS,
+    SIF_RANGE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_COMMAND, WM_CREATE, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CHILD,
+    WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_CHILD,
     WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const IDC_IBEAM_ID: usize = 32513;
+const TIMER_VID_FLASH: usize = 1;
 
 use crate::config::AppConfig;
 use crate::i18n::I18n;
@@ -3266,6 +3267,9 @@ unsafe fn copy_video_frame_to_clipboard(st: &mut PaneState) -> bool {
     );
     if ok {
         v.copied_flash_until = Some(Instant::now() + Duration::from_millis(900));
+        if !st.hwnd.is_null() {
+            SetTimer(st.hwnd, TIMER_VID_FLASH, 950, None);
+        }
         InvalidateRect(st.hwnd, null(), 0);
     }
     ok
@@ -3520,27 +3524,49 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                     (false, false, true)
                 };
                 let tip_txt = match vbi {
-                    0 => "回到第 1 帧 / Restart (Home)",
-                    1 => "前一帧 / Previous Frame (← 或 ,)",
+                    0 => {
+                        if st.is_zh { "回到第 1 帧 (Home)" } else { "Restart from Frame 1 (Home)" }
+                    }
+                    1 => {
+                        if st.is_zh { "前一帧 (← / ,)" } else { "Previous Frame (← / ,)" }
+                    }
                     2 => {
                         if is_playing {
-                            "暂停 / Pause (Space)"
+                            if st.is_zh { "暂停 (Space)" } else { "Pause (Space)" }
+                        } else if st.is_zh {
+                            "播放 (Space)"
                         } else {
-                            "播放 / Play (Space)"
+                            "Play (Space)"
                         }
                     }
-                    3 => "后一帧 / Next Frame (→ 或 .)",
-                    4 => "切换播放倍速 (0.5× / 1× / 1.5× / 2×)",
+                    3 => {
+                        if st.is_zh { "后一帧 (→ / .)" } else { "Next Frame (→ / .)" }
+                    }
+                    4 => {
+                        if st.is_zh {
+                            "切换播放倍速 (0.5× / 1× / 1.5× / 2×)"
+                        } else {
+                            "Playback Speed (0.5× / 1× / 1.5× / 2×)"
+                        }
+                    }
                     5 => {
                         if !has_audio {
-                            "当前视频无音轨"
+                            if st.is_zh { "当前视频无音轨" } else { "No Audio Track" }
                         } else if is_muted {
-                            "开启声音 / Unmute (M)"
+                            if st.is_zh { "开启声音 (M)" } else { "Unmute (M)" }
+                        } else if st.is_zh {
+                            "静音 (M)"
                         } else {
-                            "静音 / Mute (M)"
+                            "Mute (M)"
                         }
                     }
-                    _ => "复制当前帧截图 / Copy Frame (Ctrl+C)",
+                    _ => {
+                        if st.is_zh {
+                            "复制当前帧截图 (Ctrl+C)"
+                        } else {
+                            "Copy Current Frame (Ctrl+C)"
+                        }
+                    }
                 };
                 show_pane_tip(
                     st,
@@ -3554,7 +3580,8 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 let tip = if let PreviewContent::Video(v) = &st.content {
                     let hns = scrub_x_to_hns(&st.vid_scrub_rc, pt.x, v.meta.duration_hns);
-                    Some(format!("跳转到 {}", format_timecode(hns, true)))
+                    let tc = format_timecode(hns, true);
+                    Some(if st.is_zh { format!("跳转到 {tc}") } else { format!("Seek to {tc}") })
                 } else {
                     None
                 };
@@ -3865,11 +3892,29 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_TIMER => {
+            if wparam == TIMER_VID_FLASH {
+                let _ = KillTimer(hwnd, TIMER_VID_FLASH);
+                if let PreviewContent::Video(v) = &mut st.content {
+                    v.copied_flash_until = None;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
         WM_KILLFOCUS_PANE => {
             hide_pane_tip(st);
+            if !st.vid_scrubbing && !is_cursor_inside_pane(hwnd) && st.vid_mouse_inside {
+                st.vid_mouse_inside = false;
+                st.vid_hot_btn = None;
+                st.vid_hot_scrub = false;
+                st.tracking_mouse = false;
+                InvalidateRect(hwnd, null(), 0);
+            }
             0
         }
         WM_NCDESTROY => {
+            let _ = KillTimer(hwnd, TIMER_VID_FLASH);
             st.video_ctrl.shutdown();
             release_back_buffer(st);
             if let Some(mut sh) = st.shell_host.take() {
@@ -4400,6 +4445,9 @@ impl PreviewPane {
     pub fn unload_and_clear(&mut self) {
         unsafe {
             let st = &mut *self.state_ptr;
+            if !st.hwnd.is_null() {
+                let _ = KillTimer(st.hwnd, TIMER_VID_FLASH);
+            }
             st.gen_slot.fetch_add(1, Ordering::AcqRel);
             st.video_ctrl.close();
             st.vid_scrubbing = false;
@@ -4446,6 +4494,20 @@ impl PreviewPane {
                     st.video_ctrl.set_playing(false);
                     InvalidateRect(st.hwnd, null(), 0);
                 }
+            }
+        }
+    }
+
+    pub fn on_main_deactivate(&mut self) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            hide_pane_tip(st);
+            if !st.vid_scrubbing && (st.vid_mouse_inside || st.vid_hot_btn.is_some() || st.vid_hot_scrub) {
+                st.vid_mouse_inside = false;
+                st.vid_hot_btn = None;
+                st.vid_hot_scrub = false;
+                st.tracking_mouse = false;
+                InvalidateRect(st.hwnd, null(), 0);
             }
         }
     }

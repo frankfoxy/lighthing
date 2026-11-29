@@ -294,10 +294,11 @@ impl LayeredCanvas {
                 return 0;
             }
             let p = scratch_ptr.add(((py as usize) * stride + (px as usize)) * 4);
-            (*p.add(2)).max(*p.add(1)).max(*p.add(0))
+            (((*p.add(2) as u32) * 77 + (*p.add(1) as u32) * 150 + (*p.add(0) as u32) * 29) >> 8)
+                as u8
         };
 
-        // Pass 1: 1px anti-aliased stroke/halo behind glyphs
+        // Pass 1: delicate 1px anti-aliased stroke/halo behind glyphs
         if outline_alpha > 0.002 {
             let (or, og, ob) = unpack_rgb(outline_color);
             for sy in 0..bh {
@@ -310,12 +311,13 @@ impl LayeredCanvas {
                     let orth = sample_cov(sx - 1, sy)
                         .max(sample_cov(sx + 1, sy))
                         .max(sample_cov(sx, sy - 1))
-                        .max(sample_cov(sx, sy + 1)) as f32;
+                        .max(sample_cov(sx, sy + 1)) as f32
+                        * 0.85;
                     let diag = sample_cov(sx - 1, sy - 1)
                         .max(sample_cov(sx + 1, sy - 1))
                         .max(sample_cov(sx - 1, sy + 1))
                         .max(sample_cov(sx + 1, sy + 1)) as f32
-                        * 0.65;
+                        * 0.50;
                     let halo = c0.max(orth).max(diag);
                     if halo > 1.0 {
                         let a = (halo / 255.0).powf(0.85) * outline_alpha;
@@ -335,7 +337,10 @@ impl LayeredCanvas {
             let row = self.scratch_px.add((sy as usize) * stride * 4);
             for sx in 0..bw {
                 let p = row.add((sx as usize) * 4);
-                let cov = (*p.add(2)).max(*p.add(1)).max(*p.add(0));
+                let cov = (((*p.add(2) as u32) * 77
+                    + (*p.add(1) as u32) * 150
+                    + (*p.add(0) as u32) * 29)
+                    >> 8) as u8;
                 if cov > 0 {
                     let a = (cov as f32 / 255.0).powf(0.82);
                     self.src_over_premul(rc.left + sx, dy, tr, tg, tb, a);
@@ -759,27 +764,27 @@ impl ShortcutOsd {
                     (true, OsdModifier::Alt) => (
                         rgb(10, 14, 22), 0.22f32, rgb(255, 255, 255), 0.28f32,
                         rgb(56, 189, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 24, 38), 0.34f32,
-                        rgb(4, 7, 12), 0.88f32,
+                        rgb(4, 7, 12), 0.78f32,
                     ),
                     (true, OsdModifier::AltShift) => (
                         rgb(12, 14, 24), 0.22f32, rgb(255, 255, 255), 0.28f32,
                         rgb(129, 140, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(20, 22, 44), 0.34f32,
-                        rgb(4, 7, 12), 0.88f32,
+                        rgb(4, 7, 12), 0.78f32,
                     ),
                     (true, OsdModifier::Ctrl) => (
                         rgb(10, 18, 20), 0.22f32, rgb(255, 255, 255), 0.28f32,
                         rgb(52, 211, 153), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 32, 28), 0.34f32,
-                        rgb(4, 7, 12), 0.88f32,
+                        rgb(4, 7, 12), 0.78f32,
                     ),
                     (true, OsdModifier::CtrlShift) => (
                         rgb(20, 16, 10), 0.22f32, rgb(255, 255, 255), 0.28f32,
                         rgb(251, 191, 36), rgb(248, 250, 252), rgb(226, 232, 240), rgb(34, 26, 12), 0.34f32,
-                        rgb(4, 7, 12), 0.88f32,
+                        rgb(4, 7, 12), 0.78f32,
                     ),
                     (false, _) => (
                         rgb(245, 248, 253), 0.28f32, rgb(15, 23, 42), 0.24f32,
                         rgb(37, 99, 235), rgb(15, 23, 42), rgb(51, 65, 85), rgb(255, 255, 255), 0.46f32,
-                        rgb(255, 255, 255), 0.92f32,
+                        rgb(255, 255, 255), 0.86f32,
                     ),
                 };
 
