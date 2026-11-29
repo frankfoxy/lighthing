@@ -512,7 +512,7 @@ impl Default for AppConfig {
             theme: ThemeMode::System,
             highlight_style: HighlightStyle::BoldSubtle,
             show_menu_bar: true,
-            show_filter_bar: true,
+            show_filter_bar: false,
             show_status_bar: true,
             show_quick_select_col: true,
             pinyin_search: true,

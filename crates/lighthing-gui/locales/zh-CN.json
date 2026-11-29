@@ -29,6 +29,10 @@
 
   "menu.view.menu_bar": "菜单栏(&M)",
   "menu.view.filter_bar": "筛选下拉框(&F)",
+  "menu.view.filter_pos": "筛选下拉框位置(&F)",
+  "menu.view.filter_pos.hidden": "隐藏（默认）(&H)",
+  "menu.view.filter_pos.left": "左侧(&L)",
+  "menu.view.filter_pos.right": "右侧(&R)",
   "menu.view.status_bar": "状态栏(&S)",
   "menu.view.quick_col": "快速选择键列(&Q)",
   "menu.view.preview_panel": "预览面板(&P)",
@@ -121,7 +125,7 @@
   "filter.executable": "可执行程序 (Exe)",
   "filter.image": "图片 (Image)",
   "filter.video": "视频 (Video)",
-  "filter.code_eda": "代码 / EDA",
+  "filter.code_eda": "代码 (Code)",
 
   "col.name": "名称",
   "col.key": "键",

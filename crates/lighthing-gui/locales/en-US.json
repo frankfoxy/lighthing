@@ -29,6 +29,10 @@
 
   "menu.view.menu_bar": "&Menu Bar",
   "menu.view.filter_bar": "&Filter Bar",
+  "menu.view.filter_pos": "&Filter Dropdown Position",
+  "menu.view.filter_pos.hidden": "&Hidden (Default)",
+  "menu.view.filter_pos.left": "&Left",
+  "menu.view.filter_pos.right": "&Right",
   "menu.view.status_bar": "&Status Bar",
   "menu.view.quick_col": "&Quick Select Column (Key)",
   "menu.view.preview_panel": "&Preview Panel",
@@ -121,7 +125,7 @@
   "filter.executable": "Executable",
   "filter.image": "Image",
   "filter.video": "Video",
-  "filter.code_eda": "Code / EDA",
+  "filter.code_eda": "Code",
 
   "col.name": "Name",
   "col.key": "Key",

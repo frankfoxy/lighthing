@@ -2645,7 +2645,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
             DrawTextW(hdc, wi.as_ptr(), (wi.len() - 1) as i32, &mut rf, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         PreviewContent::Video(v) => {
-            let ctrl_h = scale(64, dpi).min((body.bottom - body.top).max(0));
+            let ctrl_h = scale(68, dpi).min((body.bottom - body.top).max(0));
             let ctrl_top = (body.bottom - ctrl_h).max(body.top);
             let canvas_rc = RECT {
                 left: body.left + scale(8, dpi),
@@ -2750,18 +2750,18 @@ unsafe fn paint_pane(st: &mut PaneState) {
             DeleteObject(kn_br as _);
             DeleteObject(kn_pen as _);
 
-            // Row 2: 7 transport buttons centered
-            let row2_y = ctrl_top + scale(29, dpi);
-            let btn_h = scale(26, dpi);
-            let gap = scale(4, dpi);
+            // Row 2: 7 transport buttons centered with crisp enlarged AA vector icons
+            let row2_y = ctrl_top + scale(31, dpi);
+            let btn_h = scale(30, dpi);
+            let gap = scale(6, dpi);
             let widths = [
-                scale(28, dpi),
-                scale(30, dpi),
-                scale(38, dpi),
-                scale(30, dpi),
-                scale(38, dpi),
-                scale(30, dpi),
-                scale(28, dpi),
+                scale(34, dpi),
+                scale(34, dpi),
+                scale(42, dpi),
+                scale(34, dpi),
+                scale(40, dpi),
+                scale(36, dpi),
+                scale(36, dpi),
             ];
             let total_bw: i32 = widths.iter().sum::<i32>() + gap * 6;
             let mut bx = ((w - total_bw) / 2).max(pad);
@@ -2782,81 +2782,46 @@ unsafe fn paint_pane(st: &mut PaneState) {
                     continue;
                 }
                 let hot = st.vid_hot_btn == Some(i);
-                let bg = if i == 2 {
-                    if hot {
-                        rgb(59, 130, 246)
-                    } else if v.playing {
-                        if st.dark { rgb(29, 78, 216) } else { rgb(37, 99, 235) }
-                    } else if st.dark {
-                        rgb(38, 56, 86)
-                    } else {
-                        rgb(214, 228, 250)
-                    }
-                } else if i == 6 && copied_active {
-                    if st.dark { rgb(22, 101, 52) } else { rgb(187, 247, 208) }
-                } else if i == 5 && v.meta.has_audio && !v.muted {
-                    if hot {
-                        if st.dark { rgb(92, 62, 18) } else { rgb(253, 230, 138) }
-                    } else if st.dark {
-                        rgb(68, 46, 16)
-                    } else {
-                        rgb(254, 243, 199)
-                    }
-                } else if hot {
-                    if st.dark { rgb(56, 62, 74) } else { rgb(216, 224, 238) }
-                } else if st.dark {
-                    rgb(34, 37, 43)
-                } else {
-                    rgb(228, 232, 239)
-                };
-                let b_btn = CreateSolidBrush(bg);
-                FillRect(hdc, &r_b, b_btn);
-                DeleteObject(b_btn as _);
-
-                let (lbl, font_use, fg) = match i {
-                    0 => (String::from("⏮"), st.font_ui, if hot { fg_main } else { fg_muted }),
-                    1 => (String::from("◂|"), st.font_bold, fg_main),
-                    2 => (
-                        String::from(if v.playing { "⏸" } else { "▶" }),
-                        st.font_bold,
-                        if v.playing || hot {
-                            rgb(255, 255, 255)
-                        } else if st.dark {
-                            rgb(147, 197, 253)
+                let spd_txt = if i == 4 { Some(speed_label(v.speed)) } else { None };
+                let kind = match i {
+                    0 => crate::ui_draw::VideoBtnIcon::Restart,
+                    1 => crate::ui_draw::VideoBtnIcon::PrevFrame,
+                    2 => {
+                        if v.playing {
+                            crate::ui_draw::VideoBtnIcon::Pause
                         } else {
-                            rgb(29, 78, 216)
-                        },
-                    ),
-                    3 => (String::from("|▸"), st.font_bold, fg_main),
-                    4 => (speed_label(v.speed), st.font_micro, if hot { fg_main } else { fg_muted }),
-                    5 => (
-                        String::from(if !v.meta.has_audio || v.muted { "🔇" } else { "🔊" }),
-                        st.font_ui,
-                        if !v.meta.has_audio {
-                            if st.dark { rgb(75, 80, 90) } else { rgb(175, 182, 192) }
-                        } else if !v.muted {
-                            if st.dark { rgb(251, 191, 36) } else { rgb(180, 83, 9) }
+                            crate::ui_draw::VideoBtnIcon::Play
+                        }
+                    }
+                    3 => crate::ui_draw::VideoBtnIcon::NextFrame,
+                    4 => crate::ui_draw::VideoBtnIcon::Speed,
+                    5 => {
+                        if !v.meta.has_audio || v.muted {
+                            crate::ui_draw::VideoBtnIcon::Muted
                         } else {
-                            fg_muted
-                        },
-                    ),
-                    _ => (
-                        String::from(if copied_active { "✓" } else { "📷" }),
-                        st.font_ui,
+                            crate::ui_draw::VideoBtnIcon::Unmuted
+                        }
+                    }
+                    _ => {
                         if copied_active {
-                            if st.dark { rgb(134, 239, 172) } else { rgb(21, 128, 61) }
-                        } else if hot {
-                            fg_main
+                            crate::ui_draw::VideoBtnIcon::CopiedCheck
                         } else {
-                            fg_muted
-                        },
-                    ),
+                            crate::ui_draw::VideoBtnIcon::CopyFrame
+                        }
+                    }
                 };
-                SelectObject(hdc, font_use as _);
-                SetTextColor(hdc, fg);
-                let wl = wide(&lbl);
-                let mut r_lbl = r_b;
-                DrawTextW(hdc, wl.as_ptr(), (wl.len() - 1) as i32, &mut r_lbl, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                crate::ui_draw::draw_video_transport_button(
+                    hdc,
+                    &r_b,
+                    kind,
+                    spd_txt.as_deref(),
+                    st.dark,
+                    dpi,
+                    hot,
+                    i == 2 && v.playing,
+                    i == 5 && !v.meta.has_audio,
+                    st.font_bold,
+                );
             }
         }
         PreviewContent::Code {

@@ -394,9 +394,12 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
         EnterScrollAlign::Bottom => 2,
     };
     SendMessageW(st.hwnd_scroll, CB_SETCURSEL, sc_idx, 0);
-    let fpos_idx = match st.cfg.filter_position {
-        SidePos::Left => 0,
-        SidePos::Right => 1,
+    let fpos_idx = if !st.cfg.show_filter_bar {
+        0
+    } else if st.cfg.filter_position == SidePos::Left {
+        1
+    } else {
+        2
     };
     SendMessageW(st.hwnd_filter_pos, CB_SETCURSEL, fpos_idx, 0);
     let fs_idx = (st.cfg.ui_font_size - 10).clamp(0, 4) as usize;
@@ -472,9 +475,18 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         2 => EnterScrollAlign::Bottom,
         _ => EnterScrollAlign::Center,
     };
-    st.cfg.filter_position = match SendMessageW(st.hwnd_filter_pos, CB_GETCURSEL, 0, 0) {
-        1 => SidePos::Right,
-        _ => SidePos::Left,
+    match SendMessageW(st.hwnd_filter_pos, CB_GETCURSEL, 0, 0) {
+        1 => {
+            st.cfg.show_filter_bar = true;
+            st.cfg.filter_position = SidePos::Left;
+        }
+        2 => {
+            st.cfg.show_filter_bar = true;
+            st.cfg.filter_position = SidePos::Right;
+        }
+        _ => {
+            st.cfg.show_filter_bar = false;
+        }
     };
     let fs_sel = SendMessageW(st.hwnd_font_size, CB_GETCURSEL, 0, 0);
     if (0..=4).contains(&fs_sel) {
@@ -859,7 +871,7 @@ unsafe extern "system" fn options_wnd_proc(
         gy += row_h;
 
         make_lbl(px, gy + scale(3, dpi), lbl_w, scale(20, dpi), "Filter Bar Position:", 0, &mut ctrls);
-        st.hwnd_filter_pos = make_combo(ID_GEN_FILTER_POS, ctrl_x, gy, scale(220, dpi), &["Left (Default)", "Right"], 0, &mut ctrls);
+        st.hwnd_filter_pos = make_combo(ID_GEN_FILTER_POS, ctrl_x, gy, scale(220, dpi), &["Hidden (Default)", "Left", "Right"], 0, &mut ctrls);
         gy += row_h + scale(4, dpi);
 
         st.hwnd_startup = make_chk(ID_GEN_STARTUP, px, gy, pw, "Start Lighthing on Windows startup (minimized to tray)", 0, &mut ctrls);

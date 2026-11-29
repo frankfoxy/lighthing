@@ -359,6 +359,36 @@ impl Canvas {
         }
     }
 
+    fn stroke_circle_aa(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rad: f32,
+        stroke_w: f32,
+        color: u32,
+        alpha: f32,
+    ) {
+        let (r, g, b) = unpack_rgb(color);
+        let half_s = stroke_w * 0.5;
+        let pad = half_s.ceil() as i32 + 2;
+        let ix0 = ((cx - rad).floor() as i32 - pad).max(0);
+        let iy0 = ((cy - rad).floor() as i32 - pad).max(0);
+        let ix1 = ((cx + rad).ceil() as i32 + pad).min(self.w);
+        let iy1 = ((cy + rad).ceil() as i32 + pad).min(self.h);
+
+        for py in iy0..iy1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in ix0..ix1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
+                let cov = (half_s + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px(px, py, r, g, b, alpha * cov);
+                }
+            }
+        }
+    }
+
     fn fill_poly_aa(&mut self, pts: &[(f32, f32)], color: u32, alpha: f32) {
         if pts.len() < 3 {
             return;
@@ -1916,6 +1946,534 @@ pub fn draw_search_hist_button(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VideoBtnIcon {
+    Restart,
+    PrevFrame,
+    Play,
+    Pause,
+    NextFrame,
+    Speed,
+    Muted,
+    Unmuted,
+    CopyFrame,
+    CopiedCheck,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_video_transport_button(
+    hdc: HDC,
+    rc: &RECT,
+    kind: VideoBtnIcon,
+    label: Option<&str>,
+    dark: bool,
+    dpi: u32,
+    hot: bool,
+    active_accent: bool,
+    disabled: bool,
+    font: HFONT,
+) {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(mut cv) = (unsafe { Canvas::new(hdc, w, h) }) else {
+        return;
+    };
+
+    let (bg, border, fg) = match kind {
+        VideoBtnIcon::Play | VideoBtnIcon::Pause => {
+            if hot {
+                (rgb(59, 130, 246), rgb(96, 165, 250), rgb(255, 255, 255))
+            } else if active_accent {
+                (
+                    if dark { rgb(29, 78, 216) } else { rgb(37, 99, 235) },
+                    if dark { rgb(96, 165, 250) } else { rgb(29, 78, 216) },
+                    rgb(255, 255, 255),
+                )
+            } else if dark {
+                (rgb(36, 52, 82), rgb(59, 91, 148), rgb(191, 219, 254))
+            } else {
+                (rgb(219, 234, 254), rgb(147, 197, 253), rgb(29, 78, 216))
+            }
+        }
+        VideoBtnIcon::CopiedCheck => (
+            if dark { rgb(20, 83, 45) } else { rgb(187, 247, 208) },
+            if dark { rgb(74, 222, 128) } else { rgb(22, 163, 74) },
+            if dark { rgb(134, 239, 172) } else { rgb(21, 128, 61) },
+        ),
+        VideoBtnIcon::Unmuted => (
+            if hot {
+                if dark { rgb(92, 62, 18) } else { rgb(253, 230, 138) }
+            } else if dark {
+                rgb(68, 46, 16)
+            } else {
+                rgb(254, 243, 199)
+            },
+            if dark { rgb(245, 158, 11) } else { rgb(217, 119, 6) },
+            if dark { rgb(251, 191, 36) } else { rgb(180, 83, 9) },
+        ),
+        VideoBtnIcon::Muted if !disabled => (
+            if hot {
+                if dark { rgb(76, 40, 46) } else { rgb(254, 226, 226) }
+            } else if dark {
+                rgb(48, 32, 37)
+            } else {
+                rgb(245, 235, 236)
+            },
+            if hot {
+                if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) }
+            } else if dark {
+                rgb(127, 57, 65)
+            } else {
+                rgb(226, 182, 186)
+            },
+            if dark { rgb(229, 231, 235) } else { rgb(55, 65, 81) },
+        ),
+        _ => (
+            if hot {
+                if dark { rgb(54, 62, 76) } else { rgb(216, 225, 239) }
+            } else if dark {
+                rgb(36, 40, 48)
+            } else {
+                rgb(229, 233, 240)
+            },
+            if hot {
+                if dark { rgb(96, 112, 136) } else { rgb(148, 163, 184) }
+            } else if dark {
+                rgb(56, 62, 74)
+            } else {
+                rgb(203, 213, 225)
+            },
+            if disabled {
+                if dark { rgb(82, 88, 98) } else { rgb(160, 168, 180) }
+            } else if hot {
+                if dark { rgb(255, 255, 255) } else { rgb(15, 23, 42) }
+            } else if dark {
+                rgb(220, 226, 235)
+            } else {
+                rgb(51, 65, 85)
+            },
+        ),
+    };
+
+    let rad = scale(5, dpi).max(4) as f32;
+    cv.fill_round_rect_aa(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, rad, bg, 1.0);
+    cv.stroke_round_rect_aa(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, rad, 1.0, border, 1.0);
+
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let sc = (dpi as f32 / 96.0).max(1.0);
+    let u = (scale(7, dpi) as f32).min(h as f32 * 0.30);
+
+    match kind {
+        VideoBtnIcon::Restart => {
+            let bw = (2.3 * sc).max(2.0);
+            cv.fill_round_rect_aa(
+                cx - u * 0.95,
+                cy - u * 0.85,
+                cx - u * 0.95 + bw,
+                cy + u * 0.85,
+                0.8,
+                fg,
+                1.0,
+            );
+            let tri = [
+                (cx - u * 0.35, cy),
+                (cx + u * 0.95, cy - u * 0.85),
+                (cx + u * 0.95, cy + u * 0.85),
+            ];
+            cv.fill_poly_aa(&tri, fg, 1.0);
+        }
+        VideoBtnIcon::PrevFrame => {
+            let tri = [
+                (cx - u * 0.95, cy),
+                (cx + u * 0.35, cy - u * 0.85),
+                (cx + u * 0.35, cy + u * 0.85),
+            ];
+            cv.fill_poly_aa(&tri, fg, 1.0);
+            let bw = (2.3 * sc).max(2.0);
+            cv.fill_round_rect_aa(
+                cx + u * 0.58,
+                cy - u * 0.85,
+                cx + u * 0.58 + bw,
+                cy + u * 0.85,
+                0.8,
+                fg,
+                1.0,
+            );
+        }
+        VideoBtnIcon::Play => {
+            let tri = [
+                (cx - u * 0.62, cy - u * 0.92),
+                (cx + u * 0.92, cy),
+                (cx - u * 0.62, cy + u * 0.92),
+            ];
+            cv.fill_poly_aa(&tri, fg, 1.0);
+        }
+        VideoBtnIcon::Pause => {
+            let bw = (3.2 * sc).max(2.5);
+            let gap = (2.6 * sc).max(2.0);
+            cv.fill_round_rect_aa(
+                cx - gap * 0.5 - bw,
+                cy - u * 0.85,
+                cx - gap * 0.5,
+                cy + u * 0.85,
+                1.0,
+                fg,
+                1.0,
+            );
+            cv.fill_round_rect_aa(
+                cx + gap * 0.5,
+                cy - u * 0.85,
+                cx + gap * 0.5 + bw,
+                cy + u * 0.85,
+                1.0,
+                fg,
+                1.0,
+            );
+        }
+        VideoBtnIcon::NextFrame => {
+            let bw = (2.3 * sc).max(2.0);
+            cv.fill_round_rect_aa(
+                cx - u * 0.95,
+                cy - u * 0.85,
+                cx - u * 0.95 + bw,
+                cy + u * 0.85,
+                0.8,
+                fg,
+                1.0,
+            );
+            let tri = [
+                (cx - u * 0.35, cy - u * 0.85),
+                (cx + u * 0.95, cy),
+                (cx - u * 0.35, cy + u * 0.85),
+            ];
+            cv.fill_poly_aa(&tri, fg, 1.0);
+        }
+        VideoBtnIcon::Muted | VideoBtnIcon::Unmuted => {
+            // Left speaker silhouette
+            let sx0 = cx - u * 1.15;
+            let cone_r = cx - u * 0.05;
+            let speaker = [
+                (sx0, cy - u * 0.38),
+                (cx - u * 0.62, cy - u * 0.38),
+                (cone_r, cy - u * 0.92),
+                (cone_r, cy + u * 0.92),
+                (cx - u * 0.62, cy + u * 0.38),
+                (sx0, cy + u * 0.38),
+            ];
+            cv.fill_poly_aa(&speaker, fg, 1.0);
+            if matches!(kind, VideoBtnIcon::Muted) {
+                let x_col = if disabled {
+                    fg
+                } else if dark {
+                    rgb(248, 113, 113)
+                } else {
+                    rgb(220, 38, 38)
+                };
+                let sw = (2.0 * sc).max(1.8);
+                let xl = cx + u * 0.28;
+                let xr = cx + u * 1.08;
+                let yt = cy - u * 0.42;
+                let yb = cy + u * 0.42;
+                cv.stroke_line_aa(xl, yt, xr, yb, sw, x_col, 1.0);
+                cv.stroke_line_aa(xr, yt, xl, yb, sw, x_col, 1.0);
+            } else {
+                let sw = (1.7 * sc).max(1.5);
+                let w1 = [
+                    (cx + u * 0.28, cy - u * 0.42),
+                    (cx + u * 0.48, cy),
+                    (cx + u * 0.28, cy + u * 0.42),
+                ];
+                let w2 = [
+                    (cx + u * 0.68, cy - u * 0.72),
+                    (cx + u * 0.96, cy),
+                    (cx + u * 0.68, cy + u * 0.72),
+                ];
+                cv.stroke_polyline_aa(&w1, false, sw, fg, 1.0);
+                cv.stroke_polyline_aa(&w2, false, sw, fg, 1.0);
+            }
+        }
+        VideoBtnIcon::CopyFrame => {
+            let sw = (1.6 * sc).max(1.4);
+            let bx0 = cx - u * 1.08;
+            let bx1 = cx + u * 1.08;
+            let by0 = cy - u * 0.56;
+            let by1 = cy + u * 0.78;
+            cv.stroke_round_rect_aa(bx0, by0, bx1, by1, (2.2 * sc).max(2.0), sw, fg, 1.0);
+            // Viewfinder bump centered on top
+            let top_bump = [
+                (cx - u * 0.42, by0),
+                (cx - u * 0.24, cy - u * 0.88),
+                (cx + u * 0.24, cy - u * 0.88),
+                (cx + u * 0.42, by0),
+            ];
+            cv.fill_poly_aa(&top_bump, fg, 0.95);
+            let lens_col = if dark { rgb(96, 165, 250) } else { rgb(37, 99, 235) };
+            cv.stroke_circle_aa(cx, cy + u * 0.12, u * 0.42, sw, lens_col, 1.0);
+        }
+        VideoBtnIcon::CopiedCheck => {
+            let sw = (2.3 * sc).max(2.0);
+            let chk = [
+                (cx - u * 0.78, cy + u * 0.05),
+                (cx - u * 0.18, cy + u * 0.65),
+                (cx + u * 0.84, cy - u * 0.55),
+            ];
+            cv.stroke_polyline_aa(&chk, false, sw, fg, 1.0);
+        }
+        VideoBtnIcon::Speed => {
+            if let Some(txt) = label {
+                unsafe {
+                    SetBkMode(cv.mem_dc, TRANSPARENT as i32);
+                    let old_f = if !font.is_null() {
+                        SelectObject(cv.mem_dc, font as _)
+                    } else {
+                        null_mut()
+                    };
+                    SetTextColor(cv.mem_dc, fg);
+                    let wt = wide(txt);
+                    let mut tr = RECT { left: 0, top: 0, right: w, bottom: h };
+                    DrawTextW(
+                        cv.mem_dc,
+                        wt.as_ptr(),
+                        -1,
+                        &mut tr,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    if !old_f.is_null() {
+                        SelectObject(cv.mem_dc, old_f);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        cv.blit_to(hdc, rc.left, rc.top);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchTagKind {
+    Filter(usize),
+    MatchCase,
+    WholeWord,
+    MatchPath,
+    Regex,
+    Pinyin,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchTagItem {
+    pub kind: SearchTagKind,
+    pub label: String,
+}
+
+pub fn measure_search_tag_rects(
+    items: &[SearchTagItem],
+    total_h: i32,
+    dpi: u32,
+    font: HFONT,
+) -> (i32, Vec<RECT>) {
+    if items.is_empty() || total_h <= 0 {
+        return (0, Vec::new());
+    }
+    let gap = scale(4, dpi);
+    let pad_l = scale(4, dpi);
+    let pad_r = scale(4, dpi);
+    let icon_w = scale(13, dpi);
+    let x_glyph_w = scale(12, dpi);
+    let inner_pad = scale(6, dpi);
+    let mut rects = Vec::with_capacity(items.len());
+    let mut x = pad_l;
+
+    unsafe {
+        let screen = GetWindowDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let old_f = if !dc.is_null() && !font.is_null() {
+            SelectObject(dc, font as _)
+        } else {
+            null_mut()
+        };
+
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                x += gap;
+            }
+            let text_w = if !dc.is_null() {
+                let wt = wide(&item.label);
+                let mut tr = RECT { left: 0, top: 0, right: scale(200, dpi), bottom: total_h };
+                DrawTextW(dc, wt.as_ptr(), -1, &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                (tr.right - tr.left).max(scale(14, dpi))
+            } else {
+                scale(item.label.chars().count() as i32 * 7 + 8, dpi)
+            };
+            let has_icon = matches!(item.kind, SearchTagKind::Filter(_));
+            let pill_w = inner_pad
+                + if has_icon { icon_w + scale(3, dpi) } else { 0 }
+                + text_w
+                + scale(3, dpi)
+                + x_glyph_w
+                + scale(3, dpi);
+            let y0 = scale(1, dpi);
+            let y1 = (total_h - scale(1, dpi)).max(y0 + 8);
+            rects.push(RECT { left: x, top: y0, right: x + pill_w, bottom: y1 });
+            x += pill_w;
+        }
+
+        if !dc.is_null() {
+            if !old_f.is_null() {
+                SelectObject(dc, old_f);
+            }
+            DeleteDC(dc);
+        }
+        if !screen.is_null() {
+            ReleaseDC(null_mut(), screen);
+        }
+    }
+
+    (x + pad_r, rects)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_search_tag_strip(
+    hdc: HDC,
+    w: i32,
+    h: i32,
+    items: &[SearchTagItem],
+    rects: &[RECT],
+    hot_idx: Option<usize>,
+    dark: bool,
+    dpi: u32,
+    font: HFONT,
+    win_bg: u32,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(mut cv) = (unsafe { Canvas::new(hdc, w, h) }) else {
+        return;
+    };
+    cv.fill_solid(win_bg);
+
+    let sc = (dpi as f32 / 96.0).max(1.0);
+    let rad = (4.0 * sc).max(3.0);
+
+    for (i, item) in items.iter().enumerate() {
+        let Some(rc) = rects.get(i) else {
+            break;
+        };
+        if rc.right <= 0 || rc.left >= w {
+            continue;
+        }
+        let hot = hot_idx == Some(i);
+        let accent = match item.kind {
+            SearchTagKind::Filter(fidx) => filter_accent_color(fidx, dark),
+            SearchTagKind::MatchCase | SearchTagKind::WholeWord => {
+                if dark { rgb(96, 165, 250) } else { rgb(37, 99, 235) }
+            }
+            SearchTagKind::MatchPath => {
+                if dark { rgb(56, 189, 248) } else { rgb(2, 132, 199) }
+            }
+            SearchTagKind::Regex => {
+                if dark { rgb(192, 132, 252) } else { rgb(147, 51, 234) }
+            }
+            SearchTagKind::Pinyin => {
+                if dark { rgb(52, 211, 153) } else { rgb(5, 150, 105) }
+            }
+        };
+        let fill_alpha = if hot {
+            if dark { 0.28 } else { 0.20 }
+        } else if dark {
+            0.16
+        } else {
+            0.11
+        };
+        let border_alpha = if hot { 0.90 } else { 0.55 };
+
+        cv.fill_round_rect_aa(
+            rc.left as f32 + 0.5,
+            rc.top as f32 + 0.5,
+            rc.right as f32 - 0.5,
+            rc.bottom as f32 - 0.5,
+            rad,
+            accent,
+            fill_alpha,
+        );
+        cv.stroke_round_rect_aa(
+            rc.left as f32 + 0.5,
+            rc.top as f32 + 0.5,
+            rc.right as f32 - 0.5,
+            rc.bottom as f32 - 0.5,
+            rad,
+            1.0,
+            accent,
+            border_alpha,
+        );
+
+        let mut text_x = rc.left + scale(6, dpi);
+        if let SearchTagKind::Filter(fidx) = item.kind {
+            let isz = scale(11, dpi) as f32;
+            let ix0 = (rc.left + scale(5, dpi)) as f32;
+            let iy0 = (rc.top as f32 + rc.bottom as f32 - isz) * 0.5;
+            draw_filter_icon_aa(&mut cv, ix0, iy0, isz, fidx, accent);
+            text_x += scale(14, dpi);
+        }
+
+        // Subtle '×' dismiss cross on right edge of pill
+        let x_cx = (rc.right - scale(8, dpi)) as f32;
+        let x_cy = (rc.top + rc.bottom) as f32 * 0.5;
+        let xr = (2.6 * sc).max(2.3);
+        let x_col = if hot {
+            if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) }
+        } else {
+            accent
+        };
+        cv.stroke_line_aa(x_cx - xr, x_cy - xr, x_cx + xr, x_cy + xr, 1.3 * sc, x_col, 0.92);
+        cv.stroke_line_aa(x_cx + xr, x_cy - xr, x_cx - xr, x_cy + xr, 1.3 * sc, x_col, 0.92);
+
+        unsafe {
+            SetBkMode(cv.mem_dc, TRANSPARENT as i32);
+            let fg = if hot {
+                if dark { rgb(255, 255, 255) } else { rgb(15, 23, 42) }
+            } else if dark {
+                rgb(235, 240, 248)
+            } else {
+                rgb(30, 41, 59)
+            };
+            SetTextColor(cv.mem_dc, fg);
+            let old_f = if !font.is_null() {
+                SelectObject(cv.mem_dc, font as _)
+            } else {
+                null_mut()
+            };
+            let wt = wide(&item.label);
+            let mut tr = RECT {
+                left: text_x,
+                top: rc.top,
+                right: (rc.right - scale(14, dpi)).max(text_x),
+                bottom: rc.bottom,
+            };
+            DrawTextW(
+                cv.mem_dc,
+                wt.as_ptr(),
+                -1,
+                &mut tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            if !old_f.is_null() {
+                SelectObject(cv.mem_dc, old_f);
+            }
+        }
+    }
+
+    unsafe {
+        cv.blit_to(hdc, 0, 0);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StyledButtonKind {
     Primary,
     Danger,
@@ -2790,6 +3348,39 @@ fn draw_vector_icon(canvas: &mut Canvas, kind: CardIconKind, cx: f32, cy: f32, r
     }
 }
 
+unsafe fn measure_pill_badge(
+    canvas: &Canvas,
+    max_w: i32,
+    text: &str,
+    font: HFONT,
+    dpi: u32,
+) -> i32 {
+    let old_f = if !font.is_null() {
+        SelectObject(canvas.mem_dc, font as _)
+    } else {
+        null_mut()
+    };
+    let wtxt = wide(text);
+    let mut calc = RECT {
+        left: 0,
+        top: 0,
+        right: max_w.max(scale(40, dpi)),
+        bottom: scale(24, dpi),
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wtxt.as_ptr(),
+        -1,
+        &mut calc,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    if !old_f.is_null() {
+        SelectObject(canvas.mem_dc, old_f);
+    }
+    let pad_x = scale(8, dpi);
+    ((calc.right - calc.left) + pad_x * 2).min(max_w.max(scale(28, dpi)))
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_pill_badge(
     canvas: &mut Canvas,
@@ -3019,7 +3610,7 @@ pub fn measure_card_canvas_height(sections: &[CardSection], dpi: u32) -> i32 {
                     h += scale(58, dpi);
                 }
                 if !bars.is_empty() {
-                    h += (bars.len() as i32) * bar_row_h + scale(4, dpi);
+                    h += (bars.len() as i32) * bar_row_h + scale(10, dpi);
                 }
                 if !kv_rows.is_empty() {
                     h += scale(8, dpi) + (kv_rows.len() as i32) * row_h;
@@ -3122,7 +3713,7 @@ pub unsafe fn draw_card_canvas(
                     ch += scale(58, dpi);
                 }
                 if !bars.is_empty() {
-                    ch += (bars.len() as i32) * bar_row_h + scale(4, dpi);
+                    ch += (bars.len() as i32) * bar_row_h + scale(10, dpi);
                 }
                 if !kv_rows.is_empty() {
                     ch += scale(8, dpi) + (kv_rows.len() as i32) * row_h;
@@ -3282,7 +3873,7 @@ pub unsafe fn draw_card_canvas(
                 }
 
                 let lcol_w = scale(*label_col_w, dpi).min((inner_x1 - inner_x0) / 3);
-                let val_col_w = scale(128, dpi);
+                let val_col_w = scale(188, dpi).min((inner_x1 - inner_x0) / 2);
                 let track_x0 = inner_x0 + lcol_w + scale(10, dpi);
                 let track_x1 = (inner_x1 - val_col_w - scale(10, dpi)).max(track_x0 + scale(60, dpi));
 
@@ -3316,14 +3907,19 @@ pub unsafe fn draw_card_canvas(
 
                     let mut val_right = inner_x1;
                     if let Some(btxt) = &bar.badge {
-                        let bw = draw_pill_badge(&mut canvas, dark, &c, inner_x1 - scale(58, dpi), ry + scale(4, dpi), scale(17, dpi), scale(58, dpi), btxt, bar.tone, font_micro, dpi);
-                        val_right = inner_x1 - bw - scale(6, dpi);
+                        let max_bw = scale(104, dpi);
+                        let bw = measure_pill_badge(&canvas, max_bw, btxt, font_micro, dpi);
+                        let badge_x = inner_x1 - bw;
+                        let badge_h = scale(18, dpi);
+                        let badge_y = ry + (bar_row_h - badge_h) / 2;
+                        draw_pill_badge(&mut canvas, dark, &c, badge_x, badge_y, badge_h, bw, btxt, bar.tone, font_micro, dpi);
+                        val_right = badge_x - scale(8, dpi);
                     }
                     if !font_bold.is_null() {
                         SelectObject(canvas.mem_dc, font_bold as _);
                     }
                     SetTextColor(canvas.mem_dc, if bar.dimmed { c.fg_muted } else { c.fg_main });
-                    let mut rv = RECT { left: track_x1 + scale(6, dpi), top: ry, right: val_right, bottom: ry + bar_row_h };
+                    let mut rv = RECT { left: track_x1 + scale(8, dpi), top: ry, right: val_right, bottom: ry + bar_row_h };
                     DrawTextW(canvas.mem_dc, wide(&bar.value_text).as_ptr(), -1, &mut rv, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
                     ry += bar_row_h;
