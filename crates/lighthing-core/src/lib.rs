@@ -18,7 +18,7 @@ pub use overlay::{DeltaEntry, DeltaOverlay, DeltaSnapshot, SharedOverlay};
 pub use pinyin::{find_pinyin_byte_spans, matches_pinyin};
 pub use query::{
     matches_path_query, matches_path_query_lazy, CompiledPathMatcher, FutureMtimeMode,
-    SearchOptions, SortKey,
+    SearchOptions, SortKey, WholeMatchMode,
 };
 pub use wal::{IndexWal, WalStats};
 

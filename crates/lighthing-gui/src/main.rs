@@ -25,7 +25,8 @@ use std::thread;
 use lighthing_core::{
     trim_process_heap, CompiledExclude, CompiledPathMatcher, DeltaOverlay, DeltaSnapshot,
     FutureMtimeMode, HybridEngine, IndexBuilder, IndexWal, ProcessMem, SearchHit, SearchOptions,
-    SharedOverlay, SortKey, StorageMode, VirtualBacking, VirtualSearchResult, DELTA_BIT,
+    SharedOverlay, SortKey, StorageMode, VirtualBacking, VirtualSearchResult, WholeMatchMode,
+    DELTA_BIT,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
 use lighthing_ntfs::{
@@ -109,7 +110,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use config::{
     AppConfig, ContextMenuMode, EnterScrollAlign, FilterIndicatorStyle, HighlightStyle, OnTopMode,
-    StatusBarStyle, ThemeMode,
+    PreviewDock, SidePos, StatusBarStyle, ThemeMode,
 };
 use highlight::HighlightMatcher;
 use history::{RunHistory, RunRecord};
@@ -139,8 +140,8 @@ use tray::{
 };
 use ui_draw::{
     draw_filter_chip, draw_filter_combo_item, fix_dark_menu_bar_bottom_line,
-    handle_dark_menu_bar, paint_status_bar, status_bar_height, status_grip_width,
-    status_part_rects, StatusDrawContext, WM_UAHDRAWMENU, WM_UAHDRAWMENUITEM,
+    handle_dark_menu_bar, paint_preview_edge_bar, paint_status_bar, status_bar_height,
+    status_grip_width, status_part_rects, StatusDrawContext, WM_UAHDRAWMENU, WM_UAHDRAWMENUITEM,
 };
 
 const ID_EDIT: usize = 101;
@@ -178,6 +179,8 @@ const CMD_VIEW_QUICK_COL: usize = 2204;
 const CMD_VIEW_PREVIEW_PANEL: usize = 2205;
 const CMD_VIEW_PREVIEW_SHELL: usize = 2206;
 const CMD_VIEW_AUTO_FIT_PATH: usize = 2207;
+const CMD_VIEW_PREVIEW_FLIP_SIDE: usize = 2208;
+const CMD_VIEW_FILTER_LEFT: usize = 2209;
 const CMD_VIEW_THEME_SYSTEM: usize = 2210;
 const CMD_VIEW_THEME_DARK: usize = 2211;
 const CMD_VIEW_THEME_LIGHT: usize = 2212;
@@ -186,6 +189,7 @@ const CMD_VIEW_HL_AMBER: usize = 2221;
 const CMD_VIEW_ONTOP_NEVER: usize = 2230;
 const CMD_VIEW_ONTOP_ALWAYS: usize = 2231;
 const CMD_VIEW_ONTOP_SEARCH: usize = 2232;
+const CMD_VIEW_ONTOP_CYCLE: usize = 2233;
 const CMD_VIEW_SORT_NAME: usize = 2240;
 const CMD_VIEW_SORT_PATH: usize = 2241;
 const CMD_VIEW_SORT_SIZE: usize = 2242;
@@ -195,6 +199,7 @@ const CMD_VIEW_SORT_FOLDERS_FIRST: usize = 2245;
 const CMD_VIEW_SORT_FUTURE_END: usize = 2246;
 const CMD_VIEW_SORT_FUTURE_EXCLUDE: usize = 2247;
 const CMD_VIEW_SORT_FUTURE_NORMAL: usize = 2248;
+const CMD_VIEW_SORT_INVERT: usize = 2249;
 const CMD_VIEW_SB_UNDERLINE: usize = 2250;
 const CMD_VIEW_SB_BLUE: usize = 2251;
 const CMD_VIEW_SB_ORANGE: usize = 2252;
@@ -210,6 +215,9 @@ const CMD_SEARCH_PATH: usize = 2303;
 const CMD_SEARCH_REGEX: usize = 2304;
 const CMD_SEARCH_PINYIN: usize = 2305;
 const CMD_FOCUS_FILTER: usize = 2306;
+const CMD_SEARCH_WHOLE_NAME: usize = 2307;
+const CMD_SEARCH_WHOLE_CYCLE: usize = 2308;
+const CMD_SEARCH_RESET_ALL: usize = 2309;
 const CMD_SEARCH_FILTER_BASE: usize = 2310; // 2310..2319
 
 const CMD_INDEX_INFO: usize = 2401;
@@ -220,6 +228,7 @@ const CMD_INDEX_RESCAN_FOLDER: usize = 2405;
 const CMD_INDEX_COMPACT: usize = 2406;
 const CMD_INDEX_REBUILD_NTFS: usize = 2407;
 const CMD_INDEX_REBUILD_SCAN: usize = 2408;
+const CMD_INDEX_MODE_TOGGLE: usize = 2409;
 
 const CMD_TOOLS_RUN_HISTORY: usize = 2501;
 const CMD_TOOLS_IME_OFF: usize = 2502;
@@ -262,6 +271,10 @@ const VK_F2: u16 = 0x71;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
+const WM_PRINT: u32 = 0x0317;
+const WM_PRINTCLIENT: u32 = 0x0318;
+const IDC_SIZENS: *const u16 = 32645 as *const u16;
+const TTF_IDISHWND: u32 = 0x0001;
 const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
 
 const CBS_OWNERDRAWFIXED: u32 = 0x0010;
@@ -523,10 +536,9 @@ struct GuiState {
     sort: SortKey,
     ascending: bool,
     filter_idx: usize,
-    prev_non_folder_filter: usize,
     last_active_filter: usize,
     match_case: bool,
-    whole_word: bool,
+    whole_mode: WholeMatchMode,
     match_path: bool,
     regex: bool,
     pinyin: bool,
@@ -567,11 +579,18 @@ struct GuiState {
     tray: Option<TrayHandle>,
     icons: Option<IconCache>,
     hwnd_splitter: HWND,
+    hwnd_splitter_tip: HWND,
     preview: Option<preview::PreviewPane>,
-    pre_preview_window_width: Option<i32>,
+    pre_preview_window_rect: Option<(i32, i32, i32, i32)>,
+    splitter_hot: bool,
+    splitter_tracking_mouse: bool,
     splitter_dragging: bool,
+    splitter_moved: bool,
     splitter_drag_start_x: i32,
+    splitter_drag_start_y: i32,
     splitter_drag_start_w: i32,
+    splitter_drag_start_h: i32,
+    list_paint_depth: u32,
     snap: VirtualSnapshot,
 }
 
@@ -626,6 +645,9 @@ impl GuiState {
         apply_combobox_theme(self.hwnd_filter, self.dark);
         if !self.hwnd_status_tip.is_null() {
             apply_control_theme(self.hwnd_status_tip, self.dark);
+        }
+        if !self.hwnd_splitter_tip.is_null() {
+            apply_control_theme(self.hwnd_splitter_tip, self.dark);
         }
         update_status_bar_icon(self);
         unsafe {
@@ -1373,7 +1395,7 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
     st.matcher = HighlightMatcher::from_query(
         &raw,
         st.match_case,
-        st.whole_word,
+        st.whole_mode,
         st.match_path,
         st.regex,
         st.pinyin,
@@ -1392,7 +1414,8 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         },
         now_unix_sec: None,
         match_case: st.match_case,
-        whole_word: st.whole_word,
+        whole_word: st.whole_mode == WholeMatchMode::Word,
+        whole_name: st.whole_mode == WholeMatchMode::FullName,
         match_path: st.match_path,
         regex: st.regex,
         pinyin: st.pinyin,
@@ -1666,9 +1689,14 @@ fn update_status_bar(st: &mut GuiState) {
 
     let sc = &st.cfg.shortcuts;
     let f_name = st.i18n.filter_name(st.filter_idx);
+    let whole_tip_key = match st.whole_mode {
+        WholeMatchMode::Off => "status.tip.whole_off",
+        WholeMatchMode::Word => "status.tip.whole_word",
+        WholeMatchMode::FullName => "status.tip.whole_name",
+    };
     let tips = [
         st.i18n.tf("status.tip.case", &[("key", &sc.toggle_match_case)]),
-        st.i18n.tf("status.tip.whole", &[("key", &sc.toggle_whole_word)]),
+        st.i18n.tf(whole_tip_key, &[("key", &sc.toggle_whole_word)]),
         st.i18n.tf("status.tip.path", &[("key", &sc.toggle_match_path)]),
         st.i18n.tf("status.tip.regex", &[("key", &sc.toggle_regex)]),
         st.i18n.tf("status.tip.pinyin", &[("key", &sc.toggle_pinyin)]),
@@ -1700,7 +1728,7 @@ fn update_status_bar(st: &mut GuiState) {
         st.mode as u8,
         st.filter_idx,
         u8::from(st.match_case),
-        u8::from(st.whole_word),
+        st.whole_mode as u8,
         u8::from(st.match_path),
         u8::from(st.regex),
         u8::from(st.pinyin),
@@ -1787,24 +1815,48 @@ fn layout_children(st: &GuiState) {
             0
         };
 
-        let reserved_right = if filter_w > 0 && chip_w > 0 {
-            filter_w + chip_w + pad * 4
-        } else if filter_w > 0 {
-            filter_w + pad * 3
+        let edit_x = if !st.cfg.show_filter_bar {
+            ShowWindow(st.hwnd_filter, SW_HIDE);
+            if !st.hwnd_chip.is_null() {
+                ShowWindow(st.hwnd_chip, SW_HIDE);
+            }
+            pad
+        } else if st.cfg.filter_position == SidePos::Left {
+            ShowWindow(st.hwnd_filter, SW_SHOW);
+            MoveWindow(st.hwnd_filter, pad, pad, filter_w, scale(260, dpi), 1);
+            if show_chip {
+                ShowWindow(st.hwnd_chip, SW_SHOW);
+                MoveWindow(st.hwnd_chip, pad * 2 + filter_w, pad, chip_w, top_h, 1);
+                pad * 3 + filter_w + chip_w
+            } else {
+                if !st.hwnd_chip.is_null() {
+                    ShowWindow(st.hwnd_chip, SW_HIDE);
+                }
+                pad * 2 + filter_w
+            }
         } else {
-            pad * 2
+            pad
         };
-        let edit_w = (w - reserved_right).max(scale(140, dpi));
 
-        MoveWindow(st.hwnd_edit, pad, pad, edit_w, top_h, 1);
-        if show_chip {
-            ShowWindow(st.hwnd_chip, SW_SHOW);
-            MoveWindow(st.hwnd_chip, pad * 2 + edit_w, pad, chip_w, top_h, 1);
-        } else if !st.hwnd_chip.is_null() {
-            ShowWindow(st.hwnd_chip, SW_HIDE);
-        }
+        let reserved_other = if !st.cfg.show_filter_bar {
+            pad * 2
+        } else if st.cfg.filter_position == SidePos::Left {
+            edit_x + pad
+        } else if show_chip {
+            filter_w + chip_w + pad * 4
+        } else {
+            filter_w + pad * 3
+        };
+        let edit_w = (w - reserved_other).max(scale(140, dpi));
 
-        if st.cfg.show_filter_bar {
+        MoveWindow(st.hwnd_edit, edit_x, pad, edit_w, top_h, 1);
+        if st.cfg.show_filter_bar && st.cfg.filter_position == SidePos::Right {
+            if show_chip {
+                ShowWindow(st.hwnd_chip, SW_SHOW);
+                MoveWindow(st.hwnd_chip, pad * 2 + edit_w, pad, chip_w, top_h, 1);
+            } else if !st.hwnd_chip.is_null() {
+                ShowWindow(st.hwnd_chip, SW_HIDE);
+            }
             ShowWindow(st.hwnd_filter, SW_SHOW);
             let fx = if show_chip {
                 pad * 3 + edit_w + chip_w
@@ -1812,35 +1864,94 @@ fn layout_children(st: &GuiState) {
                 pad * 2 + edit_w
             };
             MoveWindow(st.hwnd_filter, fx, pad, filter_w, scale(260, dpi), 1);
-        } else {
-            ShowWindow(st.hwnd_filter, SW_HIDE);
         }
 
         let list_y = top_h + pad * 2;
         let list_h = (h - list_y - status_h).max(scale(60, dpi));
-        let show_preview = st.cfg.show_preview_panel && st.preview.is_some();
-        if show_preview {
-            let splitter_w = scale(5, dpi);
-            let max_preview = (w - scale(300, dpi) - splitter_w).max(scale(200, dpi));
-            let preview_w = scale(st.cfg.preview_panel_width, dpi).clamp(scale(200, dpi), max_preview);
-            let list_w = (w - preview_w - splitter_w).max(scale(240, dpi));
-            MoveWindow(st.hwnd_list, 0, list_y, list_w, list_h, 1);
-            if !st.hwnd_splitter.is_null() {
-                ShowWindow(st.hwnd_splitter, SW_SHOW);
-                MoveWindow(st.hwnd_splitter, list_w, list_y, splitter_w, list_h, 1);
-            }
-            if let Some(p) = &st.preview {
-                p.set_visible(true);
-                p.resize(list_w + splitter_w, list_y, preview_w, list_h);
-            }
+        let strip = if st.hwnd_splitter.is_null() {
+            0
         } else {
-            if !st.hwnd_splitter.is_null() {
-                ShowWindow(st.hwnd_splitter, SW_HIDE);
+            scale(10, dpi)
+        };
+        let show_preview = st.cfg.show_preview_panel && st.preview.is_some();
+        if !st.hwnd_splitter.is_null() {
+            ShowWindow(st.hwnd_splitter, SW_SHOW);
+        }
+        match (st.cfg.preview_side, show_preview) {
+            (PreviewDock::Left, true) => {
+                let max_preview = (w - scale(260, dpi) - strip).max(scale(200, dpi));
+                let preview_w =
+                    scale(st.cfg.preview_panel_width, dpi).clamp(scale(200, dpi), max_preview);
+                let list_w = (w - preview_w - strip).max(scale(200, dpi));
+                if let Some(p) = &st.preview {
+                    p.set_visible(true);
+                    p.resize(0, list_y, preview_w, list_h);
+                }
+                if !st.hwnd_splitter.is_null() {
+                    MoveWindow(st.hwnd_splitter, preview_w, list_y, strip, list_h, 1);
+                }
+                MoveWindow(st.hwnd_list, preview_w + strip, list_y, list_w, list_h, 1);
             }
-            if let Some(p) = &st.preview {
-                p.set_visible(false);
+            (PreviewDock::Left, false) => {
+                if let Some(p) = &st.preview {
+                    p.set_visible(false);
+                }
+                if !st.hwnd_splitter.is_null() {
+                    MoveWindow(st.hwnd_splitter, 0, list_y, strip, list_h, 1);
+                }
+                MoveWindow(st.hwnd_list, strip, list_y, (w - strip).max(scale(200, dpi)), list_h, 1);
             }
-            MoveWindow(st.hwnd_list, 0, list_y, w, list_h, 1);
+            (PreviewDock::Right, true) => {
+                let max_preview = (w - scale(260, dpi) - strip).max(scale(200, dpi));
+                let preview_w =
+                    scale(st.cfg.preview_panel_width, dpi).clamp(scale(200, dpi), max_preview);
+                let list_w = (w - preview_w - strip).max(scale(200, dpi));
+                MoveWindow(st.hwnd_list, 0, list_y, list_w, list_h, 1);
+                if !st.hwnd_splitter.is_null() {
+                    MoveWindow(st.hwnd_splitter, list_w, list_y, strip, list_h, 1);
+                }
+                if let Some(p) = &st.preview {
+                    p.set_visible(true);
+                    p.resize(list_w + strip, list_y, preview_w, list_h);
+                }
+            }
+            (PreviewDock::Right, false) => {
+                if let Some(p) = &st.preview {
+                    p.set_visible(false);
+                }
+                let list_w = (w - strip).max(scale(200, dpi));
+                MoveWindow(st.hwnd_list, 0, list_y, list_w, list_h, 1);
+                if !st.hwnd_splitter.is_null() {
+                    MoveWindow(st.hwnd_splitter, list_w, list_y, strip, list_h, 1);
+                }
+            }
+            (PreviewDock::Bottom, true) => {
+                let max_prev_h = (list_h - scale(100, dpi) - strip).max(scale(140, dpi));
+                let preview_h =
+                    scale(st.cfg.preview_panel_height, dpi).clamp(scale(140, dpi), max_prev_h);
+                let top_list_h = (list_h - preview_h - strip).max(scale(80, dpi));
+                MoveWindow(st.hwnd_list, 0, list_y, w, top_list_h, 1);
+                if !st.hwnd_splitter.is_null() {
+                    MoveWindow(st.hwnd_splitter, 0, list_y + top_list_h, w, strip, 1);
+                }
+                if let Some(p) = &st.preview {
+                    p.set_visible(true);
+                    p.resize(0, list_y + top_list_h + strip, w, preview_h);
+                }
+            }
+            (PreviewDock::Bottom, false) => {
+                if let Some(p) = &st.preview {
+                    p.set_visible(false);
+                }
+                let top_list_h = (list_h - strip).max(scale(60, dpi));
+                MoveWindow(st.hwnd_list, 0, list_y, w, top_list_h, 1);
+                if !st.hwnd_splitter.is_null() {
+                    MoveWindow(st.hwnd_splitter, 0, list_y + top_list_h, w, strip, 1);
+                }
+            }
+        }
+        if !st.hwnd_splitter.is_null() {
+            InvalidateRect(st.hwnd_splitter, null(), 0);
         }
         auto_fit_path_column(st);
 
@@ -1973,36 +2084,81 @@ fn set_preview_panel_visible(st: &mut GuiState, show: bool) {
                 mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
                 let has_mi = GetMonitorInfoW(mon, &mut mi) != 0;
                 if show {
-                    st.pre_preview_window_width = Some(cur_w);
-                    let add_w = scale(st.cfg.preview_panel_width, dpi) + scale(5, dpi);
-                    let mut target_w = cur_w + add_w;
-                    if has_mi {
-                        let max_right_w = (mi.rcWork.right - wr.left).max(cur_w);
-                        target_w = target_w.min(max_right_w);
+                    st.pre_preview_window_rect = Some((wr.left, wr.top, cur_w, cur_h));
+                    match st.cfg.preview_side {
+                        PreviewDock::Left => {
+                            let add_w = scale(st.cfg.preview_panel_width, dpi);
+                            let new_x = if has_mi {
+                                (wr.left - add_w).max(mi.rcWork.left)
+                            } else {
+                                wr.left - add_w
+                            };
+                            let mut target_w = cur_w + add_w;
+                            if has_mi {
+                                target_w = target_w.min((mi.rcWork.right - new_x).max(cur_w));
+                            }
+                            SetWindowPos(
+                                st.hwnd_main,
+                                null_mut(),
+                                new_x,
+                                wr.top,
+                                target_w,
+                                cur_h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                        PreviewDock::Right => {
+                            let add_w = scale(st.cfg.preview_panel_width, dpi);
+                            let mut target_w = cur_w + add_w;
+                            if has_mi {
+                                let max_right_w = (mi.rcWork.right - wr.left).max(cur_w);
+                                target_w = target_w.min(max_right_w);
+                            }
+                            SetWindowPos(
+                                st.hwnd_main,
+                                null_mut(),
+                                0,
+                                0,
+                                target_w,
+                                cur_h,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                        PreviewDock::Bottom => {
+                            let add_h = scale(st.cfg.preview_panel_height, dpi);
+                            let mut new_y = wr.top;
+                            let mut target_h = cur_h + add_h;
+                            if has_mi {
+                                if wr.top + target_h > mi.rcWork.bottom {
+                                    new_y = (mi.rcWork.bottom - target_h).max(mi.rcWork.top);
+                                }
+                                target_h = target_h.min((mi.rcWork.bottom - new_y).max(cur_h));
+                            }
+                            SetWindowPos(
+                                st.hwnd_main,
+                                null_mut(),
+                                wr.left,
+                                new_y,
+                                cur_w,
+                                target_h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
                     }
+                } else if let Some((ox, oy, ow, oh)) = st.pre_preview_window_rect.take() {
                     SetWindowPos(
                         st.hwnd_main,
                         null_mut(),
-                        0,
-                        0,
-                        target_w,
-                        cur_h,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                } else if let Some(orig_w) = st.pre_preview_window_width.take() {
-                    SetWindowPos(
-                        st.hwnd_main,
-                        null_mut(),
-                        0,
-                        0,
-                        orig_w.max(scale(420, dpi)),
-                        cur_h,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        ox,
+                        oy,
+                        ow.max(scale(420, dpi)),
+                        oh.max(scale(260, dpi)),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
             }
         } else if !show {
-            st.pre_preview_window_width = None;
+            st.pre_preview_window_rect = None;
         }
     }
 
@@ -2058,7 +2214,7 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         AppendMenuW(m_edit, MF_STRING, CMD_FILE_TERMINAL, wide(&menu_label(t("menu.edit.open_terminal"), &sc.open_terminal)).as_ptr());
         AppendMenuW(m_edit, MF_STRING, CMD_FILE_PROPS, wide(&menu_label(t("menu.edit.properties"), &sc.properties)).as_ptr());
         AppendMenuW(m_edit, MF_STRING, CMD_EDIT_RENAME, wide(t("menu.edit.rename")).as_ptr());
-        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_DELETE_WSL, wide(t("ctx.delete_wsl")).as_ptr());
+        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_DELETE_WSL, wide(&menu_label(t("ctx.delete_wsl"), &sc.delete_by_wsl)).as_ptr());
         AppendMenuW(m_edit, MF_SEPARATOR, 0, null());
         AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_FILE, wide(&menu_label(t("menu.edit.copy_file"), &sc.copy_file)).as_ptr());
         AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_PATH, wide(&menu_label(t("menu.edit.copy_path"), &sc.copy_path)).as_ptr());
@@ -2069,12 +2225,14 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         AppendMenuW(menu, MF_POPUP, m_edit as usize, wide(t("menu.edit")).as_ptr());
 
         let m_view = CreatePopupMenu();
-        AppendMenuW(m_view, MF_STRING, CMD_VIEW_MENU_BAR, wide(t("menu.view.menu_bar")).as_ptr());
+        AppendMenuW(m_view, MF_STRING, CMD_VIEW_MENU_BAR, wide(&menu_label(t("menu.view.menu_bar"), &sc.toggle_menu_bar)).as_ptr());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_FILTER_BAR, wide(t("menu.view.filter_bar")).as_ptr());
+        AppendMenuW(m_view, MF_STRING, CMD_VIEW_FILTER_LEFT, wide(t("menu.view.filter_left")).as_ptr());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_STATUS_BAR, wide(t("menu.view.status_bar")).as_ptr());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_QUICK_COL, wide(t("menu.view.quick_col")).as_ptr());
         AppendMenuW(m_view, MF_SEPARATOR, 0, null());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_PREVIEW_PANEL, wide(&menu_label(t("menu.view.preview_panel"), &sc.toggle_preview)).as_ptr());
+        AppendMenuW(m_view, MF_STRING, CMD_VIEW_PREVIEW_FLIP_SIDE, wide(&menu_label(t("menu.view.preview_cycle_dock"), &sc.flip_preview_side)).as_ptr());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_PREVIEW_SHELL, wide(t("menu.view.preview_shell")).as_ptr());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_AUTO_FIT_PATH, wide(t("menu.view.auto_fit_path")).as_ptr());
         AppendMenuW(m_view, MF_SEPARATOR, 0, null());
@@ -2084,7 +2242,7 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_SIZE, wide(&menu_label(t("menu.view.sort.size"), &sc.sort_size)).as_ptr());
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_MOD, wide(&menu_label(t("menu.view.sort.modified"), &sc.sort_modified)).as_ptr());
         AppendMenuW(m_sort, MF_SEPARATOR, 0, null());
-        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_FOLDERS_FIRST, wide(t("menu.view.sort.folders_first")).as_ptr());
+        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_FOLDERS_FIRST, wide(&menu_label(t("menu.view.sort.folders_first"), &sc.toggle_folders_first)).as_ptr());
         AppendMenuW(m_sort, MF_SEPARATOR, 0, null());
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_FUTURE_END, wide(t("menu.view.sort.future_end")).as_ptr());
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_FUTURE_EXCLUDE, wide(t("menu.view.sort.future_exclude")).as_ptr());
@@ -2124,6 +2282,7 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         let m_search = CreatePopupMenu();
         AppendMenuW(m_search, MF_STRING, CMD_SEARCH_CASE, wide(&menu_label(t("menu.search.case"), &sc.toggle_match_case)).as_ptr());
         AppendMenuW(m_search, MF_STRING, CMD_SEARCH_WHOLE, wide(&menu_label(t("menu.search.whole"), &sc.toggle_whole_word)).as_ptr());
+        AppendMenuW(m_search, MF_STRING, CMD_SEARCH_WHOLE_NAME, wide(t("menu.search.whole_name")).as_ptr());
         AppendMenuW(m_search, MF_STRING, CMD_SEARCH_PATH, wide(&menu_label(t("menu.search.path"), &sc.toggle_match_path)).as_ptr());
         AppendMenuW(m_search, MF_STRING, CMD_SEARCH_REGEX, wide(&menu_label(t("menu.search.regex"), &sc.toggle_regex)).as_ptr());
         AppendMenuW(m_search, MF_STRING, CMD_SEARCH_PINYIN, wide(&menu_label(t("menu.search.pinyin"), &sc.toggle_pinyin)).as_ptr());
@@ -2154,7 +2313,7 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         } else {
             t("menu.index.pause_sync")
         };
-        AppendMenuW(m_index, MF_STRING, CMD_INDEX_PAUSE_SYNC, wide(pause_lbl).as_ptr());
+        AppendMenuW(m_index, MF_STRING, CMD_INDEX_PAUSE_SYNC, wide(&menu_label(pause_lbl, &sc.toggle_pause_sync)).as_ptr());
         AppendMenuW(m_index, MF_STRING, CMD_INDEX_RESCAN_FOLDER, wide(t("menu.index.rescan_folder")).as_ptr());
         AppendMenuW(m_index, MF_STRING, CMD_INDEX_COMPACT, wide(t("menu.index.compact")).as_ptr());
         AppendMenuW(m_index, MF_SEPARATOR, 0, null());
@@ -2278,6 +2437,7 @@ fn sync_menu_checks(st: &GuiState) {
         let m = st.hmenu_main;
         CheckMenuItem(m, CMD_VIEW_MENU_BAR as u32, MF_BYCOMMAND | check_flag(st.cfg.show_menu_bar));
         CheckMenuItem(m, CMD_VIEW_FILTER_BAR as u32, MF_BYCOMMAND | check_flag(st.cfg.show_filter_bar));
+        CheckMenuItem(m, CMD_VIEW_FILTER_LEFT as u32, MF_BYCOMMAND | check_flag(st.cfg.filter_position == SidePos::Left));
         CheckMenuItem(m, CMD_VIEW_STATUS_BAR as u32, MF_BYCOMMAND | check_flag(st.cfg.show_status_bar));
         CheckMenuItem(m, CMD_VIEW_QUICK_COL as u32, MF_BYCOMMAND | check_flag(st.cfg.show_quick_select_col));
         CheckMenuItem(m, CMD_VIEW_PREVIEW_PANEL as u32, MF_BYCOMMAND | check_flag(st.cfg.show_preview_panel));
@@ -2349,7 +2509,8 @@ fn sync_menu_checks(st: &GuiState) {
         );
 
         CheckMenuItem(m, CMD_SEARCH_CASE as u32, MF_BYCOMMAND | check_flag(st.match_case));
-        CheckMenuItem(m, CMD_SEARCH_WHOLE as u32, MF_BYCOMMAND | check_flag(st.whole_word));
+        CheckMenuItem(m, CMD_SEARCH_WHOLE as u32, MF_BYCOMMAND | check_flag(st.whole_mode == WholeMatchMode::Word));
+        CheckMenuItem(m, CMD_SEARCH_WHOLE_NAME as u32, MF_BYCOMMAND | check_flag(st.whole_mode == WholeMatchMode::FullName));
         CheckMenuItem(m, CMD_SEARCH_PATH as u32, MF_BYCOMMAND | check_flag(st.match_path));
         CheckMenuItem(m, CMD_SEARCH_REGEX as u32, MF_BYCOMMAND | check_flag(st.regex));
         CheckMenuItem(m, CMD_SEARCH_PINYIN as u32, MF_BYCOMMAND | check_flag(st.pinyin));
@@ -3152,11 +3313,17 @@ fn next_status_bar_filter(current: usize) -> usize {
     }
 }
 
+fn next_alt_f_filter(current: usize) -> usize {
+    match current {
+        0 => 1, // All -> Folder
+        1 => 2, // Folder -> File
+        2 => 0, // File -> All
+        _ => 1, // Specialized filter -> Folder
+    }
+}
+
 fn set_filter_index(st: &mut GuiState, idx: usize) {
     let clamped = idx.min(FILTERS.len() - 1);
-    if clamped != 1 {
-        st.prev_non_folder_filter = clamped;
-    }
     if clamped != 0 {
         st.last_active_filter = clamped;
     }
@@ -3636,7 +3803,7 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         CMD_VIEW_QUICK_COL => {
             st.cfg.show_quick_select_col = !st.cfg.show_quick_select_col;
             let dpi = window_dpi(st.hwnd_main);
-            let w = if st.cfg.show_quick_select_col { scale(24, dpi) } else { 0 };
+            let w = if st.cfg.show_quick_select_col { scale(28, dpi) } else { 0 };
             unsafe {
                 SendMessageW(st.hwnd_list, LVM_SETCOLUMNWIDTH, 1, w as LPARAM);
             }
@@ -3646,6 +3813,59 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         }
         CMD_VIEW_PREVIEW_PANEL => {
             set_preview_panel_visible(st, !st.cfg.show_preview_panel);
+        }
+        CMD_VIEW_PREVIEW_FLIP_SIDE => {
+            st.cfg.preview_side = st.cfg.preview_side.next();
+            st.save_config();
+            if st.cfg.show_preview_panel {
+                unsafe {
+                    if IsZoomed(st.hwnd_main) == 0 && IsWindowVisible(st.hwnd_main) != 0 {
+                        if let Some((ox, oy, ow, oh)) = st.pre_preview_window_rect {
+                            let dpi = window_dpi(st.hwnd_main);
+                            let mon = MonitorFromWindow(st.hwnd_main, MONITOR_DEFAULTTONEAREST);
+                            let mut mi: MONITORINFO = std::mem::zeroed();
+                            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                            let has_mi = GetMonitorInfoW(mon, &mut mi) != 0;
+                            match st.cfg.preview_side {
+                                PreviewDock::Left => {
+                                    let add_w = scale(st.cfg.preview_panel_width, dpi);
+                                    let nx = if has_mi { (ox - add_w).max(mi.rcWork.left) } else { ox - add_w };
+                                    let tw = if has_mi { (ow + add_w).min((mi.rcWork.right - nx).max(ow)) } else { ow + add_w };
+                                    SetWindowPos(st.hwnd_main, null_mut(), nx, oy, tw, oh, SWP_NOZORDER | SWP_NOACTIVATE);
+                                }
+                                PreviewDock::Right => {
+                                    let add_w = scale(st.cfg.preview_panel_width, dpi);
+                                    let tw = if has_mi { (ow + add_w).min((mi.rcWork.right - ox).max(ow)) } else { ow + add_w };
+                                    SetWindowPos(st.hwnd_main, null_mut(), ox, oy, tw, oh, SWP_NOZORDER | SWP_NOACTIVATE);
+                                }
+                                PreviewDock::Bottom => {
+                                    let add_h = scale(st.cfg.preview_panel_height, dpi);
+                                    let mut ny = oy;
+                                    let mut th = oh + add_h;
+                                    if has_mi {
+                                        if ny + th > mi.rcWork.bottom {
+                                            ny = (mi.rcWork.bottom - th).max(mi.rcWork.top);
+                                        }
+                                        th = th.min((mi.rcWork.bottom - ny).max(oh));
+                                    }
+                                    SetWindowPos(st.hwnd_main, null_mut(), ox, ny, ow, th, SWP_NOZORDER | SWP_NOACTIVATE);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            layout_children(st);
+            sync_menu_checks(st);
+        }
+        CMD_VIEW_FILTER_LEFT => {
+            st.cfg.filter_position = match st.cfg.filter_position {
+                SidePos::Left => SidePos::Right,
+                SidePos::Right => SidePos::Left,
+            };
+            st.save_config();
+            layout_children(st);
+            sync_menu_checks(st);
         }
         CMD_VIEW_PREVIEW_SHELL => {
             st.cfg.preview_shell_handler = !st.cfg.preview_shell_handler;
@@ -3709,13 +3929,35 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             st.save_config();
             sync_menu_checks(st);
         }
+        CMD_VIEW_ONTOP_CYCLE => {
+            st.cfg.always_on_top = match st.cfg.always_on_top {
+                OnTopMode::Never => OnTopMode::Always,
+                OnTopMode::Always => OnTopMode::WhileSearching,
+                OnTopMode::WhileSearching => OnTopMode::Never,
+            };
+            st.sync_topmost();
+            st.save_config();
+            sync_menu_checks(st);
+        }
         CMD_VIEW_SORT_NAME => set_sort_column(st, SortKey::Name),
         CMD_VIEW_SORT_PATH => set_sort_column(st, SortKey::Path),
         CMD_VIEW_SORT_SIZE => set_sort_column(st, SortKey::Size),
         CMD_VIEW_SORT_MOD => set_sort_column(st, SortKey::Modified),
+        CMD_VIEW_SORT_INVERT => {
+            st.ascending = !st.ascending;
+            let col_idx = match st.sort {
+                SortKey::Name => 0,
+                SortKey::Path => 4,
+                SortKey::Size => 2,
+                SortKey::Modified => 3,
+            };
+            set_header_sort_arrow(st.hwnd_list, col_idx, st.ascending, 5);
+            trigger_query(st);
+        }
         CMD_VIEW_SORT_FOLDERS_FIRST => {
             st.cfg.folders_first = !st.cfg.folders_first;
             st.save_config();
+            sync_menu_checks(st);
             trigger_query(st);
         }
         CMD_VIEW_SORT_FUTURE_END => {
@@ -3798,11 +4040,56 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             update_status_bar(st);
         }
         CMD_SEARCH_WHOLE => {
-            st.whole_word = !st.whole_word;
-            st.cfg.whole_word = st.whole_word;
+            st.whole_mode = if st.whole_mode == WholeMatchMode::Word {
+                WholeMatchMode::Off
+            } else {
+                WholeMatchMode::Word
+            };
+            st.cfg.whole_mode = st.whole_mode;
             st.save_config();
             trigger_query(st);
             update_status_bar(st);
+            sync_menu_checks(st);
+        }
+        CMD_SEARCH_WHOLE_NAME => {
+            st.whole_mode = if st.whole_mode == WholeMatchMode::FullName {
+                WholeMatchMode::Off
+            } else {
+                WholeMatchMode::FullName
+            };
+            st.cfg.whole_mode = st.whole_mode;
+            st.save_config();
+            trigger_query(st);
+            update_status_bar(st);
+            sync_menu_checks(st);
+        }
+        CMD_SEARCH_WHOLE_CYCLE => {
+            st.whole_mode = st.whole_mode.next();
+            st.cfg.whole_mode = st.whole_mode;
+            st.save_config();
+            trigger_query(st);
+            update_status_bar(st);
+            sync_menu_checks(st);
+        }
+        CMD_SEARCH_RESET_ALL => {
+            unsafe {
+                SetWindowTextW(st.hwnd_edit, wide("").as_ptr());
+            }
+            st.match_case = false;
+            st.whole_mode = WholeMatchMode::Off;
+            st.match_path = false;
+            st.regex = false;
+            st.pinyin = false;
+            st.cfg.match_case = false;
+            st.cfg.whole_mode = WholeMatchMode::Off;
+            st.cfg.match_path = false;
+            st.cfg.regex = false;
+            st.cfg.pinyin_search = false;
+            set_filter_index(st, 0);
+            sync_menu_checks(st);
+            unsafe {
+                SetFocus(st.hwnd_edit);
+            }
         }
         CMD_SEARCH_PATH => {
             st.match_path = !st.match_path;
@@ -3831,6 +4118,14 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
                 SendMessageW(st.hwnd_filter, CB_SHOWDROPDOWN, 1, 0);
             }
         },
+        CMD_INDEX_MODE_TOGGLE => {
+            let next_cmd = if st.mode == StorageMode::SsdMmap {
+                CMD_INDEX_MODE_MEM
+            } else {
+                CMD_INDEX_MODE_MMAP
+            };
+            handle_command(st, next_cmd);
+        }
         CMD_INDEX_INFO => {
             let sync_snap = st.live_sync.as_ref().map(|l| l.snapshot());
             let ov_snap = st.overlay.snapshot();
@@ -4025,6 +4320,36 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
     let shift = GetKeyState(VK_SHIFT as i32) < 0;
     let alt = GetKeyState(VK_MENU as i32) < 0;
 
+    // 0. Focused Preview Pane text shortcuts (Ctrl+C / Ctrl+A / Esc before file-level copy)
+    if st.cfg.show_preview_panel {
+        let preview_focus = st
+            .preview
+            .as_ref()
+            .is_some_and(|p| GetFocus() == p.hwnd());
+        if preview_focus {
+            if ctrl
+                && !alt
+                && !shift
+                && vk == b'C' as u16
+                && st.preview.as_ref().is_some_and(|p| p.copy_selection_to_clipboard())
+            {
+                return true;
+            }
+            if ctrl && !alt && !shift && vk == b'A' as u16 {
+                if let Some(p) = st.preview.as_mut() {
+                    p.select_all();
+                }
+                return true;
+            }
+            if !ctrl && !alt && !shift && vk == VK_ESCAPE {
+                if let Some(p) = st.preview.as_mut() {
+                    p.clear_selection();
+                }
+                return true;
+            }
+        }
+    }
+
     // 1. User-configured [Shortcuts] from lighthing.ini (checked BEFORE Alt+A..Z quick-select)
     let matched_cmd = {
         let sc = &st.cfg.shortcuts;
@@ -4032,12 +4357,16 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
             (sc.copy_wsl_path.as_str(), CMD_EDIT_COPY_WSL),
             (sc.copy_name.as_str(), CMD_EDIT_COPY_NAME),
             (sc.copy_path.as_str(), CMD_EDIT_COPY_PATH),
+            (sc.delete_by_wsl.as_str(), CMD_EDIT_DELETE_WSL),
             (sc.open_terminal.as_str(), CMD_FILE_TERMINAL),
             (sc.index_info.as_str(), CMD_INDEX_INFO),
+            (sc.toggle_storage_mode.as_str(), CMD_INDEX_MODE_TOGGLE),
+            (sc.toggle_pause_sync.as_str(), CMD_INDEX_PAUSE_SYNC),
             (sc.focus_filter.as_str(), CMD_FOCUS_FILTER),
+            (sc.reset_search.as_str(), CMD_SEARCH_RESET_ALL),
             (sc.toggle_regex.as_str(), CMD_SEARCH_REGEX),
             (sc.toggle_match_path.as_str(), CMD_SEARCH_PATH),
-            (sc.toggle_whole_word.as_str(), CMD_SEARCH_WHOLE),
+            (sc.toggle_whole_word.as_str(), CMD_SEARCH_WHOLE_CYCLE),
             (sc.toggle_match_case.as_str(), CMD_SEARCH_CASE),
             (sc.toggle_pinyin.as_str(), CMD_SEARCH_PINYIN),
             (sc.open_index.as_str(), CMD_FILE_OPEN_INDEX),
@@ -4050,6 +4379,11 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
             (sc.properties.as_str(), CMD_FILE_PROPS),
             (sc.refresh.as_str(), CMD_VIEW_REFRESH),
             (sc.toggle_preview.as_str(), CMD_VIEW_PREVIEW_PANEL),
+            (sc.flip_preview_side.as_str(), CMD_VIEW_PREVIEW_FLIP_SIDE),
+            (sc.toggle_menu_bar.as_str(), CMD_VIEW_MENU_BAR),
+            (sc.cycle_always_on_top.as_str(), CMD_VIEW_ONTOP_CYCLE),
+            (sc.toggle_folders_first.as_str(), CMD_VIEW_SORT_FOLDERS_FIRST),
+            (sc.invert_sort_order.as_str(), CMD_VIEW_SORT_INVERT),
             (sc.open_options.as_str(), CMD_TOOLS_OPTIONS),
             (sc.sort_name.as_str(), CMD_VIEW_SORT_NAME),
             (sc.sort_path.as_str(), CMD_VIEW_SORT_PATH),
@@ -4070,12 +4404,15 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
         focus_search_select_all(st);
         return true;
     }
+    if config::chord_matches(&st.cfg.shortcuts.open_filter_dropdown, ctrl, alt, shift, vk) {
+        if st.cfg.show_filter_bar && !st.hwnd_filter.is_null() {
+            SetFocus(st.hwnd_filter);
+            SendMessageW(st.hwnd_filter, CB_SHOWDROPDOWN, 1, 0);
+        }
+        return true;
+    }
     if config::chord_matches(&st.cfg.shortcuts.toggle_folder_only, ctrl, alt, shift, vk) {
-        let next = if st.filter_idx == 1 {
-            st.prev_non_folder_filter
-        } else {
-            1
-        };
+        let next = next_alt_f_filter(st.filter_idx);
         set_filter_index(st, next);
         return true;
     }
@@ -4227,6 +4564,15 @@ unsafe extern "system" fn list_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(msg, WM_PAINT | WM_PRINT | WM_PRINTCLIENT) {
+        let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut GuiState;
+        if !st_ptr.is_null() {
+            (*st_ptr).list_paint_depth = (*st_ptr).list_paint_depth.saturating_add(1);
+            let res = CallWindowProcW(ORIG_LIST_PROC, hwnd, msg, wparam, lparam);
+            (*st_ptr).list_paint_depth = (*st_ptr).list_paint_depth.saturating_sub(1);
+            return res;
+        }
+    }
     if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
         InvalidateRect(hwnd, null(), 0);
     }
@@ -4390,7 +4736,7 @@ unsafe extern "system" fn status_bar_wnd_proc(
                 sync_label: &st.status_sync_label,
                 ram_text: &st.status_ram_text,
                 match_case: st.match_case,
-                whole_word: st.whole_word,
+                whole_mode: st.whole_mode,
                 match_path: st.match_path,
                 regex: st.regex,
                 pinyin: st.pinyin,
@@ -4468,7 +4814,7 @@ unsafe extern "system" fn status_bar_wnd_proc(
             if let (Some(part), false) = status_part_at(hwnd, st, x, y) {
                 match part {
                     1 => handle_command(st, CMD_SEARCH_CASE),
-                    2 => handle_command(st, CMD_SEARCH_WHOLE),
+                    2 => handle_command(st, CMD_SEARCH_WHOLE_CYCLE),
                     3 => handle_command(st, CMD_SEARCH_PATH),
                     4 => handle_command(st, CMD_SEARCH_REGEX),
                     5 => handle_command(st, CMD_SEARCH_PINYIN),
@@ -4515,56 +4861,143 @@ unsafe extern "system" fn splitter_wnd_proc(
     }
     let st = &mut *ptr;
     match msg {
-        WM_ERASEBKGND => {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
-            let hdc = wparam as HDC;
-            FillRect(hdc, &rc, st.brush_win_bg);
-            let line = RECT {
-                left: (rc.left + (rc.right - rc.left) / 2),
-                top: rc.top,
-                right: (rc.left + (rc.right - rc.left) / 2 + 1).min(rc.right),
-                bottom: rc.bottom,
-            };
-            FillRect(hdc, &line, st.brush_hdr_border);
-            1
+            let dpi = window_dpi(st.hwnd_main);
+            paint_preview_edge_bar(
+                hdc,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                st.dark,
+                dpi,
+                st.cfg.preview_side,
+                st.cfg.show_preview_panel,
+                st.splitter_hot || st.splitter_dragging,
+            );
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                let cursor_id = if !st.cfg.show_preview_panel {
+                    IDC_HAND
+                } else if st.cfg.preview_side == PreviewDock::Bottom {
+                    IDC_SIZENS
+                } else {
+                    IDC_SIZEWE
+                };
+                SetCursor(LoadCursorW(null_mut(), cursor_id));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
+            if !st.cfg.show_preview_panel {
+                set_preview_panel_visible(st, true);
+                return 0;
+            }
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             st.splitter_dragging = true;
+            st.splitter_moved = false;
             st.splitter_drag_start_x = pt.x;
+            st.splitter_drag_start_y = pt.y;
             st.splitter_drag_start_w = st.cfg.preview_panel_width;
+            st.splitter_drag_start_h = st.cfg.preview_panel_height;
             SetCapture(hwnd);
             0
         }
         WM_MOUSEMOVE => {
-            if st.splitter_dragging {
+            if !st.splitter_tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme) != 0 {
+                    st.splitter_tracking_mouse = true;
+                }
+            }
+            if !st.splitter_hot {
+                st.splitter_hot = true;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            if st.splitter_dragging && st.cfg.show_preview_panel {
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 let dx = pt.x - st.splitter_drag_start_x;
-                let dpi = window_dpi(st.hwnd_main).max(96);
-                let delta_logical = (dx * 96) / dpi as i32;
-                let new_w = (st.splitter_drag_start_w - delta_logical).clamp(200, 1200);
-                if new_w != st.cfg.preview_panel_width {
-                    st.cfg.preview_panel_width = new_w;
-                    layout_children(st);
+                let dy = pt.y - st.splitter_drag_start_y;
+                if dx.abs().max(dy.abs()) > 3 {
+                    st.splitter_moved = true;
                 }
+                if st.splitter_moved {
+                    let dpi = window_dpi(st.hwnd_main).max(96) as i32;
+                    match st.cfg.preview_side {
+                        PreviewDock::Left => {
+                            let delta_logical = (dx * 96) / dpi;
+                            let new_w = (st.splitter_drag_start_w + delta_logical).clamp(200, 1200);
+                            if new_w != st.cfg.preview_panel_width {
+                                st.cfg.preview_panel_width = new_w;
+                                layout_children(st);
+                            }
+                        }
+                        PreviewDock::Right => {
+                            let delta_logical = (dx * 96) / dpi;
+                            let new_w = (st.splitter_drag_start_w - delta_logical).clamp(200, 1200);
+                            if new_w != st.cfg.preview_panel_width {
+                                st.cfg.preview_panel_width = new_w;
+                                layout_children(st);
+                            }
+                        }
+                        PreviewDock::Bottom => {
+                            let delta_logical = (dy * 96) / dpi;
+                            let new_h = (st.splitter_drag_start_h - delta_logical).clamp(140, 800);
+                            if new_h != st.cfg.preview_panel_height {
+                                st.cfg.preview_panel_height = new_h;
+                                layout_children(st);
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            st.splitter_tracking_mouse = false;
+            if st.splitter_hot {
+                st.splitter_hot = false;
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         WM_LBUTTONUP => {
             if st.splitter_dragging {
+                let moved = st.splitter_moved;
                 st.splitter_dragging = false;
+                st.splitter_moved = false;
                 ReleaseCapture();
-                st.save_config();
+                if !moved {
+                    set_preview_panel_visible(st, false);
+                } else {
+                    st.save_config();
+                }
             }
             0
         }
         WM_LBUTTONDBLCLK => {
-            st.cfg.preview_panel_width = 380;
-            st.save_config();
-            layout_children(st);
+            if st.cfg.show_preview_panel {
+                match st.cfg.preview_side {
+                    PreviewDock::Left | PreviewDock::Right => st.cfg.preview_panel_width = 380,
+                    PreviewDock::Bottom => st.cfg.preview_panel_height = 260,
+                }
+                st.save_config();
+                layout_children(st);
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4771,7 +5204,7 @@ unsafe extern "system" fn wnd_proc(
             st.icons = Some(IconCache::attach(st.hwnd_list));
 
             let key_w = if st.cfg.show_quick_select_col {
-                scale(24, dpi)
+                scale(28, dpi)
             } else {
                 0
             };
@@ -4875,11 +5308,44 @@ unsafe extern "system" fn wnd_proc(
                 );
                 if !st.hwnd_splitter.is_null() {
                     SetWindowLongPtrW(st.hwnd_splitter, GWLP_USERDATA, st_ptr as isize);
+                    st.hwnd_splitter_tip = CreateWindowExW(
+                        WS_EX_TOPMOST,
+                        TOOLTIPS_CLASSW,
+                        null(),
+                        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                        0,
+                        0,
+                        0,
+                        0,
+                        hwnd,
+                        null_mut(),
+                        hinst,
+                        null(),
+                    );
+                    if !st.hwnd_splitter_tip.is_null() {
+                        apply_control_theme(st.hwnd_splitter_tip, st.dark);
+                        let mut empty = wide("Preview Panel (Click to toggle / Drag to resize)");
+                        let mut ti: TTTOOLINFOW = std::mem::zeroed();
+                        ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+                        ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+                        ti.hwnd = hwnd;
+                        ti.uId = st.hwnd_splitter as usize;
+                        ti.lpszText = empty.as_mut_ptr();
+                        SendMessageW(
+                            st.hwnd_splitter_tip,
+                            TTM_ADDTOOLW,
+                            0,
+                            &ti as *const _ as LPARAM,
+                        );
+                    }
                 }
                 st.preview = preview::PreviewPane::create(
                     hwnd,
                     ID_PREVIEW,
                     CMD_VIEW_PREVIEW_PANEL,
+                    CMD_VIEW_PREVIEW_FLIP_SIDE,
+                    st.cfg.preview_word_wrap,
+                    st.cfg.preview_hover_full_line,
                     st.dark,
                     dpi,
                     &st.i18n,
@@ -4993,10 +5459,17 @@ unsafe extern "system" fn wnd_proc(
                 let mut rc: RECT = std::mem::zeroed();
                 if GetWindowRect(hwnd, &mut rc) != 0 {
                     let mut w = rc.right - rc.left;
-                    let h = rc.bottom - rc.top;
+                    let mut h = rc.bottom - rc.top;
                     if st.cfg.show_preview_panel && st.preview.is_some() {
                         let dpi = window_dpi(hwnd);
-                        w -= scale(st.cfg.preview_panel_width + 5, dpi);
+                        match st.cfg.preview_side {
+                            PreviewDock::Left | PreviewDock::Right => {
+                                w -= scale(st.cfg.preview_panel_width, dpi);
+                            }
+                            PreviewDock::Bottom => {
+                                h -= scale(st.cfg.preview_panel_height, dpi);
+                            }
+                        }
                     }
                     let w = w.clamp(640, 3840);
                     let h = h.clamp(400, 2160);
@@ -5238,9 +5711,14 @@ unsafe extern "system" fn wnd_proc(
                     let sb_changed = old_cfg.status_bar_style != new_cfg.status_bar_style;
                     let preview_vis_changed = old_cfg.show_preview_panel != new_cfg.show_preview_panel;
                     let preview_cfg_changed = old_cfg.preview_panel_width != new_cfg.preview_panel_width
+                        || old_cfg.preview_panel_height != new_cfg.preview_panel_height
+                        || old_cfg.preview_side != new_cfg.preview_side
                         || old_cfg.preview_shell_handler != new_cfg.preview_shell_handler
                         || old_cfg.preview_max_text_kb != new_cfg.preview_max_text_kb
                         || old_cfg.preview_auto_fit_path != new_cfg.preview_auto_fit_path;
+                    let preview_text_opts_changed = old_cfg.preview_word_wrap != new_cfg.preview_word_wrap
+                        || old_cfg.preview_hover_full_line != new_cfg.preview_hover_full_line;
+                    let filter_pos_changed = old_cfg.filter_position != new_cfg.filter_position;
                     let mode_changed = old_cfg.storage_mode != new_cfg.storage_mode;
                     let query_changed = old_cfg.folders_first != new_cfg.folders_first;
                     let sync_changed = old_cfg.auto_refresh != new_cfg.auto_refresh
@@ -5295,13 +5773,18 @@ unsafe extern "system" fn wnd_proc(
                     if st.cfg.ime_default_off && GetFocus() == st.hwnd_edit {
                         disable_ime_for_window(st.hwnd_edit);
                     }
+                    if let Some(p) = st.preview.as_mut() {
+                        if preview_text_opts_changed {
+                            p.set_text_opts(st.cfg.preview_word_wrap, st.cfg.preview_hover_full_line);
+                        }
+                    }
                     if preview_vis_changed {
                         let target_vis = st.cfg.show_preview_panel;
                         st.cfg.show_preview_panel = old_cfg.show_preview_panel;
                         set_preview_panel_visible(st, target_vis);
-                    } else if preview_cfg_changed {
+                    } else if preview_cfg_changed || filter_pos_changed {
                         layout_children(st);
-                        if st.cfg.show_preview_panel {
+                        if st.cfg.show_preview_panel && preview_cfg_changed {
                             refresh_preview_now(st, true);
                         }
                     }
@@ -5333,6 +5816,15 @@ unsafe extern "system" fn wnd_proc(
                         p.apply_worker_result(res);
                     }
                 }
+            }
+            0
+        }
+        preview::WM_PREVIEW_OPTS_CHANGED => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.cfg.preview_word_wrap = (wparam & 1) != 0;
+                st.cfg.preview_hover_full_line = (wparam & 2) != 0;
+                st.save_config();
             }
             0
         }
@@ -5827,18 +6319,22 @@ unsafe extern "system" fn wnd_proc(
                                         };
                                         // ComCtl32 DarkMode_Explorer draws hot/focused subitems with transparent bk,
                                         // dropping clrTextBk across unselected-looking columns unless we fill the cell.
-                                        if let Some(cell_rc) = list_subitem_cell_rect(
-                                            st.hwnd_list,
-                                            st.hwnd_header,
-                                            row,
-                                            cd.iSubItem,
-                                        ) {
-                                            let bg_brush = if focused {
-                                                st.brush_sel_bg
-                                            } else {
-                                                st.brush_sel_unfocused_bg
-                                            };
-                                            FillRect(cd.nmcd.hdc, &cell_rc, bg_brush);
+                                        // IMPORTANT: only paint on real WM_PAINT / WM_PRINT passes; hover/labeltip probing
+                                        // issues NM_CUSTOMDRAW outside paint where FillRect wipes the row!
+                                        if st.list_paint_depth > 0 {
+                                            if let Some(cell_rc) = list_subitem_cell_rect(
+                                                st.hwnd_list,
+                                                st.hwnd_header,
+                                                row,
+                                                cd.iSubItem,
+                                            ) {
+                                                let bg_brush = if focused {
+                                                    st.brush_sel_bg
+                                                } else {
+                                                    st.brush_sel_unfocused_bg
+                                                };
+                                                FillRect(cd.nmcd.hdc, &cell_rc, bg_brush);
+                                            }
                                         }
                                     } else {
                                         cd.clrTextBk = st.pal.list_bg;
@@ -5848,7 +6344,8 @@ unsafe extern "system" fn wnd_proc(
                                             st.pal.list_fg
                                         };
                                     }
-                                    if (cd.iSubItem == 0 || cd.iSubItem == 4)
+                                    if st.list_paint_depth > 0
+                                        && (cd.iSubItem == 0 || cd.iSubItem == 4)
                                         && st.matcher.is_active()
                                     {
                                         return (CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT) as LRESULT;
@@ -5856,7 +6353,8 @@ unsafe extern "system" fn wnd_proc(
                                     return CDRF_NEWFONT as LRESULT;
                                 }
                                 s if s == (CDDS_ITEMPOSTPAINT | CDDS_SUBITEM) => {
-                                    if (cd.iSubItem == 0 || cd.iSubItem == 4)
+                                    if st.list_paint_depth > 0
+                                        && (cd.iSubItem == 0 || cd.iSubItem == 4)
                                         && st.matcher.is_active()
                                     {
                                         let row = cd.nmcd.dwItemSpec;
@@ -6950,13 +7448,13 @@ fn main() {
     } else {
         cfg.last_active_filter.clamp(1, FILTERS.len() - 1)
     };
-    let init_prev_non_folder = if init_filter_idx == 1 { 0 } else { init_filter_idx };
     let init_match_case = !smoke_test && cfg.match_case;
-    let init_whole_word = !smoke_test && cfg.whole_word;
+    let init_whole_mode = if smoke_test { WholeMatchMode::Off } else { cfg.whole_mode };
     let init_match_path = !smoke_test && cfg.match_path;
     let init_regex = !smoke_test && cfg.regex;
 
     let init_preview_w = cfg.preview_panel_width;
+    let init_preview_h = cfg.preview_panel_height;
     let init_win_w = cfg.window_width.clamp(640, 3840);
     let init_win_h = cfg.window_height.clamp(400, 2160);
     let init_left = i18n.t("status.initializing").to_string();
@@ -7007,10 +7505,9 @@ fn main() {
         sort,
         ascending,
         filter_idx: init_filter_idx,
-        prev_non_folder_filter: init_prev_non_folder,
         last_active_filter: init_last_active,
         match_case: init_match_case,
-        whole_word: init_whole_word,
+        whole_mode: init_whole_mode,
         match_path: init_match_path,
         regex: init_regex,
         pinyin,
@@ -7051,11 +7548,18 @@ fn main() {
         tray: None,
         icons: None,
         hwnd_splitter: null_mut(),
+        hwnd_splitter_tip: null_mut(),
         preview: None,
-        pre_preview_window_width: None,
+        pre_preview_window_rect: None,
+        splitter_hot: false,
+        splitter_tracking_mouse: false,
         splitter_dragging: false,
+        splitter_moved: false,
         splitter_drag_start_x: 0,
+        splitter_drag_start_y: 0,
         splitter_drag_start_w: init_preview_w,
+        splitter_drag_start_h: init_preview_h,
+        list_paint_depth: 0,
         snap,
     });
 
@@ -7064,13 +7568,13 @@ fn main() {
         let sp_cls_name = wide("LighthingSplitter");
         let sp_wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0x0008, // CS_DBLCLKS
+            style: 0x0008 | CS_HREDRAW | CS_VREDRAW, // CS_DBLCLKS + redraw on resize
             lpfnWndProc: Some(splitter_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
             hIcon: null_mut(),
-            hCursor: LoadCursorW(null_mut(), IDC_SIZEWE),
+            hCursor: null_mut(),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
             lpszClassName: sp_cls_name.as_ptr(),
@@ -7205,5 +7709,10 @@ mod tests {
         assert_eq!(next_status_bar_filter(2), 0);
         assert_eq!(next_status_bar_filter(3), 0);
         assert_eq!(next_status_bar_filter(9), 0);
+
+        assert_eq!(next_alt_f_filter(0), 1);
+        assert_eq!(next_alt_f_filter(1), 2);
+        assert_eq!(next_alt_f_filter(2), 0);
+        assert_eq!(next_alt_f_filter(4), 1);
     }
 }

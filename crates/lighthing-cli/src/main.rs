@@ -118,6 +118,7 @@ fn main() {
     let mut folders_first = false;
     let mut match_case = false;
     let mut whole_word = false;
+    let mut whole_name = false;
     let mut match_path = false;
     let mut regex = false;
     let mut pinyin = false;
@@ -166,6 +167,7 @@ fn main() {
             "--folders-first" => folders_first = true,
             "--case" => match_case = true,
             "--whole-word" => whole_word = true,
+            "--whole-name" => whole_name = true,
             "--match-path" => match_path = true,
             "--regex" => regex = true,
             "--pinyin" => pinyin = true,
@@ -449,6 +451,7 @@ fn main() {
                 folders_first,
                 match_case,
                 whole_word,
+                whole_name,
                 match_path,
                 regex,
                 pinyin,

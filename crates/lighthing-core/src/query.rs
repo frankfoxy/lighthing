@@ -16,12 +16,31 @@ pub enum SortKey {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "lowercase")]
 pub enum FutureMtimeMode {
     #[default]
     PushToEnd,
     Exclude,
     Normal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WholeMatchMode {
+    #[default]
+    Off,
+    Word,
+    FullName,
+}
+
+impl WholeMatchMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Word,
+            Self::Word => Self::FullName,
+            Self::FullName => Self::Off,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,12 +54,25 @@ pub struct SearchOptions {
     pub folders_first: bool,
     pub match_case: bool,
     pub whole_word: bool,
+    pub whole_name: bool,
     pub match_path: bool,
     pub regex: bool,
     pub pinyin: bool,
     pub compute_total_size: bool,
     pub future_mtime_mode: FutureMtimeMode,
     pub now_unix_sec: Option<u32>,
+}
+
+impl SearchOptions {
+    pub fn whole_mode(&self) -> WholeMatchMode {
+        if self.whole_name {
+            WholeMatchMode::FullName
+        } else if self.whole_word {
+            WholeMatchMode::Word
+        } else {
+            WholeMatchMode::Off
+        }
+    }
 }
 
 impl Default for SearchOptions {
@@ -54,6 +86,7 @@ impl Default for SearchOptions {
             folders_first: false,
             match_case: false,
             whole_word: false,
+            whole_name: false,
             match_path: false,
             regex: false,
             pinyin: false,
@@ -79,6 +112,12 @@ pub enum Expr {
         raw: String,
         lower: String,
     },
+    Wildcard {
+        raw: String,
+        lower: String,
+        is_ascii: bool,
+        has_sep: bool,
+    },
     Regex {
         pattern: String,
         match_case: bool,
@@ -99,7 +138,7 @@ pub enum CompiledPred {
         lower: String,
         is_ascii: bool,
         match_case: bool,
-        whole_word: bool,
+        whole_mode: WholeMatchMode,
         match_path: bool,
         pinyin: bool,
         dir_bitset: Option<Vec<u64>>,
@@ -108,6 +147,13 @@ pub enum CompiledPred {
     PathExact {
         needle: String,
         match_case: bool,
+    },
+    Wildcard {
+        raw: String,
+        lower: String,
+        is_ascii: bool,
+        match_case: bool,
+        match_path: bool,
     },
     Regex {
         re: Regex,
@@ -326,13 +372,15 @@ fn parse_word(w: &str) -> Expr {
     }
     if let Some(rest_l) = wl.strip_prefix("path:") {
         let raw_rest = &w[5..];
-        return if rest_l.is_empty() {
-            Expr::All
-        } else {
-            Expr::PathText {
-                raw: raw_rest.to_string(),
-                lower: rest_l.to_string(),
-            }
+        if rest_l.is_empty() {
+            return Expr::All;
+        }
+        if rest_l.contains('*') || rest_l.contains('?') {
+            return make_wildcard_expr(raw_rest, rest_l, true);
+        }
+        return Expr::PathText {
+            raw: raw_rest.to_string(),
+            lower: rest_l.to_string(),
         };
     }
     if let Some(rest) = wl.strip_prefix("size:") {
@@ -353,6 +401,9 @@ fn parse_word(w: &str) -> Expr {
             }
         };
     }
+    if wl.contains('*') || wl.contains('?') {
+        return make_wildcard_expr(w, &wl, false);
+    }
     if wl.contains('\\') || wl.contains('/') {
         let normalized_l = wl.replace('/', "\\");
         let normalized_r = w.replace('/', "\\");
@@ -366,6 +417,32 @@ fn parse_word(w: &str) -> Expr {
         raw: w.to_string(),
         lower: wl,
         is_ascii,
+    }
+}
+
+fn make_wildcard_expr(raw: &str, lower: &str, force_path: bool) -> Expr {
+    let mut norm_r = raw.replace('/', "\\");
+    let mut norm_l = lower.replace('/', "\\");
+    let has_sep = force_path || norm_l.contains('\\');
+    if norm_l.contains('\\') {
+        let b = norm_l.as_bytes();
+        let has_anchor = b.starts_with(b"*")
+            || b.starts_with(b"?")
+            || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+        if norm_l.starts_with('\\') {
+            norm_r.insert(0, '*');
+            norm_l.insert(0, '*');
+        } else if !has_anchor {
+            norm_r = format!("*\\{norm_r}");
+            norm_l = format!("*\\{norm_l}");
+        }
+    }
+    let is_ascii = norm_l.is_ascii();
+    Expr::Wildcard {
+        raw: norm_r,
+        lower: norm_l,
+        is_ascii,
+        has_sep,
     }
 }
 
@@ -531,20 +608,72 @@ pub fn compile_expr(expr: &Expr, dirs: &DirTable, exts: &ExtTable) -> CompiledEx
     compile_expr_with_opts(expr, dirs, exts, &SearchOptions::default())
 }
 
+/// When Full Name match is active, unquoted space-separated words inside an `AND`
+/// conjunction (e.g. `Program Files` or `folder: Program Files`) represent a single
+/// filename with spaces while keeping filter modifiers (`folder:`, `ext:`, `!`, etc.) separate.
+fn coalesce_and_for_full_name(parts: &[Expr]) -> Option<Vec<Expr>> {
+    let text_cnt = parts
+        .iter()
+        .filter(|p| matches!(p, Expr::Text { .. }))
+        .count();
+    if text_cnt < 2 {
+        return None;
+    }
+    let mut joined_raw = String::new();
+    let mut joined_lower = String::new();
+    let mut others = Vec::with_capacity(parts.len() - text_cnt + 1);
+    for p in parts {
+        if let Expr::Text { raw, lower, .. } = p {
+            if !joined_raw.is_empty() {
+                joined_raw.push(' ');
+                joined_lower.push(' ');
+            }
+            joined_raw.push_str(raw);
+            joined_lower.push_str(lower);
+        } else {
+            others.push(p.clone());
+        }
+    }
+    let is_ascii = joined_lower.is_ascii();
+    others.push(Expr::Text {
+        raw: joined_raw,
+        lower: joined_lower,
+        is_ascii,
+    });
+    Some(others)
+}
+
 pub fn compile_expr_with_opts(
     expr: &Expr,
     dirs: &DirTable,
     exts: &ExtTable,
     opts: &SearchOptions,
 ) -> CompiledExpr {
+    let whole_mode = opts.whole_mode();
     match expr {
         Expr::All => CompiledExpr::All,
-        Expr::And(parts) => CompiledExpr::And(
-            parts
+        Expr::And(parts) => {
+            let norm_parts;
+            let eff_parts: &[Expr] = if whole_mode == WholeMatchMode::FullName {
+                if let Some(p) = coalesce_and_for_full_name(parts) {
+                    norm_parts = p;
+                    &norm_parts
+                } else {
+                    parts
+                }
+            } else {
+                parts
+            };
+            let compiled: Vec<CompiledExpr> = eff_parts
                 .iter()
                 .map(|p| compile_expr_with_opts(p, dirs, exts, opts))
-                .collect(),
-        ),
+                .collect();
+            if compiled.len() == 1 {
+                compiled.into_iter().next().unwrap()
+            } else {
+                CompiledExpr::And(compiled)
+            }
+        }
         Expr::Or(parts) => CompiledExpr::Or(
             parts
                 .iter()
@@ -559,18 +688,19 @@ pub fn compile_expr_with_opts(
             lower,
             is_ascii,
         } => {
-            let use_pinyin = opts.pinyin && !opts.match_case && !opts.whole_word;
-            let dir_bitset = if opts.match_path && !opts.match_case && !opts.whole_word {
-                Some(dirs.build_path_match_bitset_opts(lower, use_pinyin))
-            } else {
-                None
-            };
+            let use_pinyin = opts.pinyin && !opts.match_case && whole_mode == WholeMatchMode::Off;
+            let dir_bitset =
+                if opts.match_path && !opts.match_case && whole_mode == WholeMatchMode::Off {
+                    Some(dirs.build_path_match_bitset_opts(lower, use_pinyin))
+                } else {
+                    None
+                };
             CompiledExpr::Pred(CompiledPred::Text {
                 raw: raw.clone(),
                 lower: lower.clone(),
                 is_ascii: *is_ascii,
                 match_case: opts.match_case,
-                whole_word: opts.whole_word,
+                whole_mode,
                 match_path: opts.match_path,
                 pinyin: use_pinyin,
                 dir_bitset,
@@ -592,6 +722,18 @@ pub fn compile_expr_with_opts(
                 })
             }
         }
+        Expr::Wildcard {
+            raw,
+            lower,
+            is_ascii,
+            has_sep,
+        } => CompiledExpr::Pred(CompiledPred::Wildcard {
+            raw: raw.clone(),
+            lower: lower.clone(),
+            is_ascii: *is_ascii,
+            match_case: opts.match_case,
+            match_path: *has_sep,
+        }),
         Expr::Regex {
             pattern,
             match_case,
@@ -637,7 +779,7 @@ pub fn as_single_text_query(c: &CompiledExpr) -> Option<(&str, bool)> {
             lower,
             is_ascii,
             match_case: false,
-            whole_word: false,
+            whole_mode: WholeMatchMode::Off,
             match_path: false,
             ..
         }) => Some((lower.as_str(), *is_ascii)),
@@ -691,7 +833,10 @@ pub fn expr_needs_name_bytes(c: &CompiledExpr) -> bool {
         CompiledExpr::Not(inner) => expr_needs_name_bytes(inner),
         CompiledExpr::Pred(pred) => matches!(
             pred,
-            CompiledPred::Text { .. } | CompiledPred::Regex { .. } | CompiledPred::PathExact { .. }
+            CompiledPred::Text { .. }
+                | CompiledPred::Wildcard { .. }
+                | CompiledPred::Regex { .. }
+                | CompiledPred::PathExact { .. }
         ),
     }
 }
@@ -706,6 +851,31 @@ pub fn build_trigram_plan(c: &CompiledExpr) -> TrigramPlan {
                     TrigramPlan::Empty
                 } else {
                     TrigramPlan::ExtIds(ids.clone())
+                }
+            }
+            CompiledPred::Wildcard {
+                lower,
+                match_path: false,
+                ..
+            } => {
+                let mut trigs = Vec::new();
+                for seg in lower.split(['*', '?']) {
+                    let bytes = seg.as_bytes();
+                    if bytes.len() >= 3
+                        && (seg.is_ascii()
+                            || seg.chars().all(|ch| ch.to_uppercase().eq(std::iter::once(ch))))
+                    {
+                        for w in bytes.windows(3) {
+                            trigs.push(pack_trigram(w[0], w[1], w[2]));
+                        }
+                    }
+                }
+                if trigs.is_empty() {
+                    TrigramPlan::FullScan
+                } else {
+                    trigs.sort_unstable();
+                    trigs.dedup();
+                    TrigramPlan::Trigrams(trigs)
                 }
             }
             CompiledPred::Text {
@@ -870,6 +1040,19 @@ pub fn scan_block_substr(
 }
 
 #[inline]
+fn equals_full_name(haystack: &[u8], needle: &[u8], match_case: bool) -> bool {
+    if match_case {
+        haystack == needle
+    } else if haystack.is_ascii() && needle.is_ascii() {
+        haystack.eq_ignore_ascii_case(needle)
+    } else {
+        let hs = String::from_utf8_lossy(haystack);
+        let ns = String::from_utf8_lossy(needle);
+        hs.to_lowercase() == ns.to_lowercase()
+    }
+}
+
+#[inline]
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -992,6 +1175,36 @@ where
                     full.to_lowercase().contains(needle.as_str())
                 }
             }
+            CompiledPred::Wildcard {
+                raw,
+                lower,
+                is_ascii,
+                match_case,
+                match_path,
+            } => {
+                if *match_path {
+                    let pid = parent_and_flags & PARENT_MASK;
+                    let mut full = String::with_capacity(260);
+                    if pid != PARENT_MASK {
+                        dir_lookup(pid, &mut full);
+                    }
+                    if !full.is_empty() {
+                        full.push('\\');
+                    }
+                    full.push_str(&String::from_utf8_lossy(name));
+                    wildcard_match(raw, lower, &full, *match_case)
+                } else if *is_ascii && (parent_and_flags & FLAG_NON_ASCII) == 0 {
+                    let pat = if *match_case {
+                        raw.as_bytes()
+                    } else {
+                        lower.as_bytes()
+                    };
+                    wildcard_match_bytes(pat, name, *match_case)
+                } else {
+                    let s = String::from_utf8_lossy(name);
+                    wildcard_match(raw, lower, &s, *match_case)
+                }
+            }
             CompiledPred::Regex { re, match_path } => {
                 if *match_path {
                     let pid = parent_and_flags & PARENT_MASK;
@@ -1024,7 +1237,7 @@ where
                 lower,
                 is_ascii,
                 match_case,
-                whole_word,
+                whole_mode,
                 match_path,
                 pinyin,
                 dir_bitset,
@@ -1046,55 +1259,81 @@ where
                             dir_s.push('\\');
                         }
                         dir_s.push_str(&String::from_utf8_lossy(name));
-                        if *whole_word {
-                            let target = if *match_case {
-                                raw.as_bytes()
-                            } else {
-                                lower.as_bytes()
-                            };
-                            return contains_whole_word(dir_s.as_bytes(), target, *match_case);
-                        } else if *match_case {
-                            return dir_s.contains(raw.as_str());
-                        } else if dir_s.to_lowercase().contains(lower.as_str()) {
-                            return true;
-                        } else if *pinyin && !dir_s.is_ascii() {
-                            return crate::pinyin::matches_pinyin(&dir_s, lower.as_str());
-                        } else {
-                            return false;
+                        match *whole_mode {
+                            WholeMatchMode::FullName => {
+                                let target = if *match_case {
+                                    raw.as_bytes()
+                                } else {
+                                    lower.as_bytes()
+                                };
+                                return equals_full_name(dir_s.as_bytes(), target, *match_case);
+                            }
+                            WholeMatchMode::Word => {
+                                let target = if *match_case {
+                                    raw.as_bytes()
+                                } else {
+                                    lower.as_bytes()
+                                };
+                                return contains_whole_word(dir_s.as_bytes(), target, *match_case);
+                            }
+                            WholeMatchMode::Off => {
+                                if *match_case {
+                                    return dir_s.contains(raw.as_str());
+                                } else if dir_s.to_lowercase().contains(lower.as_str()) {
+                                    return true;
+                                } else if *pinyin && !dir_s.is_ascii() {
+                                    return crate::pinyin::matches_pinyin(&dir_s, lower.as_str());
+                                } else {
+                                    return false;
+                                }
+                            }
                         }
                     }
                 }
-                if *whole_word {
-                    if *is_ascii {
+                match *whole_mode {
+                    WholeMatchMode::FullName => {
                         let needle = if *match_case {
                             raw.as_bytes()
                         } else {
                             lower.as_bytes()
                         };
-                        contains_whole_word(name, needle, *match_case)
-                    } else {
-                        let s = String::from_utf8_lossy(name);
-                        let hay = if *match_case { s.as_ref() } else { &s.to_lowercase() };
-                        let pat = if *match_case { raw.as_str() } else { lower.as_str() };
-                        contains_whole_word(hay.as_bytes(), pat.as_bytes(), true)
+                        equals_full_name(name, needle, *match_case)
                     }
-                } else if *match_case {
-                    memchr::memmem::find(name, raw.as_bytes()).is_some()
-                } else if *is_ascii {
-                    if contains_ascii_ci(name, lower.as_bytes()) {
-                        true
-                    } else if *pinyin && (parent_and_flags & FLAG_NON_ASCII) != 0 {
-                        let s = unsafe { std::str::from_utf8_unchecked(name) };
-                        crate::pinyin::matches_pinyin(s, lower.as_str())
-                    } else {
-                        false
+                    WholeMatchMode::Word => {
+                        if *is_ascii {
+                            let needle = if *match_case {
+                                raw.as_bytes()
+                            } else {
+                                lower.as_bytes()
+                            };
+                            contains_whole_word(name, needle, *match_case)
+                        } else {
+                            let s = String::from_utf8_lossy(name);
+                            let hay = if *match_case { s.as_ref() } else { &s.to_lowercase() };
+                            let pat = if *match_case { raw.as_str() } else { lower.as_str() };
+                            contains_whole_word(hay.as_bytes(), pat.as_bytes(), true)
+                        }
                     }
-                } else if (parent_and_flags & FLAG_NON_ASCII) == 0 {
-                    false
-                } else {
-                    let s = unsafe { std::str::from_utf8_unchecked(name) };
-                    s.to_lowercase().contains(lower.as_str())
-                        || (*pinyin && crate::pinyin::matches_pinyin(s, lower.as_str()))
+                    WholeMatchMode::Off => {
+                        if *match_case {
+                            memchr::memmem::find(name, raw.as_bytes()).is_some()
+                        } else if *is_ascii {
+                            if contains_ascii_ci(name, lower.as_bytes()) {
+                                true
+                            } else if *pinyin && (parent_and_flags & FLAG_NON_ASCII) != 0 {
+                                let s = unsafe { std::str::from_utf8_unchecked(name) };
+                                crate::pinyin::matches_pinyin(s, lower.as_str())
+                            } else {
+                                false
+                            }
+                        } else if (parent_and_flags & FLAG_NON_ASCII) == 0 {
+                            false
+                        } else {
+                            let s = unsafe { std::str::from_utf8_unchecked(name) };
+                            s.to_lowercase().contains(lower.as_str())
+                                || (*pinyin && crate::pinyin::matches_pinyin(s, lower.as_str()))
+                        }
+                    }
                 }
             }
         },
@@ -1180,6 +1419,7 @@ fn expr_needs_meta(expr: &Expr) -> bool {
         | Expr::Never
         | Expr::Text { .. }
         | Expr::PathText { .. }
+        | Expr::Wildcard { .. }
         | Expr::Regex { .. } => false,
     }
 }
@@ -1198,11 +1438,22 @@ where
         Expr::All => true,
         Expr::Never => false,
         Expr::And(parts) => {
-            parts
+            let norm_parts;
+            let eff_parts: &[Expr] = if opts.whole_mode() == WholeMatchMode::FullName {
+                if let Some(p) = coalesce_and_for_full_name(parts) {
+                    norm_parts = p;
+                    &norm_parts
+                } else {
+                    parts
+                }
+            } else {
+                parts
+            };
+            eff_parts
                 .iter()
                 .filter(|p| !expr_needs_meta(p))
                 .all(|p| eval_expr_on_path_lazy(p, name, full_path, get_meta, opts))
-                && parts
+                && eff_parts
                     .iter()
                     .filter(|p| expr_needs_meta(p))
                     .all(|p| eval_expr_on_path_lazy(p, name, full_path, get_meta, opts))
@@ -1251,6 +1502,15 @@ where
                 full_path.to_lowercase().contains(lower.as_str())
             }
         }
+        Expr::Wildcard {
+            raw,
+            lower,
+            has_sep,
+            ..
+        } => {
+            let target = if *has_sep { full_path } else { name };
+            wildcard_match(raw, lower, target, opts.match_case)
+        }
         Expr::Regex {
             pattern,
             match_case,
@@ -1271,24 +1531,124 @@ where
         }
         Expr::Text { raw, lower, .. } => {
             let target = if opts.match_path { full_path } else { name };
-            if opts.whole_word {
-                let pat = if opts.match_case {
-                    raw.as_bytes()
-                } else {
-                    lower.as_bytes()
-                };
-                contains_whole_word(target.as_bytes(), pat, opts.match_case)
-            } else if opts.match_case {
-                target.contains(raw.as_str())
-            } else if target.to_lowercase().contains(lower.as_str()) {
-                true
-            } else if opts.pinyin && !target.is_ascii() {
-                crate::pinyin::matches_pinyin(target, lower.as_str())
-            } else {
-                false
+            match opts.whole_mode() {
+                WholeMatchMode::FullName => {
+                    let pat = if opts.match_case {
+                        raw.as_bytes()
+                    } else {
+                        lower.as_bytes()
+                    };
+                    equals_full_name(target.as_bytes(), pat, opts.match_case)
+                }
+                WholeMatchMode::Word => {
+                    let pat = if opts.match_case {
+                        raw.as_bytes()
+                    } else {
+                        lower.as_bytes()
+                    };
+                    contains_whole_word(target.as_bytes(), pat, opts.match_case)
+                }
+                WholeMatchMode::Off => {
+                    if opts.match_case {
+                        target.contains(raw.as_str())
+                    } else if target.to_lowercase().contains(lower.as_str()) {
+                        true
+                    } else if opts.pinyin && !target.is_ascii() {
+                        crate::pinyin::matches_pinyin(target, lower.as_str())
+                    } else {
+                        false
+                    }
+                }
             }
         }
     }
+}
+
+fn wildcard_match_bytes(p: &[u8], t: &[u8], match_case: bool) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() {
+            let pc = p[pi];
+            if pc == b'*' {
+                star_p = pi;
+                star_t = ti;
+                pi += 1;
+                continue;
+            }
+            let tc = t[ti];
+            let eq = if match_case {
+                pc == tc
+            } else {
+                pc.eq_ignore_ascii_case(&tc)
+            };
+            if pc == b'?' || eq {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        }
+        if star_p != usize::MAX {
+            pi = star_p + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn wildcard_match_chars(p: &[char], t: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() {
+            let pc = p[pi];
+            if pc == '*' {
+                star_p = pi;
+                star_t = ti;
+                pi += 1;
+                continue;
+            }
+            if pc == '?' || pc == t[ti] {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        }
+        if star_p != usize::MAX {
+            pi = star_p + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn wildcard_match(pat_raw: &str, pat_lower: &str, text: &str, match_case: bool) -> bool {
+    let pat = if match_case { pat_raw } else { pat_lower };
+    if pat.is_ascii() && text.is_ascii() {
+        return wildcard_match_bytes(pat.as_bytes(), text.as_bytes(), match_case);
+    }
+    let hay_lower;
+    let hay = if match_case {
+        text
+    } else {
+        hay_lower = text.to_lowercase();
+        hay_lower.as_str()
+    };
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = hay.chars().collect();
+    wildcard_match_chars(&p, &t)
 }
 
 #[cfg(test)]
@@ -1361,5 +1721,108 @@ mod tests {
             Some(1024),
             1000
         ));
+    }
+
+    #[test]
+    fn whole_word_and_full_name_modes() {
+        let base = SearchOptions::default();
+
+        // Word mode matches token boundaries, not substrings
+        let word_opts = SearchOptions {
+            query: "main".into(),
+            whole_word: true,
+            ..base.clone()
+        };
+        assert!(matches_path_query(&word_opts, r"C:\src\main.rs", false, Some(10), 100));
+        assert!(!matches_path_query(&word_opts, r"C:\src\domain.rs", false, Some(10), 100));
+        assert!(!matches_path_query(&word_opts, r"C:\src\main_test.rs", false, Some(10), 100));
+
+        // FullName (whole2) requires entire filename match (case-insensitive by default)
+        let full_opts = SearchOptions {
+            query: "main.rs".into(),
+            whole_name: true,
+            ..base.clone()
+        };
+        assert!(matches_path_query(&full_opts, r"C:\src\MAIN.rs", false, Some(10), 100));
+        assert!(!matches_path_query(&full_opts, r"C:\src\main.rs.bak", false, Some(10), 100));
+        assert!(!matches_path_query(&full_opts, r"C:\src\test_main.rs", false, Some(10), 100));
+
+        // Unquoted multi-word + modifier (`folder: Program Files`) joins text tokens cleanly
+        let space_full = SearchOptions {
+            query: "folder: Program Files".into(),
+            whole_name: true,
+            ..base.clone()
+        };
+        assert!(matches_path_query(&space_full, r"C:\Program Files", true, None, 100));
+        assert!(!matches_path_query(&space_full, r"C:\Program Files (x86)", true, None, 100));
+        assert!(!matches_path_query(&space_full, r"C:\Program Files", false, Some(10), 100));
+
+        // OR (`|`) preserves separate full-name alternatives
+        let or_full = SearchOptions {
+            query: "lib.rs | main.rs".into(),
+            whole_name: true,
+            ..base
+        };
+        assert!(matches_path_query(&or_full, r"D:\a\main.rs", false, Some(1), 100));
+        assert!(matches_path_query(&or_full, r"D:\a\lib.rs", false, Some(1), 100));
+        assert!(!matches_path_query(&or_full, r"D:\a\lib.rs.orig", false, Some(1), 100));
+    }
+
+    #[test]
+    fn wildcard_matching_and_trigram_plan() {
+        let base = SearchOptions::default();
+
+        // Extension wildcard matches ASCII and CJK filenames cleanly
+        let docx = SearchOptions {
+            query: "*.docx".into(),
+            ..base.clone()
+        };
+        assert!(matches_path_query(&docx, r"D:\docs\姜奇华-9万.docx", false, Some(10), 100));
+        assert!(matches_path_query(&docx, r"D:\docs\REPORT.DOCX", false, Some(10), 100));
+        assert!(!matches_path_query(&docx, r"D:\docs\report.doc", false, Some(10), 100));
+        assert!(!matches_path_query(&docx, r"D:\docs\docx.txt", false, Some(10), 100));
+
+        // Question-mark wildcard counts Unicode scalar chars (not UTF-8 bytes)
+        let q1 = SearchOptions {
+            query: "?.docx".into(),
+            ..base.clone()
+        };
+        assert!(matches_path_query(&q1, r"D:\中.docx", false, Some(10), 100));
+        assert!(matches_path_query(&q1, r"D:\a.docx", false, Some(10), 100));
+        assert!(!matches_path_query(&q1, r"D:\ab.docx", false, Some(10), 100));
+
+        // Middle wildcard and path wildcard
+        let mid = SearchOptions {
+            query: "foo*bar.rs".into(),
+            ..base.clone()
+        };
+        assert!(matches_path_query(&mid, r"C:\src\foo_123_bar.rs", false, Some(10), 100));
+        assert!(!matches_path_query(&mid, r"C:\src\foobar.rs.bak", false, Some(10), 100));
+
+        let rel_path = SearchOptions {
+            query: r"docs\*.docx".into(),
+            ..base.clone()
+        };
+        assert!(matches_path_query(&rel_path, r"D:\work\docs\spec.docx", false, Some(10), 100));
+        assert!(!matches_path_query(&rel_path, r"D:\work\other\spec.docx", false, Some(10), 100));
+
+        // Trigram plan extracts literal segment ".docx" from "*.docx"
+        let dirs = crate::DirTable {
+            dir_parent: Vec::new(),
+            dir_name_offsets: vec![0],
+            dir_name_bytes: Vec::new(),
+            dir_sizes: Vec::new(),
+        };
+        let exts = crate::ExtTable {
+            offsets: vec![0],
+            bytes: Vec::new(),
+        };
+        let expr = parse_query_with_opts("*.docx", &docx);
+        let compiled = compile_expr_with_opts(&expr, &dirs, &exts, &docx);
+        assert!(expr_needs_name_bytes(&compiled));
+        match build_trigram_plan(&compiled) {
+            TrigramPlan::Trigrams(t) => assert!(!t.is_empty()),
+            other => panic!("expected Trigrams plan for *.docx, got {other:?}"),
+        }
     }
 }

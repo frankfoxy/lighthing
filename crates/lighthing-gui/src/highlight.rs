@@ -1,12 +1,14 @@
+use lighthing_core::WholeMatchMode;
 use regex::{Regex, RegexBuilder};
 
 #[derive(Clone, Debug, Default)]
 pub struct HighlightMatcher {
     name_terms: Vec<String>,
     path_terms: Vec<String>,
+    full_name_joined: Option<String>,
     regex: Option<Regex>,
     match_case: bool,
-    whole_word: bool,
+    whole_mode: WholeMatchMode,
     match_path: bool,
     pinyin: bool,
 }
@@ -15,7 +17,7 @@ impl HighlightMatcher {
     pub fn from_query(
         raw_query: &str,
         match_case: bool,
-        whole_word: bool,
+        whole_mode: WholeMatchMode,
         match_path: bool,
         is_regex: bool,
         pinyin: bool,
@@ -32,9 +34,10 @@ impl HighlightMatcher {
             return Self {
                 name_terms: Vec::new(),
                 path_terms: Vec::new(),
+                full_name_joined: None,
                 regex: re,
                 match_case,
-                whole_word,
+                whole_mode,
                 match_path,
                 pinyin: false,
             };
@@ -109,13 +112,30 @@ impl HighlightMatcher {
                             // filter modifiers don't highlight text in filename
                         } else if let Some(rest) = tok.strip_prefix("path:") {
                             if !rest.is_empty() {
-                                push_unique(&mut path_terms, rest, match_case);
+                                if rest.contains('*') || rest.contains('?') {
+                                    for seg in rest.split(['*', '?']) {
+                                        let seg = seg.trim_matches('\\');
+                                        if !seg.is_empty() {
+                                            push_unique(&mut path_terms, seg, match_case);
+                                        }
+                                    }
+                                } else {
+                                    push_unique(&mut path_terms, rest, match_case);
+                                }
                             }
-                        } else if let Some(rest) = lower.strip_prefix("path:") {
-                            let _ = rest;
+                        } else if let Some(_rest) = lower.strip_prefix("path:") {
                             let actual = &tok[5..];
                             if !actual.is_empty() {
-                                push_unique(&mut path_terms, actual, match_case);
+                                if actual.contains('*') || actual.contains('?') {
+                                    for seg in actual.split(['*', '?']) {
+                                        let seg = seg.trim_matches('\\');
+                                        if !seg.is_empty() {
+                                            push_unique(&mut path_terms, seg, match_case);
+                                        }
+                                    }
+                                } else {
+                                    push_unique(&mut path_terms, actual, match_case);
+                                }
                             }
                         } else if lower.starts_with("regex:") {
                             let pat = &tok[6..];
@@ -127,7 +147,22 @@ impl HighlightMatcher {
                             }
                         } else if tok.contains('\\') || tok.contains('/') {
                             let norm = tok.replace('/', "\\");
-                            push_unique(&mut path_terms, &norm, match_case);
+                            if norm.contains('*') || norm.contains('?') {
+                                for seg in norm.split(['*', '?']) {
+                                    let seg = seg.trim_matches('\\');
+                                    if !seg.is_empty() {
+                                        push_unique(&mut path_terms, seg, match_case);
+                                    }
+                                }
+                            } else {
+                                push_unique(&mut path_terms, &norm, match_case);
+                            }
+                        } else if tok.contains('*') || tok.contains('?') {
+                            for seg in tok.split(['*', '?']) {
+                                if !seg.is_empty() {
+                                    push_unique(&mut name_terms, seg, match_case);
+                                }
+                            }
                         } else {
                             push_unique(&mut name_terms, tok, match_case);
                         }
@@ -137,12 +172,22 @@ impl HighlightMatcher {
             }
         }
 
+        let full_name_joined = if whole_mode == WholeMatchMode::FullName
+            && !trimmed.contains('|')
+            && name_terms.len() >= 2
+        {
+            Some(name_terms.join(" "))
+        } else {
+            None
+        };
+
         Self {
             name_terms,
             path_terms,
+            full_name_joined,
             regex: first_regex,
             match_case,
-            whole_word,
+            whole_mode,
             match_path,
             pinyin,
         }
@@ -168,16 +213,25 @@ impl HighlightMatcher {
             }
         }
 
+        let joined_slice: [&str; 1];
         let mut active_terms: Vec<&str> = Vec::new();
         if is_path_col {
             for p in &self.path_terms {
                 active_terms.push(p.as_str());
             }
             if self.match_path {
-                for t in &self.name_terms {
-                    active_terms.push(t.as_str());
+                if let Some(ref joined) = self.full_name_joined {
+                    joined_slice = [joined.as_str()];
+                    active_terms.extend_from_slice(&joined_slice);
+                } else {
+                    for t in &self.name_terms {
+                        active_terms.push(t.as_str());
+                    }
                 }
             }
+        } else if let Some(ref joined) = self.full_name_joined {
+            joined_slice = [joined.as_str()];
+            active_terms.extend_from_slice(&joined_slice);
         } else {
             for t in &self.name_terms {
                 active_terms.push(t.as_str());
@@ -185,8 +239,12 @@ impl HighlightMatcher {
         }
 
         for term in active_terms {
-            collect_term_byte_spans(text, term, self.match_case, self.whole_word, &mut byte_spans);
-            if self.pinyin && !self.match_case && !self.whole_word && !text.is_ascii() {
+            collect_term_byte_spans(text, term, self.match_case, self.whole_mode, &mut byte_spans);
+            if self.pinyin
+                && !self.match_case
+                && self.whole_mode == WholeMatchMode::Off
+                && !text.is_ascii()
+            {
                 lighthing_core::find_pinyin_byte_spans(text, term, &mut byte_spans);
             }
         }
@@ -257,12 +315,26 @@ fn collect_term_byte_spans(
     text: &str,
     term: &str,
     match_case: bool,
-    whole_word: bool,
+    whole_mode: WholeMatchMode,
     out: &mut Vec<(usize, usize)>,
 ) {
     if term.is_empty() {
         return;
     }
+    if whole_mode == WholeMatchMode::FullName {
+        let eq = if match_case {
+            text == term
+        } else if text.is_ascii() && term.is_ascii() {
+            text.eq_ignore_ascii_case(term)
+        } else {
+            text.to_lowercase() == term.to_lowercase()
+        };
+        if eq {
+            out.push((0, text.len()));
+        }
+        return;
+    }
+    let whole_word = whole_mode == WholeMatchMode::Word;
     if match_case {
         let mut off = 0usize;
         while let Some(pos) = text[off..].find(term) {
@@ -335,29 +407,50 @@ mod tests {
 
     #[test]
     fn highlight_spans_and_cjk_utf16() {
-        let m = HighlightMatcher::from_query("ext:v fpga !old path:Specs", false, false, false, false, false);
+        let m = HighlightMatcher::from_query(
+            "ext:v fpga !old path:Specs",
+            false,
+            WholeMatchMode::Off,
+            false,
+            false,
+            false,
+        );
         assert!(m.is_active());
         assert_eq!(m.find_utf16_spans("FPGA_spi_fpga.v", false), vec![(0, 4), (9, 13)]);
         assert_eq!(m.find_utf16_spans("old_fpga.v", false), vec![(4, 8)]);
         assert!(m.find_utf16_spans("D:\\Specs\\FPGA", true) == vec![(3, 8)]);
 
-        let m2 = HighlightMatcher::from_query("设计", false, false, false, false, false);
+        let m2 = HighlightMatcher::from_query("设计", false, WholeMatchMode::Off, false, false, false);
         let text = "项目架构设计文档.pdf";
         assert_eq!(m2.find_utf16_spans(text, false), vec![(4, 6)]);
 
-        let m_ww = HighlightMatcher::from_query("fpga", false, true, false, false, false);
+        let m_ww = HighlightMatcher::from_query("fpga", false, WholeMatchMode::Word, false, false, false);
         assert!(m_ww.find_utf16_spans("fpga_top.v", false).is_empty());
         assert_eq!(m_ww.find_utf16_spans("fpga-top.v", false), vec![(0, 4)]);
 
-        let m_py = HighlightMatcher::from_query("fpga wd", false, false, false, false, true);
+        let m_full = HighlightMatcher::from_query(
+            "Program Files",
+            false,
+            WholeMatchMode::FullName,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(m_full.find_utf16_spans("Program Files", false), vec![(0, 13)]);
+        assert!(m_full.find_utf16_spans("Program Files (x86)", false).is_empty());
+
+        let m_py = HighlightMatcher::from_query("fpga wd", false, WholeMatchMode::Off, false, false, true);
         assert_eq!(
             m_py.find_utf16_spans("FPGA设计文档.pdf", false),
             vec![(0, 4), (6, 8)]
         );
-        let m_py_full = HighlightMatcher::from_query("wendang", false, false, false, false, true);
+        let m_py_full = HighlightMatcher::from_query("wendang", false, WholeMatchMode::Off, false, false, true);
         assert_eq!(
             m_py_full.find_utf16_spans("FPGA设计文档.pdf", false),
             vec![(6, 8)]
         );
+
+        let m_wc = HighlightMatcher::from_query("*.docx", false, WholeMatchMode::Off, false, false, false);
+        assert_eq!(m_wc.find_utf16_spans("report.docx", false), vec![(6, 11)]);
     }
 }

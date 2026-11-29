@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lighthing_core::{ExcludeConfig, FutureMtimeMode, StorageMode};
+use lighthing_core::{ExcludeConfig, FutureMtimeMode, StorageMode, WholeMatchMode};
 use lighthing_ntfs::SyncThrottlePolicy;
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +66,33 @@ pub enum EnterScrollAlign {
     Bottom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidePos {
+    #[default]
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewDock {
+    #[default]
+    Left,
+    Bottom,
+    Right,
+}
+
+impl PreviewDock {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Left => Self::Bottom,
+            Self::Bottom => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncThrottleConfig {
@@ -126,7 +153,8 @@ pub struct AppConfig {
     pub show_quick_select_col: bool,
     pub pinyin_search: bool,
     pub match_case: bool,
-    pub whole_word: bool,
+    #[serde(alias = "whole_word")]
+    pub whole_mode: WholeMatchMode,
     pub match_path: bool,
     pub regex: bool,
     pub filter_index: usize,
@@ -146,16 +174,21 @@ pub struct AppConfig {
     pub language: String,
     pub status_bar_style: StatusBarStyle,
     pub filter_indicator: FilterIndicatorStyle,
+    pub filter_position: SidePos,
     pub context_menu_mode: ContextMenuMode,
     pub shell_menu_warmup: bool,
     pub global_hotkey: String,
     pub global_hotkey_show: String,
     pub global_hotkey_new: String,
     pub show_preview_panel: bool,
+    pub preview_side: PreviewDock,
     pub preview_panel_width: i32,
+    pub preview_panel_height: i32,
     pub preview_shell_handler: bool,
     pub preview_max_text_kb: usize,
     pub preview_auto_fit_path: bool,
+    pub preview_word_wrap: bool,
+    pub preview_hover_full_line: bool,
     pub ui_font_size: i32,
     pub window_width: i32,
     pub window_height: i32,
@@ -406,11 +439,21 @@ pub struct ShortcutConfig {
     pub sort_modified: String,
     pub refresh: String,
     pub toggle_preview: String,
+    pub flip_preview_side: String,
     pub open_options: String,
     pub new_window: String,
     pub export_results: String,
     pub close_window: String,
     pub exit_app: String,
+    pub reset_search: String,
+    pub toggle_folders_first: String,
+    pub cycle_always_on_top: String,
+    pub toggle_storage_mode: String,
+    pub invert_sort_order: String,
+    pub open_filter_dropdown: String,
+    pub delete_by_wsl: String,
+    pub toggle_pause_sync: String,
+    pub toggle_menu_bar: String,
 }
 
 impl Default for ShortcutConfig {
@@ -439,12 +482,22 @@ impl Default for ShortcutConfig {
             sort_size: String::from("Ctrl+3"),
             sort_modified: String::from("Ctrl+4"),
             refresh: String::from("F5"),
-            toggle_preview: String::from("Alt+P"),
+            toggle_preview: String::from("Alt+Shift+Q"),
+            flip_preview_side: String::from("Alt+Shift+E"),
             open_options: String::from("Ctrl+P"),
             new_window: String::from("Ctrl+N"),
             export_results: String::from("Ctrl+S"),
             close_window: String::from("Ctrl+Shift+W"),
             exit_app: String::from("Ctrl+Shift+Q"),
+            reset_search: String::from("Alt+A"),
+            toggle_folders_first: String::from("Alt+G"),
+            cycle_always_on_top: String::from("Alt+X"),
+            toggle_storage_mode: String::from("Alt+B"),
+            invert_sort_order: String::from("Alt+Shift+S"),
+            open_filter_dropdown: String::from("Alt+Shift+F"),
+            delete_by_wsl: String::from("Alt+Shift+D"),
+            toggle_pause_sync: String::from("Alt+Shift+R"),
+            toggle_menu_bar: String::from("Alt+Shift+V"),
         }
     }
 }
@@ -460,7 +513,7 @@ impl Default for AppConfig {
             show_quick_select_col: true,
             pinyin_search: true,
             match_case: false,
-            whole_word: false,
+            whole_mode: WholeMatchMode::Off,
             match_path: false,
             regex: false,
             filter_index: 0,
@@ -480,16 +533,21 @@ impl Default for AppConfig {
             language: String::from("auto"),
             status_bar_style: StatusBarStyle::Underline,
             filter_indicator: FilterIndicatorStyle::Compact,
+            filter_position: SidePos::Left,
             context_menu_mode: ContextMenuMode::Full,
             shell_menu_warmup: true,
             global_hotkey: String::from("Alt+Shift+Space"),
             global_hotkey_show: String::from("none"),
             global_hotkey_new: String::from("none"),
             show_preview_panel: false,
+            preview_side: PreviewDock::Left,
             preview_panel_width: 380,
+            preview_panel_height: 260,
             preview_shell_handler: true,
             preview_max_text_kb: 128,
             preview_auto_fit_path: true,
+            preview_word_wrap: false,
+            preview_hover_full_line: true,
             ui_font_size: 11,
             window_width: 1050,
             window_height: 640,
@@ -637,11 +695,18 @@ impl AppConfig {
                     self.match_case = b;
                 }
             }
-            "whole_word" => {
-                if let Some(b) = parse_ini_bool(val) {
-                    self.whole_word = b;
+            "whole_word" | "whole_mode" => match val.trim().to_ascii_lowercase().as_str() {
+                "full" | "whole2" | "fullname" | "full-name" | "exact" | "2" => {
+                    self.whole_mode = WholeMatchMode::FullName;
                 }
-            }
+                "word" | "whole" | "1" | "true" | "yes" | "on" => {
+                    self.whole_mode = WholeMatchMode::Word;
+                }
+                "off" | "normal" | "0" | "false" | "no" => {
+                    self.whole_mode = WholeMatchMode::Off;
+                }
+                _ => {}
+            },
             "match_path" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.match_path = b;
@@ -761,6 +826,11 @@ impl AppConfig {
                 "chip" | "a" => self.filter_indicator = FilterIndicatorStyle::Chip,
                 _ => {}
             },
+            "filter_position" => match val.to_ascii_lowercase().as_str() {
+                "left" => self.filter_position = SidePos::Left,
+                "right" => self.filter_position = SidePos::Right,
+                _ => {}
+            },
             "context_menu_mode" => match val.to_ascii_lowercase().as_str() {
                 "full" => self.context_menu_mode = ContextMenuMode::Full,
                 "fast" => self.context_menu_mode = ContextMenuMode::Fast,
@@ -785,9 +855,20 @@ impl AppConfig {
                     self.show_preview_panel = b;
                 }
             }
+            "preview_side" => match val.to_ascii_lowercase().as_str() {
+                "left" => self.preview_side = PreviewDock::Left,
+                "bottom" | "down" => self.preview_side = PreviewDock::Bottom,
+                "right" => self.preview_side = PreviewDock::Right,
+                _ => {}
+            },
             "preview_panel_width" => {
                 if let Ok(n) = val.parse::<i32>() {
                     self.preview_panel_width = n.clamp(200, 1200);
+                }
+            }
+            "preview_panel_height" => {
+                if let Ok(n) = val.parse::<i32>() {
+                    self.preview_panel_height = n.clamp(140, 900);
                 }
             }
             "preview_shell_handler" => {
@@ -803,6 +884,16 @@ impl AppConfig {
             "preview_auto_fit_path" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.preview_auto_fit_path = b;
+                }
+            }
+            "preview_word_wrap" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.preview_word_wrap = b;
+                }
+            }
+            "preview_hover_full_line" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.preview_hover_full_line = b;
                 }
             }
             "font_size" => {
@@ -901,11 +992,21 @@ impl AppConfig {
             "sort_modified" => &mut s.sort_modified,
             "refresh" => &mut s.refresh,
             "toggle_preview" => &mut s.toggle_preview,
+            "flip_preview_side" => &mut s.flip_preview_side,
             "open_options" => &mut s.open_options,
             "new_window" => &mut s.new_window,
             "export_results" => &mut s.export_results,
             "close_window" => &mut s.close_window,
             "exit_app" => &mut s.exit_app,
+            "reset_search" => &mut s.reset_search,
+            "toggle_folders_first" => &mut s.toggle_folders_first,
+            "cycle_always_on_top" => &mut s.cycle_always_on_top,
+            "toggle_storage_mode" => &mut s.toggle_storage_mode,
+            "invert_sort_order" => &mut s.invert_sort_order,
+            "open_filter_dropdown" => &mut s.open_filter_dropdown,
+            "delete_by_wsl" => &mut s.delete_by_wsl,
+            "toggle_pause_sync" => &mut s.toggle_pause_sync,
+            "toggle_menu_bar" => &mut s.toggle_menu_bar,
             _ => return,
         };
         *dst = val.to_string();
@@ -1028,6 +1129,20 @@ impl AppConfig {
             FilterIndicatorStyle::Compact => "compact",
             FilterIndicatorStyle::Chip => "chip",
         };
+        let filter_pos = match self.filter_position {
+            SidePos::Left => "left",
+            SidePos::Right => "right",
+        };
+        let preview_side = match self.preview_side {
+            PreviewDock::Left => "left",
+            PreviewDock::Bottom => "bottom",
+            PreviewDock::Right => "right",
+        };
+        let whole_str = match self.whole_mode {
+            WholeMatchMode::Off => "off",
+            WholeMatchMode::Word => "word",
+            WholeMatchMode::FullName => "full",
+        };
         let ctx_mode = match self.context_menu_mode {
             ContextMenuMode::Full => "full",
             ContextMenuMode::Fast => "fast",
@@ -1065,13 +1180,16 @@ highlight_style = {hl}
 status_bar_style = {sb_style}
 ; compact | chip
 filter_indicator = {filter_ind}
+; left | right
+filter_position = {filter_pos}
 show_menu_bar = {}
 show_filter_bar = {}
 show_status_bar = {}
 show_quick_select_col = {}
 pinyin_search = {}
 match_case = {}
-whole_word = {}
+; off | word | full
+whole_word = {whole_str}
 match_path = {}
 regex = {}
 filter_index = {}
@@ -1097,10 +1215,15 @@ always_on_top = {ontop}
 context_menu_mode = {ctx_mode}
 shell_menu_warmup = {}
 show_preview_panel = {}
+; left | bottom | right
+preview_side = {preview_side}
 preview_panel_width = {}
+preview_panel_height = {}
 preview_shell_handler = {}
 preview_max_text_kb = {}
 preview_auto_fit_path = {}
+preview_word_wrap = {}
+preview_hover_full_line = {}
 font_size = {}
 window_width = {}
 window_height = {}
@@ -1138,11 +1261,21 @@ sort_size = {}
 sort_modified = {}
 refresh = {}
 toggle_preview = {}
+flip_preview_side = {}
 open_options = {}
 new_window = {}
 export_results = {}
 close_window = {}
 exit_app = {}
+reset_search = {}
+toggle_folders_first = {}
+cycle_always_on_top = {}
+toggle_storage_mode = {}
+invert_sort_order = {}
+open_filter_dropdown = {}
+delete_by_wsl = {}
+toggle_pause_sync = {}
+toggle_menu_bar = {}
 
 [SyncThrottle]
 enable_burst_cooldown = {}
@@ -1170,7 +1303,6 @@ include_only_files = {}
             self.show_quick_select_col,
             self.pinyin_search,
             self.match_case,
-            self.whole_word,
             self.match_path,
             self.regex,
             self.filter_index,
@@ -1186,9 +1318,12 @@ include_only_files = {}
             self.shell_menu_warmup,
             self.show_preview_panel,
             self.preview_panel_width.clamp(200, 1200),
+            self.preview_panel_height.clamp(140, 900),
             self.preview_shell_handler,
             self.preview_max_text_kb.clamp(16, 1024),
             self.preview_auto_fit_path,
+            self.preview_word_wrap,
+            self.preview_hover_full_line,
             self.ui_font_size.clamp(9, 16),
             self.window_width.clamp(640, 3840),
             self.window_height.clamp(400, 2160),
@@ -1221,11 +1356,21 @@ include_only_files = {}
             sc.sort_modified,
             sc.refresh,
             sc.toggle_preview,
+            sc.flip_preview_side,
             sc.open_options,
             sc.new_window,
             sc.export_results,
             sc.close_window,
             sc.exit_app,
+            sc.reset_search,
+            sc.toggle_folders_first,
+            sc.cycle_always_on_top,
+            sc.toggle_storage_mode,
+            sc.invert_sort_order,
+            sc.open_filter_dropdown,
+            sc.delete_by_wsl,
+            sc.toggle_pause_sync,
+            sc.toggle_menu_bar,
             st.enable_burst_cooldown,
             st.burst_ops_per_sec_threshold,
             st.burst_settle_secs,
@@ -1333,7 +1478,11 @@ include_only_files = {}
                 }
                 "match_whole_word" => {
                     if let Some(b) = parse_ini_bool(val) {
-                        self.whole_word = b;
+                        self.whole_mode = if b {
+                            WholeMatchMode::Word
+                        } else {
+                            WholeMatchMode::Off
+                        };
                         applied += 1;
                     }
                 }
@@ -1486,16 +1635,21 @@ mod tests {
             highlight_style: HighlightStyle::AmberBlock,
             status_bar_style: StatusBarStyle::Blue,
             filter_indicator: FilterIndicatorStyle::Chip,
+            filter_position: SidePos::Right,
             context_menu_mode: ContextMenuMode::Fast,
             shell_menu_warmup: false,
             global_hotkey: "Ctrl+Alt+Space".into(),
             global_hotkey_show: "Ctrl+Shift+Space".into(),
             global_hotkey_new: "Win+`".into(),
             show_preview_panel: true,
+            preview_side: PreviewDock::Bottom,
             preview_panel_width: 440,
+            preview_panel_height: 300,
             preview_shell_handler: false,
             preview_max_text_kb: 256,
             preview_auto_fit_path: false,
+            preview_word_wrap: true,
+            preview_hover_full_line: false,
             ui_font_size: 12,
             window_width: 1120,
             window_height: 700,
@@ -1504,7 +1658,7 @@ mod tests {
             custom_folders: vec![r"E:\Work".into(), r"F:\Media".into()],
             language: "zh-CN".into(),
             match_case: true,
-            whole_word: true,
+            whole_mode: WholeMatchMode::FullName,
             match_path: true,
             regex: true,
             filter_index: 4,

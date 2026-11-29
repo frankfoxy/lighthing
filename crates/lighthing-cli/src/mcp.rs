@@ -77,6 +77,10 @@ fn build_search_opts(args: &Value, default_limit: usize, compute_total_size: boo
             .get("whole_word")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        whole_name: args
+            .get("whole_name")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         match_path: args
             .get("match_path")
             .and_then(Value::as_bool)

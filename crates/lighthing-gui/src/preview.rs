@@ -11,14 +11,14 @@ use windows_sys::core::{GUID, PCWSTR};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Globalization::MultiByteToWideChar;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDIBits, GetObjectW,
-    GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, SelectObject, SetBkMode,
-    SetStretchBltMode, SetTextColor, StretchDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
-    HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
+    GetDIBits, GetObjectW, GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, LineTo,
+    MoveToEx, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode, SetStretchBltMode,
+    SetTextColor, StretchDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HALFTONE, HBITMAP, HDC, HFONT,
+    HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     BitmapData, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromScan0,
@@ -32,9 +32,14 @@ use windows_sys::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::SetScrollInfo;
+use windows_sys::Win32::UI::Controls::{
+    SetScrollInfo, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
+    TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX,
+    TTTOOLINFOW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_MENU,
 };
 use windows_sys::Win32::UI::Shell::{
     AssocQueryStringW, SHCreateItemFromParsingName, SHCreateMemStream, SHCreateStreamOnFileEx,
@@ -42,26 +47,32 @@ use windows_sys::Win32::UI::Shell::{
     SIIGBF_THUMBNAILONLY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetScrollInfo, LoadCursorW, MoveWindow,
-    PostMessageW, RegisterClassExW, SetCursor, ShowWindow, CREATESTRUCTW, CS_DBLCLKS,
-    GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN,
-    SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE,
-    SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, WM_APP, WM_COMMAND, WM_CREATE, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_VSCROLL,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VSCROLL,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetClientRect, GetCursorPos, GetScrollInfo, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassExW, SendMessageW, SetCursor, ShowWindow, TrackPopupMenu, CREATESTRUCTW,
+    CS_DBLCLKS, GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, MF_GRAYED, MF_STRING, SB_BOTTOM,
+    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
+    SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_COMMAND, WM_CREATE, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const IDC_IBEAM_ID: usize = 32513;
 
 use crate::config::AppConfig;
 use crate::i18n::I18n;
+use crate::shell::copy_text_to_clipboard;
 use crate::theme::{
     apply_control_theme, create_micro_font_bold, create_ui_font, create_ui_font_bold, rgb, scale,
     wide, ThemePalette,
 };
 
 pub const WM_PREVIEW_READY: u32 = WM_APP + 17;
+pub const WM_PREVIEW_OPTS_CHANGED: u32 = WM_APP + 19;
 
 const CLS_PREVIEW_PANE: &str = "LighthingPreviewPane";
 const CLS_SHELL_HOST: &str = "LighthingPreviewShellHost";
@@ -333,6 +344,7 @@ pub enum PreviewContent {
     Image(DecodedImage),
     Code {
         lines: Vec<Vec<(TokenKind, String)>>,
+        plain_lines: Vec<String>,
         encoding: &'static str,
         lang: CodeLang,
         truncated: bool,
@@ -1512,9 +1524,20 @@ fn load_code_preview(path: &Path, lang: CodeLang, max_kb: usize) -> PreviewConte
 
     if let Some((text, encoding)) = decode_text_bytes(&buf) {
         let (lines, total_lines) = highlight_code_lines(&text, lang);
+        let plain_lines: Vec<String> = lines
+            .iter()
+            .map(|toks| {
+                let mut s = String::new();
+                for (_, seg) in toks {
+                    s.push_str(seg);
+                }
+                s
+            })
+            .collect();
         let truncated = truncated_by_bytes || total_lines > lines.len();
         PreviewContent::Code {
             lines,
+            plain_lines,
             encoding,
             lang,
             truncated,
@@ -1689,11 +1712,207 @@ fn fmt_mtime_short(sec: i64) -> String {
     format!("{yr:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
+#[derive(Clone, Debug)]
+struct VisualCodeRow {
+    line_idx: usize,
+    is_first_wrap: bool,
+    char_start: usize,
+    char_end: usize,
+    segs: Vec<(TokenKind, String)>,
+    overflowed: bool,
+}
+
+fn slice_tokens_by_chars(
+    toks: &[(TokenKind, String)],
+    char_start: usize,
+    char_end: usize,
+) -> Vec<(TokenKind, String)> {
+    let mut out: Vec<(TokenKind, String)> = Vec::new();
+    let mut cur = 0usize;
+    for (kind, seg) in toks {
+        let len = seg.chars().count();
+        let tok_end = cur + len;
+        if tok_end > char_start && cur < char_end {
+            let s_off = char_start.saturating_sub(cur);
+            let e_off = char_end.min(tok_end) - cur;
+            let mut sub = String::new();
+            for (ci, ch) in seg.chars().enumerate() {
+                if ci >= s_off && ci < e_off {
+                    sub.push(ch);
+                }
+            }
+            if !sub.is_empty() {
+                if let Some((lk, ls)) = out.last_mut() {
+                    if *lk == *kind {
+                        ls.push_str(&sub);
+                        cur = tok_end;
+                        continue;
+                    }
+                }
+                out.push((*kind, sub));
+            }
+        }
+        cur = tok_end;
+    }
+    out
+}
+
+fn find_fit_char_end<F>(chars: &[char], start: usize, avail_w: i32, measure_px: &mut F) -> usize
+where
+    F: FnMut(&str) -> i32,
+{
+    let n = chars.len();
+    if start >= n {
+        return n;
+    }
+    let mut lo = start + 1;
+    let mut hi = n;
+    let mut best = lo;
+    let mut buf = String::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        buf.clear();
+        for &c in &chars[start..mid] {
+            buf.push(c);
+        }
+        if measure_px(&buf) <= avail_w {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            if mid <= start + 1 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    if best < n && best > start + 1 {
+        let search_floor = start + ((best - start) * 2) / 3;
+        for brk in (search_floor..best).rev() {
+            let ch = chars[brk];
+            if ch == ' ' || matches!(ch, ',' | ';' | ')' | ']' | '}' | '/' | '\\' | '.') {
+                return brk + 1;
+            }
+        }
+    }
+    best.max(start + 1)
+}
+
+fn build_visual_code_rows_with<F>(
+    lines: &[Vec<(TokenKind, String)>],
+    plain_lines: &[String],
+    avail_w: i32,
+    word_wrap: bool,
+    mut measure_px: F,
+) -> Vec<VisualCodeRow>
+where
+    F: FnMut(&str) -> i32,
+{
+    let mut out = Vec::with_capacity(lines.len());
+    let eff_w = avail_w.max(24);
+    for (line_idx, toks) in lines.iter().enumerate() {
+        let plain = plain_lines.get(line_idx).map(String::as_str).unwrap_or("");
+        let chars: Vec<char> = plain.chars().collect();
+        let total_chars = chars.len();
+        if total_chars == 0 || !word_wrap || measure_px(plain) <= eff_w {
+            let overflowed = !word_wrap && total_chars > 0 && measure_px(plain) > eff_w;
+            out.push(VisualCodeRow {
+                line_idx,
+                is_first_wrap: true,
+                char_start: 0,
+                char_end: total_chars,
+                segs: toks.clone(),
+                overflowed,
+            });
+            continue;
+        }
+        let mut cur = 0usize;
+        let mut first = true;
+        while cur < total_chars {
+            let end = find_fit_char_end(&chars, cur, eff_w, &mut measure_px);
+            let segs = slice_tokens_by_chars(toks, cur, end);
+            out.push(VisualCodeRow {
+                line_idx,
+                is_first_wrap: first,
+                char_start: cur,
+                char_end: end,
+                segs,
+                overflowed: false,
+            });
+            first = false;
+            cur = end;
+        }
+    }
+    out
+}
+
+fn normalized_sel(a: (usize, usize), b: (usize, usize)) -> ((usize, usize), (usize, usize)) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn extract_code_selection_text(
+    plain_lines: &[String],
+    anchor: (usize, usize),
+    caret: (usize, usize),
+) -> String {
+    if plain_lines.is_empty() {
+        return String::new();
+    }
+    let ((sl, sc), (el, ec)) = normalized_sel(anchor, caret);
+    let max_l = plain_lines.len() - 1;
+    let sl = sl.min(max_l);
+    let el = el.min(max_l);
+    if (sl, sc) == (el, ec) {
+        return String::new();
+    }
+    let slice_chars = |s: &str, a: usize, b: usize| -> String {
+        s.chars().skip(a).take(b.saturating_sub(a)).collect()
+    };
+    if sl == el {
+        return slice_chars(&plain_lines[sl], sc, ec);
+    }
+    let mut out = String::new();
+    out.push_str(&plain_lines[sl].chars().skip(sc).collect::<String>());
+    for mid in &plain_lines[(sl + 1)..el] {
+        out.push_str("\r\n");
+        out.push_str(mid);
+    }
+    out.push_str("\r\n");
+    out.push_str(&slice_chars(&plain_lines[el], 0, ec));
+    out
+}
+
+fn word_bounds_at(line: &str, char_col: usize) -> (usize, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = char_col.min(chars.len() - 1);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if !is_word(chars[idx]) {
+        return (idx, idx + 1);
+    }
+    let mut s = idx;
+    while s > 0 && is_word(chars[s - 1]) {
+        s -= 1;
+    }
+    let mut e = idx + 1;
+    while e < chars.len() && is_word(chars[e]) {
+        e += 1;
+    }
+    (s, e)
+}
+
 struct PaneState {
     owner: HWND,
     hwnd: HWND,
     hwnd_shell_host: HWND,
+    hwnd_tip: HWND,
     close_cmd_id: usize,
+    flip_side_cmd_id: usize,
     dark: bool,
     dpi: u32,
     pal: ThemePalette,
@@ -1712,9 +1931,22 @@ struct PaneState {
     shell_available: bool,
     shell_host: Option<ShellPreviewHost>,
     content: PreviewContent,
+    visual_rows: Vec<VisualCodeRow>,
+    word_wrap: bool,
+    hover_full_line: bool,
+    hovered_tip_key: Option<usize>,
+    sel_anchor: Option<(usize, usize)>,
+    sel_caret: Option<(usize, usize)>,
+    sel_dragging: bool,
+    btn_wrap_rect: RECT,
+    btn_hover_rect: RECT,
     btn_mode_rect: RECT,
+    btn_flip_rect: RECT,
     btn_close_rect: RECT,
+    hot_wrap: bool,
+    hot_hover: bool,
     hot_mode: bool,
+    hot_flip: bool,
     hot_close: bool,
     tracking_mouse: bool,
     txt_empty: String,
@@ -1788,12 +2020,108 @@ unsafe fn pane_body_rect(st: &PaneState) -> RECT {
     }
 }
 
+unsafe fn measure_mono_px(hdc: HDC, s: &str) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let w = wide(s);
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
+    sz.cx
+}
+
+unsafe fn code_avail_width(st: &PaneState) -> i32 {
+    let mut rc: RECT = std::mem::zeroed();
+    if !st.hwnd.is_null() {
+        GetClientRect(st.hwnd, &mut rc);
+    }
+    let w = (rc.right - rc.left).max(scale(220, st.dpi));
+    let gutter_w = scale(42, st.dpi);
+    (w - gutter_w - scale(24, st.dpi)).max(scale(80, st.dpi))
+}
+
+unsafe fn rebuild_visual_rows(st: &mut PaneState) {
+    let PreviewContent::Code {
+        lines,
+        plain_lines,
+        ..
+    } = &st.content
+    else {
+        st.visual_rows.clear();
+        return;
+    };
+    let avail_w = code_avail_width(st);
+    let hdc = if !st.hwnd.is_null() {
+        GetDC(st.hwnd)
+    } else {
+        null_mut()
+    };
+    if hdc.is_null() {
+        let char_w = scale(7, st.dpi).max(6);
+        st.visual_rows = build_visual_code_rows_with(
+            lines,
+            plain_lines,
+            avail_w,
+            st.word_wrap,
+            |s| s.chars().count() as i32 * char_w,
+        );
+        return;
+    }
+    let old_f = SelectObject(hdc, st.font_mono as _);
+    st.visual_rows = build_visual_code_rows_with(
+        lines,
+        plain_lines,
+        avail_w,
+        st.word_wrap,
+        |s| measure_mono_px(hdc, s),
+    );
+    SelectObject(hdc, old_f);
+    ReleaseDC(st.hwnd, hdc);
+}
+
+unsafe fn hide_pane_tip(st: &mut PaneState) {
+    if st.hovered_tip_key.take().is_some() && !st.hwnd_tip.is_null() {
+        let mut ti: TTTOOLINFOW = std::mem::zeroed();
+        ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+        ti.hwnd = st.hwnd;
+        ti.uId = 1;
+        SendMessageW(st.hwnd_tip, TTM_TRACKACTIVATE, 0, &ti as *const _ as LPARAM);
+    }
+}
+
+unsafe fn show_pane_tip(st: &mut PaneState, key: usize, text: &str, client_x: i32, client_y: i32, use_mono: bool) {
+    if st.hwnd_tip.is_null() || text.is_empty() {
+        return;
+    }
+    let font = if use_mono { st.font_mono } else { st.font_ui };
+    if !font.is_null() {
+        SendMessageW(st.hwnd_tip, WM_SETFONT, font as WPARAM, 0);
+    }
+    let mut pt = POINT { x: client_x, y: client_y };
+    ClientToScreen(st.hwnd, &mut pt);
+    let lp = ((pt.x & 0xFFFF) as u32 | (((pt.y & 0xFFFF) as u32) << 16)) as LPARAM;
+    if st.hovered_tip_key != Some(key) {
+        let mut wt = wide(text);
+        let mut ti: TTTOOLINFOW = std::mem::zeroed();
+        ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+        ti.hwnd = st.hwnd;
+        ti.uId = 1;
+        ti.lpszText = wt.as_mut_ptr();
+        SendMessageW(st.hwnd_tip, TTM_UPDATETIPTEXTW, 0, &ti as *const _ as LPARAM);
+        SendMessageW(st.hwnd_tip, TTM_TRACKPOSITION, 0, lp);
+        SendMessageW(st.hwnd_tip, TTM_TRACKACTIVATE, 1, &ti as *const _ as LPARAM);
+        st.hovered_tip_key = Some(key);
+    } else {
+        SendMessageW(st.hwnd_tip, TTM_TRACKPOSITION, 0, lp);
+    }
+}
+
 unsafe fn sync_pane_scrollbar(st: &mut PaneState) {
     let body = pane_body_rect(st);
     let body_h = (body.bottom - body.top - scale(26, st.dpi)).max(st.line_height);
     let visible_lines = (body_h / st.line_height.max(12)).max(1) as usize;
     let total_lines = match &st.content {
-        PreviewContent::Code { lines, .. } => lines.len(),
+        PreviewContent::Code { .. } => st.visual_rows.len(),
         PreviewContent::Folder { entries, .. } => entries.len(),
         _ => 0,
     };
@@ -1952,34 +2280,62 @@ unsafe fn paint_pane(st: &mut PaneState) {
     SelectObject(hdc, old_pen);
     DeleteObject(pen as _);
 
-    // Header buttons
+    // Header buttons (right-to-left): [×] [⇄] [Shell] [⋯] [↩]
     let btn_sz = scale(22, dpi);
     let pad = scale(8, dpi);
-    let close_x = (w - pad - btn_sz).max(pad);
+    let gap_x = scale(4, dpi);
     let btn_y = (hdr_h - btn_sz) / 2;
-    st.btn_close_rect = RECT {
-        left: close_x,
-        top: btn_y,
-        right: close_x + btn_sz,
-        bottom: btn_y + btn_sz,
+    let mut right_edge = (w - pad).max(pad + btn_sz);
+
+    let alloc_btn = |right: &mut i32, bw: i32| -> RECT {
+        let x0 = (*right - bw).max(pad);
+        let rc_b = RECT { left: x0, top: btn_y, right: x0 + bw, bottom: btn_y + btn_sz };
+        *right = x0 - gap_x;
+        rc_b
     };
-    if st.hot_close {
-        let bh = CreateSolidBrush(if st.dark { rgb(60, 62, 68) } else { rgb(225, 228, 232) });
-        FillRect(hdc, &st.btn_close_rect, bh);
-        DeleteObject(bh as _);
-    }
+
+    st.btn_close_rect = alloc_btn(&mut right_edge, btn_sz);
+    st.btn_flip_rect = alloc_btn(&mut right_edge, btn_sz);
 
     let show_mode_btn = st.shell_available && !st.current_is_dir;
-    let mut title_right = close_x - scale(6, dpi);
     if show_mode_btn {
-        let bw = scale(54, dpi);
-        let mx = (close_x - scale(6, dpi) - bw).max(pad);
-        st.btn_mode_rect = RECT {
-            left: mx,
-            top: btn_y,
-            right: mx + bw,
-            bottom: btn_y + btn_sz,
-        };
+        st.btn_mode_rect = alloc_btn(&mut right_edge, scale(52, dpi));
+    } else {
+        st.btn_mode_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    }
+
+    let is_code = matches!(st.content, PreviewContent::Code { .. });
+    if is_code {
+        st.btn_hover_rect = alloc_btn(&mut right_edge, btn_sz);
+        st.btn_wrap_rect = alloc_btn(&mut right_edge, btn_sz);
+    } else {
+        st.btn_hover_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        st.btn_wrap_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    }
+    let title_right = right_edge;
+
+    let fill_pill = |rc_b: &RECT, col: u32| {
+        if rc_b.right > rc_b.left {
+            let bp = CreateSolidBrush(col);
+            FillRect(hdc, rc_b, bp);
+            DeleteObject(bp as _);
+        }
+    };
+
+    if st.hot_close {
+        fill_pill(&st.btn_close_rect, if st.dark { rgb(95, 36, 40) } else { rgb(239, 198, 198) });
+    }
+    fill_pill(
+        &st.btn_flip_rect,
+        if st.hot_flip {
+            if st.dark { rgb(58, 66, 82) } else { rgb(219, 230, 245) }
+        } else if st.dark {
+            rgb(38, 40, 46)
+        } else {
+            rgb(230, 233, 238)
+        },
+    );
+    if show_mode_btn {
         let pill_bg = if st.hot_mode {
             if st.dark { rgb(58, 66, 82) } else { rgb(219, 230, 245) }
         } else if matches!(st.content, PreviewContent::ShellActive { .. }) {
@@ -1989,22 +2345,75 @@ unsafe fn paint_pane(st: &mut PaneState) {
         } else {
             rgb(230, 233, 238)
         };
-        let bp = CreateSolidBrush(pill_bg);
-        FillRect(hdc, &st.btn_mode_rect, bp);
-        DeleteObject(bp as _);
-        title_right = mx - scale(6, dpi);
-    } else {
-        st.btn_mode_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        fill_pill(&st.btn_mode_rect, pill_bg);
+    }
+    if is_code {
+        let hover_active = st.hover_full_line && !st.word_wrap;
+        let h_bg = if st.hot_hover {
+            if st.dark { rgb(72, 54, 24) } else { rgb(248, 226, 184) }
+        } else if hover_active {
+            if st.dark { rgb(66, 42, 14) } else { rgb(254, 235, 198) }
+        } else if st.hover_full_line {
+            if st.dark { rgb(46, 38, 26) } else { rgb(242, 234, 218) }
+        } else if st.dark {
+            rgb(38, 40, 46)
+        } else {
+            rgb(230, 233, 238)
+        };
+        fill_pill(&st.btn_hover_rect, h_bg);
+
+        let w_bg = if st.hot_wrap {
+            if st.dark { rgb(46, 82, 132) } else { rgb(205, 224, 250) }
+        } else if st.word_wrap {
+            if st.dark { rgb(27, 58, 97) } else { rgb(219, 234, 254) }
+        } else if st.dark {
+            rgb(38, 40, 46)
+        } else {
+            rgb(230, 233, 238)
+        };
+        fill_pill(&st.btn_wrap_rect, w_bg);
     }
 
     SetBkMode(hdc, TRANSPARENT as i32);
 
-    // Draw close glyph
+    // Draw button glyphs
     let old_f = SelectObject(hdc, st.font_bold as _);
-    SetTextColor(hdc, fg_muted);
+    SetTextColor(hdc, if st.hot_close { rgb(255, 255, 255) } else { fg_muted });
     let x_str = wide("×");
     let mut r_close = st.btn_close_rect;
     DrawTextW(hdc, x_str.as_ptr(), (x_str.len() - 1) as i32, &mut r_close, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SetTextColor(hdc, if st.hot_flip { fg_main } else { fg_muted });
+    let f_str = wide("⇄");
+    let mut r_flip = st.btn_flip_rect;
+    DrawTextW(hdc, f_str.as_ptr(), (f_str.len() - 1) as i32, &mut r_flip, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    if is_code {
+        SelectObject(hdc, st.font_micro as _);
+        SetTextColor(
+            hdc,
+            if st.hover_full_line {
+                if st.dark { rgb(251, 191, 36) } else { rgb(180, 83, 9) }
+            } else {
+                fg_muted
+            },
+        );
+        let hv_str = wide("⋯");
+        let mut r_hv = st.btn_hover_rect;
+        DrawTextW(hdc, hv_str.as_ptr(), (hv_str.len() - 1) as i32, &mut r_hv, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SetTextColor(
+            hdc,
+            if st.word_wrap {
+                if st.dark { rgb(125, 211, 252) } else { rgb(29, 78, 216) }
+            } else {
+                fg_muted
+            },
+        );
+        let wp_str = wide("↩");
+        let mut r_wp = st.btn_wrap_rect;
+        DrawTextW(hdc, wp_str.as_ptr(), (wp_str.len() - 1) as i32, &mut r_wp, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
 
     // Draw mode pill label
     if show_mode_btn {
@@ -2151,7 +2560,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
             DrawTextW(hdc, wi.as_ptr(), (wi.len() - 1) as i32, &mut rf, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         PreviewContent::Code {
-            lines,
+            plain_lines,
             truncated,
             total_lines,
             ..
@@ -2170,27 +2579,79 @@ unsafe fn paint_pane(st: &mut PaneState) {
             FillRect(hdc, &grc, bg_g);
             DeleteObject(bg_g as _);
 
+            let sel_range = match (st.sel_anchor, st.sel_caret) {
+                (Some(a), Some(c)) if a != c => Some(normalized_sel(a, c)),
+                _ => None,
+            };
+            let sel_brush = if sel_range.is_some() {
+                CreateSolidBrush(if st.dark { rgb(38, 79, 120) } else { rgb(173, 214, 255) })
+            } else {
+                null_mut()
+            };
+
             SelectObject(hdc, st.font_mono as _);
             let lh = st.line_height.max(14);
+            let text_left = gutter_w + scale(8, dpi);
+            let text_right = (w - scale(if st.word_wrap { 6 } else { 14 }, dpi)).max(text_left);
             let mut y = body.top + scale(6, dpi);
-            for (idx, toks) in lines.iter().enumerate().skip(st.scroll_line) {
+            for vrow in st.visual_rows.iter().skip(st.scroll_line) {
                 if y >= code_bottom {
                     break;
                 }
-                let lno = format!("{:>4}", idx + 1);
-                let wlno = wide(&lno);
-                SetTextColor(hdc, fg_muted);
-                let mut rg = RECT {
-                    left: scale(2, dpi),
-                    top: y,
-                    right: gutter_w - scale(6, dpi),
-                    bottom: y + lh,
-                };
-                DrawTextW(hdc, wlno.as_ptr(), (wlno.len() - 1) as i32, &mut rg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                if vrow.is_first_wrap {
+                    let lno = format!("{:>4}", vrow.line_idx + 1);
+                    let wlno = wide(&lno);
+                    SetTextColor(hdc, fg_muted);
+                    let mut rg = RECT {
+                        left: scale(2, dpi),
+                        top: y,
+                        right: gutter_w - scale(6, dpi),
+                        bottom: y + lh,
+                    };
+                    DrawTextW(hdc, wlno.as_ptr(), (wlno.len() - 1) as i32, &mut rg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
 
-                let mut x = gutter_w + scale(8, dpi);
-                for (kind, seg) in toks {
-                    if x >= w - pad {
+                // Paint active text selection background for this visual row
+                if let (Some(((sl, sc), (el, ec))), Some(plain)) =
+                    (sel_range, plain_lines.get(vrow.line_idx))
+                {
+                    if vrow.line_idx >= sl && vrow.line_idx <= el {
+                        let req_s = if vrow.line_idx == sl { sc } else { 0 };
+                        let req_e = if vrow.line_idx == el { ec } else { usize::MAX };
+                        let row_s = req_s.clamp(vrow.char_start, vrow.char_end);
+                        let row_e = req_e.clamp(vrow.char_start, vrow.char_end);
+                        let spans_newline = vrow.line_idx < el && vrow.char_end == plain.chars().count();
+                        if row_e > row_s || spans_newline {
+                            let pre: String = plain
+                                .chars()
+                                .skip(vrow.char_start)
+                                .take(row_s - vrow.char_start)
+                                .collect();
+                            let sel_s: String = plain
+                                .chars()
+                                .skip(row_s)
+                                .take(row_e - row_s)
+                                .collect();
+                            let x0 = text_left + measure_mono_px(hdc, &pre);
+                            let mut x1 = x0 + measure_mono_px(hdc, &sel_s);
+                            if spans_newline {
+                                x1 = (x1 + scale(6, dpi)).min(text_right);
+                            }
+                            let sx0 = x0.clamp(text_left, text_right);
+                            let sx1 = x1.clamp(sx0, text_right);
+                            if sx1 > sx0 {
+                                let src = RECT { left: sx0, top: y, right: sx1, bottom: y + lh };
+                                FillRect(hdc, &src, sel_brush);
+                            }
+                        }
+                    }
+                }
+
+                let saved = SaveDC(hdc);
+                IntersectClipRect(hdc, text_left, y, text_right, (y + lh).min(code_bottom));
+                let mut x = text_left;
+                for (kind, seg) in &vrow.segs {
+                    if x >= text_right {
                         break;
                     }
                     SetTextColor(hdc, token_color(*kind, st.dark));
@@ -2201,13 +2662,36 @@ unsafe fn paint_pane(st: &mut PaneState) {
                     let mut rt_tok = RECT {
                         left: x,
                         top: y,
-                        right: (w - scale(4, dpi)).max(x),
+                        right: (x + sz.cx + 4).min(text_right),
                         bottom: y + lh,
                     };
                     DrawTextW(hdc, wseg.as_ptr(), len, &mut rt_tok, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     x += sz.cx;
                 }
+                RestoreDC(hdc, saved);
+
+                if !st.word_wrap && vrow.overflowed {
+                    SetTextColor(
+                        hdc,
+                        if st.hover_full_line {
+                            if st.dark { rgb(251, 191, 36) } else { rgb(217, 119, 6) }
+                        } else {
+                            fg_muted
+                        },
+                    );
+                    let w_ind = wide("›");
+                    let mut ri = RECT {
+                        left: text_right,
+                        top: y,
+                        right: w - scale(2, dpi),
+                        bottom: y + lh,
+                    };
+                    DrawTextW(hdc, w_ind.as_ptr(), 1, &mut ri, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
                 y += lh;
+            }
+            if !sel_brush.is_null() {
+                DeleteObject(sel_brush as _);
             }
             if *truncated {
                 let b_ft = CreateSolidBrush(hdr_bg);
@@ -2329,6 +2813,158 @@ unsafe extern "system" fn shell_host_wnd_proc(
     }
 }
 
+unsafe fn pt_in_rect(rc: &RECT, pt: POINT) -> bool {
+    rc.right > rc.left
+        && rc.bottom > rc.top
+        && pt.x >= rc.left
+        && pt.x < rc.right
+        && pt.y >= rc.top
+        && pt.y < rc.bottom
+}
+
+unsafe fn hit_test_code_pos(
+    st: &PaneState,
+    pt: POINT,
+    allow_outside_body: bool,
+) -> Option<((usize, usize), usize)> {
+    let PreviewContent::Code { plain_lines, truncated, .. } = &st.content else {
+        return None;
+    };
+    if st.visual_rows.is_empty() {
+        return None;
+    }
+    let body = pane_body_rect(st);
+    let foot_h = if *truncated { scale(22, st.dpi) } else { 0 };
+    let code_bottom = (body.bottom - foot_h).max(body.top);
+    if !allow_outside_body && (pt.y < body.top || pt.y >= code_bottom || pt.x < 0) {
+        return None;
+    }
+    let lh = st.line_height.max(14);
+    let y_start = body.top + scale(6, st.dpi);
+    let vis_idx = if pt.y <= y_start {
+        st.scroll_line
+    } else {
+        let rel = ((pt.y - y_start) / lh) as usize;
+        st.scroll_line.saturating_add(rel)
+    }
+    .min(st.visual_rows.len() - 1);
+
+    let vrow = &st.visual_rows[vis_idx];
+    let plain = plain_lines.get(vrow.line_idx)?;
+    let gutter_w = scale(42, st.dpi);
+    let text_left = gutter_w + scale(8, st.dpi);
+    if pt.x <= text_left {
+        return Some(((vrow.line_idx, vrow.char_start), vis_idx));
+    }
+
+    let rel_x = pt.x - text_left;
+    let slice: String = plain
+        .chars()
+        .skip(vrow.char_start)
+        .take(vrow.char_end.saturating_sub(vrow.char_start))
+        .collect();
+    let chars: Vec<char> = slice.chars().collect();
+    if chars.is_empty() {
+        return Some(((vrow.line_idx, vrow.char_start), vis_idx));
+    }
+
+    let hdc = if !st.hwnd.is_null() { GetDC(st.hwnd) } else { null_mut() };
+    let mut chosen = chars.len();
+    if !hdc.is_null() {
+        let old_f = SelectObject(hdc, st.font_mono as _);
+        let mut prev_w = 0i32;
+        let mut buf = String::new();
+        for (i, ch) in chars.iter().enumerate() {
+            buf.push(*ch);
+            let w_i = measure_mono_px(hdc, &buf);
+            let mid = (prev_w + w_i) / 2;
+            if rel_x < mid {
+                chosen = i;
+                break;
+            }
+            prev_w = w_i;
+        }
+        SelectObject(hdc, old_f);
+        ReleaseDC(st.hwnd, hdc);
+    } else {
+        let char_w = scale(7, st.dpi).max(6);
+        let idx = ((rel_x + char_w / 2) / char_w) as usize;
+        chosen = idx.min(chars.len());
+    }
+    Some(((vrow.line_idx, vrow.char_start + chosen), vis_idx))
+}
+
+unsafe fn copy_selection_inner(st: &PaneState) -> bool {
+    let PreviewContent::Code { plain_lines, .. } = &st.content else {
+        return false;
+    };
+    let (Some(a), Some(c)) = (st.sel_anchor, st.sel_caret) else {
+        return false;
+    };
+    if a == c {
+        return false;
+    }
+    let txt = extract_code_selection_text(plain_lines, a, c);
+    if txt.is_empty() {
+        return false;
+    }
+    copy_text_to_clipboard(st.hwnd, &txt);
+    true
+}
+
+unsafe fn show_code_context_menu(st: &mut PaneState) {
+    if !matches!(st.content, PreviewContent::Code { .. }) {
+        return;
+    }
+    let hmenu = CreatePopupMenu();
+    if hmenu.is_null() {
+        return;
+    }
+    const IDM_COPY: usize = 1;
+    const IDM_SELECT_ALL: usize = 2;
+    let has_sel = matches!((st.sel_anchor, st.sel_caret), (Some(a), Some(c)) if a != c);
+    let lbl_copy = wide("Copy\tCtrl+C");
+    let lbl_all = wide("Select All\tCtrl+A");
+    AppendMenuW(
+        hmenu,
+        MF_STRING | if has_sel { 0 } else { MF_GRAYED },
+        IDM_COPY,
+        lbl_copy.as_ptr(),
+    );
+    AppendMenuW(hmenu, MF_STRING, IDM_SELECT_ALL, lbl_all.as_ptr());
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(
+        hmenu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        st.hwnd,
+        null(),
+    ) as usize;
+    DestroyMenu(hmenu);
+
+    match cmd {
+        IDM_COPY => {
+            copy_selection_inner(st);
+        }
+        IDM_SELECT_ALL => {
+            if let PreviewContent::Code { plain_lines, .. } = &st.content {
+                if !plain_lines.is_empty() {
+                    let last = plain_lines.len() - 1;
+                    let end_col = plain_lines[last].chars().count();
+                    st.sel_anchor = Some((0, 0));
+                    st.sel_caret = Some((last, end_col));
+                    InvalidateRect(st.hwnd, null(), 0);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn preview_pane_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2361,6 +2997,10 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                     sh.resize(RECT { left: 0, top: 0, right: bw, bottom: bh });
                 }
             }
+            hide_pane_tip(st);
+            if matches!(st.content, PreviewContent::Code { .. }) {
+                rebuild_visual_rows(st);
+            }
             sync_pane_scrollbar(st);
             InvalidateRect(hwnd, null(), 0);
             0
@@ -2370,6 +3010,16 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
             };
+            if st.sel_dragging {
+                hide_pane_tip(st);
+                if let Some((pos, _)) = hit_test_code_pos(st, pt, true) {
+                    if st.sel_caret != Some(pos) {
+                        st.sel_caret = Some(pos);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                return 0;
+            }
             if !st.tracking_mouse {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2380,49 +3030,172 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 TrackMouseEvent(&mut tme);
                 st.tracking_mouse = true;
             }
-            let hc = pt.x >= st.btn_close_rect.left
-                && pt.x < st.btn_close_rect.right
-                && pt.y >= st.btn_close_rect.top
-                && pt.y < st.btn_close_rect.bottom;
-            let hm = st.btn_mode_rect.right > st.btn_mode_rect.left
-                && pt.x >= st.btn_mode_rect.left
-                && pt.x < st.btn_mode_rect.right
-                && pt.y >= st.btn_mode_rect.top
-                && pt.y < st.btn_mode_rect.bottom;
-            SetCursor(LoadCursorW(null_mut(), if hc || hm { IDC_HAND } else { IDC_ARROW }));
-            if hc != st.hot_close || hm != st.hot_mode {
-                st.hot_close = hc;
+            let hw = pt_in_rect(&st.btn_wrap_rect, pt);
+            let hh = pt_in_rect(&st.btn_hover_rect, pt);
+            let hm = pt_in_rect(&st.btn_mode_rect, pt);
+            let hf = pt_in_rect(&st.btn_flip_rect, pt);
+            let hc = pt_in_rect(&st.btn_close_rect, pt);
+
+            if hw || hh || hm || hf || hc {
+                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                let (tip_key, tip_rc, tip_txt) = if hw {
+                    (
+                        10_001usize,
+                        st.btn_wrap_rect,
+                        if st.word_wrap {
+                            "Word Wrap: ON (click to disable)"
+                        } else {
+                            "Word Wrap: OFF (click to enable)"
+                        },
+                    )
+                } else if hh {
+                    (
+                        10_002usize,
+                        st.btn_hover_rect,
+                        if st.hover_full_line {
+                            "Hover full line on truncated rows: ON"
+                        } else {
+                            "Hover full line on truncated rows: OFF"
+                        },
+                    )
+                } else if hm {
+                    (10_003usize, st.btn_mode_rect, "Switch Built-in / Shell preview")
+                } else if hf {
+                    (10_004usize, st.btn_flip_rect, "Cycle Preview Dock: Left / Bottom / Right (Alt+Shift+E)")
+                } else {
+                    (10_005usize, st.btn_close_rect, "Close Preview (Alt+Shift+Q)")
+                };
+                show_pane_tip(st, tip_key, tip_txt, tip_rc.left, tip_rc.bottom + scale(4, st.dpi), false);
+            } else if let Some(((_, _), vis_idx)) = hit_test_code_pos(st, pt, false) {
+                SetCursor(LoadCursorW(null_mut(), IDC_IBEAM_ID as *const u16));
+                if !st.word_wrap && st.hover_full_line {
+                    let tip_data = match (&st.content, st.visual_rows.get(vis_idx)) {
+                        (PreviewContent::Code { plain_lines, .. }, Some(vrow)) if vrow.overflowed => {
+                            plain_lines
+                                .get(vrow.line_idx)
+                                .map(|s| (20_000usize.saturating_add(vrow.line_idx), s.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((key, full_line)) = tip_data {
+                        show_pane_tip(
+                            st,
+                            key,
+                            &full_line,
+                            pt.x + scale(12, st.dpi),
+                            pt.y + scale(18, st.dpi),
+                            true,
+                        );
+                    } else {
+                        hide_pane_tip(st);
+                    }
+                } else {
+                    hide_pane_tip(st);
+                }
+            } else {
+                SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                hide_pane_tip(st);
+            }
+
+            if hw != st.hot_wrap || hh != st.hot_hover || hm != st.hot_mode || hf != st.hot_flip || hc != st.hot_close {
+                st.hot_wrap = hw;
+                st.hot_hover = hh;
                 st.hot_mode = hm;
+                st.hot_flip = hf;
+                st.hot_close = hc;
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         WM_MOUSELEAVE => {
             st.tracking_mouse = false;
-            if st.hot_close || st.hot_mode {
-                st.hot_close = false;
+            hide_pane_tip(st);
+            if st.hot_wrap || st.hot_hover || st.hot_mode || st.hot_flip || st.hot_close {
+                st.hot_wrap = false;
+                st.hot_hover = false;
                 st.hot_mode = false;
+                st.hot_flip = false;
+                st.hot_close = false;
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONDOWN => {
+            SetFocus(hwnd);
+            hide_pane_tip(st);
             let pt = POINT {
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
             };
-            if pt.x >= st.btn_close_rect.left
-                && pt.x < st.btn_close_rect.right
-                && pt.y >= st.btn_close_rect.top
-                && pt.y < st.btn_close_rect.bottom
+            if pt_in_rect(&st.btn_wrap_rect, pt)
+                || pt_in_rect(&st.btn_hover_rect, pt)
+                || pt_in_rect(&st.btn_mode_rect, pt)
+                || pt_in_rect(&st.btn_flip_rect, pt)
+                || pt_in_rect(&st.btn_close_rect, pt)
             {
+                return 0;
+            }
+            if let Some((pos, _)) = hit_test_code_pos(st, pt, false) {
+                st.sel_anchor = Some(pos);
+                st.sel_caret = Some(pos);
+                st.sel_dragging = true;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            } else if st.sel_anchor.is_some() || st.sel_caret.is_some() {
+                st.sel_anchor = None;
+                st.sel_caret = None;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let pt = POINT {
+                x: (lparam as i16) as i32,
+                y: ((lparam >> 16) as i16) as i32,
+            };
+            if let Some(((lno, col), _)) = hit_test_code_pos(st, pt, false) {
+                if let PreviewContent::Code { plain_lines, .. } = &st.content {
+                    if let Some(line) = plain_lines.get(lno) {
+                        let (ws, we) = word_bounds_at(line, col);
+                        st.sel_anchor = Some((lno, ws));
+                        st.sel_caret = Some((lno, we));
+                        st.sel_dragging = false;
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if st.sel_dragging {
+                st.sel_dragging = false;
+                ReleaseCapture();
+            }
+            let pt = POINT {
+                x: (lparam as i16) as i32,
+                y: ((lparam >> 16) as i16) as i32,
+            };
+            if pt_in_rect(&st.btn_close_rect, pt) {
                 PostMessageW(st.owner, WM_COMMAND, st.close_cmd_id, 0);
-            } else if st.btn_mode_rect.right > st.btn_mode_rect.left
-                && pt.x >= st.btn_mode_rect.left
-                && pt.x < st.btn_mode_rect.right
-                && pt.y >= st.btn_mode_rect.top
-                && pt.y < st.btn_mode_rect.bottom
-            {
+            } else if pt_in_rect(&st.btn_flip_rect, pt) {
+                PostMessageW(st.owner, WM_COMMAND, st.flip_side_cmd_id, 0);
+            } else if pt_in_rect(&st.btn_wrap_rect, pt) {
+                st.word_wrap = !st.word_wrap;
+                hide_pane_tip(st);
+                rebuild_visual_rows(st);
+                sync_pane_scrollbar(st);
+                InvalidateRect(hwnd, null(), 0);
+                let flags = (st.word_wrap as usize) | ((st.hover_full_line as usize) << 1);
+                PostMessageW(st.owner, WM_PREVIEW_OPTS_CHANGED, flags, 0);
+            } else if pt_in_rect(&st.btn_hover_rect, pt) {
+                st.hover_full_line = !st.hover_full_line;
+                if !st.hover_full_line {
+                    hide_pane_tip(st);
+                }
+                InvalidateRect(hwnd, null(), 0);
+                let flags = (st.word_wrap as usize) | ((st.hover_full_line as usize) << 1);
+                PostMessageW(st.owner, WM_PREVIEW_OPTS_CHANGED, flags, 0);
+            } else if pt_in_rect(&st.btn_mode_rect, pt) {
                 st.mode_override = match &st.content {
                     PreviewContent::ShellActive { .. } => PreviewModeOverride::ForceBuiltin,
                     _ => PreviewModeOverride::ForceShell,
@@ -2438,7 +3211,43 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             }
             0
         }
+        WM_RBUTTONUP => {
+            hide_pane_tip(st);
+            show_code_context_menu(st);
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u32;
+            let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+            let alt = (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+            if ctrl && !alt {
+                if vk == b'C' as u32 {
+                    copy_selection_inner(st);
+                    return 0;
+                }
+                if vk == b'A' as u32 {
+                    if let PreviewContent::Code { plain_lines, .. } = &st.content {
+                        if !plain_lines.is_empty() {
+                            let last = plain_lines.len() - 1;
+                            let end_col = plain_lines[last].chars().count();
+                            st.sel_anchor = Some((0, 0));
+                            st.sel_caret = Some((last, end_col));
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    return 0;
+                }
+            }
+            if vk == 0x1B && (st.sel_anchor.is_some() || st.sel_caret.is_some()) {
+                st.sel_anchor = None;
+                st.sel_caret = None;
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEWHEEL => {
+            hide_pane_tip(st);
             let delta = ((wparam >> 16) as i16) as i32;
             let step = (delta / 40).abs().max(1) as usize * 3;
             if delta < 0 {
@@ -2451,6 +3260,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_VSCROLL => {
+            hide_pane_tip(st);
             let code = (wparam & 0xFFFF) as i32;
             let mut si: SCROLLINFO = std::mem::zeroed();
             si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
@@ -2479,6 +3289,10 @@ unsafe extern "system" fn preview_pane_wnd_proc(
         WM_NCDESTROY => {
             if let Some(mut sh) = st.shell_host.take() {
                 sh.unload();
+            }
+            if !st.hwnd_tip.is_null() {
+                DestroyWindow(st.hwnd_tip);
+                st.hwnd_tip = null_mut();
             }
             if !st.font_ui.is_null() {
                 DeleteObject(st.font_ui as _);
@@ -2515,6 +3329,12 @@ unsafe fn start_preview_load(
     if !force_reload && st.current_path.as_deref() == Some(path) && st.current_is_dir == is_dir {
         return;
     }
+
+    hide_pane_tip(st);
+    st.visual_rows.clear();
+    st.sel_anchor = None;
+    st.sel_caret = None;
+    st.sel_dragging = false;
 
     if let Some(mut sh) = st.shell_host.take() {
         sh.unload();
@@ -2590,10 +3410,14 @@ pub struct PreviewPane {
 }
 
 impl PreviewPane {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         parent: HWND,
         id_child: usize,
         close_cmd_id: usize,
+        flip_side_cmd_id: usize,
+        word_wrap: bool,
+        hover_full_line: bool,
         dark: bool,
         dpi: u32,
         i18n: &I18n,
@@ -2639,11 +3463,14 @@ impl PreviewPane {
             let gen_slot = Arc::new(AtomicU64::new(0));
             let tx = spawn_preview_worker(parent, Arc::clone(&gen_slot));
             let pal = ThemePalette::for_mode(dark, Default::default());
+            let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             let mut state = Box::new(PaneState {
                 owner: parent,
                 hwnd: null_mut(),
                 hwnd_shell_host: null_mut(),
+                hwnd_tip: null_mut(),
                 close_cmd_id,
+                flip_side_cmd_id,
                 dark,
                 dpi,
                 pal,
@@ -2662,9 +3489,22 @@ impl PreviewPane {
                 shell_available: false,
                 shell_host: None,
                 content: PreviewContent::Empty,
-                btn_mode_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-                btn_close_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                visual_rows: Vec::new(),
+                word_wrap,
+                hover_full_line,
+                hovered_tip_key: None,
+                sel_anchor: None,
+                sel_caret: None,
+                sel_dragging: false,
+                btn_wrap_rect: zero_rc,
+                btn_hover_rect: zero_rc,
+                btn_mode_rect: zero_rc,
+                btn_flip_rect: zero_rc,
+                btn_close_rect: zero_rc,
+                hot_wrap: false,
+                hot_hover: false,
                 hot_mode: false,
+                hot_flip: false,
                 hot_close: false,
                 tracking_mouse: false,
                 txt_empty: i18n.t("preview.empty").to_string(),
@@ -2700,6 +3540,35 @@ impl PreviewPane {
             state.hwnd = hwnd;
             apply_control_theme(hwnd, dark);
 
+            let tip_cls = TOOLTIPS_CLASSW;
+            let htip = CreateWindowExW(
+                WS_EX_TOPMOST,
+                tip_cls,
+                null(),
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            if !htip.is_null() {
+                let mut empty_txt = wide("");
+                let mut ti: TTTOOLINFOW = std::mem::zeroed();
+                ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+                ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+                ti.hwnd = hwnd;
+                ti.uId = 1;
+                ti.lpszText = empty_txt.as_mut_ptr();
+                SendMessageW(htip, TTM_ADDTOOLW, 0, &ti as *const _ as LPARAM);
+                SendMessageW(htip, TTM_SETMAXTIPWIDTH, 0, scale(540, dpi) as LPARAM);
+                apply_control_theme(htip, dark);
+            }
+            state.hwnd_tip = htip;
+
             let cls_host = wide(CLS_SHELL_HOST);
             let hhost = CreateWindowExW(
                 0,
@@ -2718,6 +3587,57 @@ impl PreviewPane {
             state.hwnd_shell_host = hhost;
             std::mem::forget(state);
             Some(Self { state_ptr: raw_ptr })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        unsafe { (*self.state_ptr).hwnd }
+    }
+
+    pub fn set_text_opts(&mut self, word_wrap: bool, hover_full_line: bool) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            let wrap_changed = st.word_wrap != word_wrap;
+            st.word_wrap = word_wrap;
+            st.hover_full_line = hover_full_line;
+            if !hover_full_line {
+                hide_pane_tip(st);
+            }
+            if wrap_changed && matches!(st.content, PreviewContent::Code { .. }) {
+                rebuild_visual_rows(st);
+                sync_pane_scrollbar(st);
+            }
+            InvalidateRect(st.hwnd, null(), 0);
+        }
+    }
+
+    pub fn copy_selection_to_clipboard(&self) -> bool {
+        unsafe { copy_selection_inner(&*self.state_ptr) }
+    }
+
+    pub fn select_all(&mut self) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            if let PreviewContent::Code { plain_lines, .. } = &st.content {
+                if !plain_lines.is_empty() {
+                    let last = plain_lines.len() - 1;
+                    let end_col = plain_lines[last].chars().count();
+                    st.sel_anchor = Some((0, 0));
+                    st.sel_caret = Some((last, end_col));
+                    InvalidateRect(st.hwnd, null(), 0);
+                }
+            }
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            if st.sel_anchor.is_some() || st.sel_caret.is_some() {
+                st.sel_anchor = None;
+                st.sel_caret = None;
+                InvalidateRect(st.hwnd, null(), 0);
+            }
         }
     }
 
@@ -2763,6 +3683,13 @@ impl PreviewPane {
             st.txt_builtin_lbl = i18n.t("preview.btn.builtin").to_string();
             st.txt_folder_lbl = i18n.t("preview.folder").to_string();
             apply_control_theme(st.hwnd, dark);
+            if !st.hwnd_tip.is_null() {
+                apply_control_theme(st.hwnd_tip, dark);
+                SendMessageW(st.hwnd_tip, TTM_SETMAXTIPWIDTH, 0, scale(540, dpi) as LPARAM);
+            }
+            if matches!(st.content, PreviewContent::Code { .. }) {
+                rebuild_visual_rows(st);
+            }
             sync_pane_scrollbar(st);
             InvalidateRect(st.hwnd, null(), 0);
         }
@@ -2802,9 +3729,14 @@ impl PreviewPane {
             if !st.hwnd_shell_host.is_null() {
                 ShowWindow(st.hwnd_shell_host, SW_HIDE);
             }
+            hide_pane_tip(st);
+            st.sel_anchor = None;
+            st.sel_caret = None;
+            st.sel_dragging = false;
             st.shell_available = res.shell_available;
             st.content = res.content;
             st.scroll_line = 0;
+            rebuild_visual_rows(st);
             sync_pane_scrollbar(st);
             InvalidateRect(st.hwnd, null(), 0);
         }
@@ -2820,9 +3752,14 @@ impl PreviewPane {
             if !st.hwnd_shell_host.is_null() {
                 ShowWindow(st.hwnd_shell_host, SW_HIDE);
             }
+            hide_pane_tip(st);
             st.current_path = None;
             st.shell_available = false;
             st.scroll_line = 0;
+            st.visual_rows.clear();
+            st.sel_anchor = None;
+            st.sel_caret = None;
+            st.sel_dragging = false;
             st.content = PreviewContent::Empty;
             sync_pane_scrollbar(st);
             InvalidateRect(st.hwnd, null(), 0);
@@ -2891,5 +3828,36 @@ mod tests {
         assert!(vlines[0].iter().any(|(k, _)| *k == TokenKind::Preproc));
         assert!(vlines[1].iter().any(|(k, s)| *k == TokenKind::Keyword && s == "module"));
         assert!(vlines[2].iter().any(|(k, s)| *k == TokenKind::Number && s == "8'hFF"));
+    }
+
+    #[test]
+    fn wrap_and_selection_extraction() {
+        let lines = vec![
+            String::from("alpha beta gamma delta"),
+            String::from("second line"),
+            String::from("third"),
+        ];
+        let toks = lines
+            .iter()
+            .map(|l| vec![(TokenKind::Normal, l.clone())])
+            .collect::<Vec<_>>();
+        let nowrap = build_visual_code_rows_with(&toks, &lines, 80, false, |s| s.chars().count() as i32 * 8);
+        assert_eq!(nowrap.len(), 3);
+        assert!(nowrap[0].overflowed);
+        assert!(!nowrap[2].overflowed);
+
+        let wrapped = build_visual_code_rows_with(&toks, &lines, 80, true, |s| s.chars().count() as i32 * 8);
+        assert!(wrapped.len() > 3);
+        assert_eq!(wrapped[0].line_idx, 0);
+        assert!(wrapped[0].is_first_wrap);
+        assert_eq!(wrapped[1].line_idx, 0);
+        assert!(!wrapped[1].is_first_wrap);
+
+        // Selection across reversed drag endpoints and multiple lines
+        let single = extract_code_selection_text(&lines, (0, 10), (0, 6));
+        assert_eq!(single, "beta");
+        let multi = extract_code_selection_text(&lines, (0, 17), (2, 3));
+        assert_eq!(multi, "delta\r\nsecond line\r\nthi");
+        assert_eq!(word_bounds_at("foo_bar(baz)", 4), (0, 7));
     }
 }

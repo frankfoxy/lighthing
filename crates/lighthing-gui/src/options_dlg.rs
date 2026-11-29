@@ -42,8 +42,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    is_run_at_startup, AppConfig, EnterScrollAlign, HighlightStyle, KeyChord, ShortcutConfig,
-    StatusBarStyle, ThemeMode,
+    is_run_at_startup, AppConfig, EnterScrollAlign, HighlightStyle, KeyChord, PreviewDock,
+    ShortcutConfig, SidePos, StatusBarStyle, ThemeMode,
 };
 use crate::dialogs::{
     center_on_parent, edit_text, find_existing_dialog, register_hotkey_capture_edit,
@@ -99,6 +99,7 @@ const ID_GEN_CLOSE_EXEC: usize = 1108;
 const ID_GEN_ENTER_TOP: usize = 1109;
 const ID_GEN_QUOTE_PATH: usize = 1110;
 const ID_GEN_FOLDERS_FIRST: usize = 1111;
+const ID_GEN_FILTER_POS: usize = 1113;
 
 // Keyboard tab
 const ID_KB_TOGGLE_EDIT: usize = 1201;
@@ -124,6 +125,10 @@ const ID_PRV_SHELL: usize = 1302;
 const ID_PRV_FIT_PATH: usize = 1303;
 const ID_PRV_WIDTH: usize = 1304;
 const ID_PRV_MAXKB: usize = 1305;
+const ID_PRV_DOCK: usize = 1306;
+const ID_PRV_HEIGHT: usize = 1307;
+const ID_PRV_WRAP: usize = 1308;
+const ID_PRV_HOVER: usize = 1309;
 
 // Indexes & Exclude tab
 const ID_IDX_MODE: usize = 1401;
@@ -153,21 +158,31 @@ const COMMANDS: &[CmdDesc] = &[
     CmdDesc { label: "Edit | Copy Full Path(s)", get: |s| &s.copy_path, set: |s, v| s.copy_path = v },
     CmdDesc { label: "Edit | Copy Name(s)", get: |s| &s.copy_name, set: |s, v| s.copy_name = v },
     CmdDesc { label: "Edit | Copy WSL Path(s)", get: |s| &s.copy_wsl_path, set: |s, v| s.copy_wsl_path = v },
+    CmdDesc { label: "Edit | Force Delete via WSL...", get: |s| &s.delete_by_wsl, set: |s, v| s.delete_by_wsl = v },
     CmdDesc { label: "Edit | Focus Search Box", get: |s| &s.focus_search, set: |s, v| s.focus_search = v },
     CmdDesc { label: "View | Preview Panel", get: |s| &s.toggle_preview, set: |s, v| s.toggle_preview = v },
+    CmdDesc { label: "View | Cycle Preview Dock (Left / Bottom / Right)", get: |s| &s.flip_preview_side, set: |s, v| s.flip_preview_side = v },
+    CmdDesc { label: "View | Toggle Menu Bar", get: |s| &s.toggle_menu_bar, set: |s, v| s.toggle_menu_bar = v },
+    CmdDesc { label: "View | Always on Top (Cycle)", get: |s| &s.cycle_always_on_top, set: |s, v| s.cycle_always_on_top = v },
+    CmdDesc { label: "View | Folders First", get: |s| &s.toggle_folders_first, set: |s, v| s.toggle_folders_first = v },
+    CmdDesc { label: "View | Invert Sort Direction", get: |s| &s.invert_sort_order, set: |s, v| s.invert_sort_order = v },
     CmdDesc { label: "View | Sort by Name", get: |s| &s.sort_name, set: |s, v| s.sort_name = v },
     CmdDesc { label: "View | Sort by Path", get: |s| &s.sort_path, set: |s, v| s.sort_path = v },
     CmdDesc { label: "View | Sort by Size", get: |s| &s.sort_size, set: |s, v| s.sort_size = v },
     CmdDesc { label: "View | Sort by Date Modified", get: |s| &s.sort_modified, set: |s, v| s.sort_modified = v },
     CmdDesc { label: "View | Refresh", get: |s| &s.refresh, set: |s, v| s.refresh = v },
     CmdDesc { label: "Search | Focus Filter", get: |s| &s.focus_filter, set: |s, v| s.focus_filter = v },
-    CmdDesc { label: "Search | Toggle Folder Only", get: |s| &s.toggle_folder_only, set: |s, v| s.toggle_folder_only = v },
+    CmdDesc { label: "Search | Open Filter Dropdown", get: |s| &s.open_filter_dropdown, set: |s, v| s.open_filter_dropdown = v },
+    CmdDesc { label: "Search | Cycle Filter (Folder / File / All)", get: |s| &s.toggle_folder_only, set: |s, v| s.toggle_folder_only = v },
+    CmdDesc { label: "Search | Reset Search & Modifiers", get: |s| &s.reset_search, set: |s, v| s.reset_search = v },
     CmdDesc { label: "Search | Match Path", get: |s| &s.toggle_match_path, set: |s, v| s.toggle_match_path = v },
-    CmdDesc { label: "Search | Match Whole Words", get: |s| &s.toggle_whole_word, set: |s, v| s.toggle_whole_word = v },
+    CmdDesc { label: "Search | Cycle Whole Match (Off / Word / Full Name)", get: |s| &s.toggle_whole_word, set: |s, v| s.toggle_whole_word = v },
     CmdDesc { label: "Search | Match Case", get: |s| &s.toggle_match_case, set: |s, v| s.toggle_match_case = v },
     CmdDesc { label: "Search | Regular Expressions", get: |s| &s.toggle_regex, set: |s, v| s.toggle_regex = v },
     CmdDesc { label: "Search | Pinyin Search", get: |s| &s.toggle_pinyin, set: |s, v| s.toggle_pinyin = v },
     CmdDesc { label: "History | Run History...", get: |s| &s.run_history, set: |s, v| s.run_history = v },
+    CmdDesc { label: "Index | Toggle Hybrid / In-RAM Mode", get: |s| &s.toggle_storage_mode, set: |s, v| s.toggle_storage_mode = v },
+    CmdDesc { label: "Index | Pause / Resume Live Sync", get: |s| &s.toggle_pause_sync, set: |s, v| s.toggle_pause_sync = v },
     CmdDesc { label: "Index | Index Statistics...", get: |s| &s.index_info, set: |s, v| s.index_info = v },
     CmdDesc { label: "Tools | Options...", get: |s| &s.open_options, set: |s, v| s.open_options = v },
 ];
@@ -204,6 +219,7 @@ struct OptionsState {
     hwnd_hl: HWND,
     hwnd_sb: HWND,
     hwnd_scroll: HWND,
+    hwnd_filter_pos: HWND,
     hwnd_font_size: HWND,
     hwnd_startup: HWND,
     hwnd_ime: HWND,
@@ -226,9 +242,13 @@ struct OptionsState {
 
     // Preview
     hwnd_prv_show: HWND,
+    hwnd_prv_dock: HWND,
     hwnd_prv_shell: HWND,
     hwnd_prv_fit: HWND,
+    hwnd_prv_wrap: HWND,
+    hwnd_prv_hover: HWND,
     hwnd_prv_width: HWND,
+    hwnd_prv_height: HWND,
     hwnd_prv_maxkb: HWND,
 
     // Indexes
@@ -372,6 +392,11 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
         EnterScrollAlign::Bottom => 2,
     };
     SendMessageW(st.hwnd_scroll, CB_SETCURSEL, sc_idx, 0);
+    let fpos_idx = match st.cfg.filter_position {
+        SidePos::Left => 0,
+        SidePos::Right => 1,
+    };
+    SendMessageW(st.hwnd_filter_pos, CB_SETCURSEL, fpos_idx, 0);
     let fs_idx = (st.cfg.ui_font_size - 10).clamp(0, 4) as usize;
     SendMessageW(st.hwnd_font_size, CB_SETCURSEL, fs_idx, 0);
 
@@ -387,9 +412,18 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
 
     // Preview
     set_chk(st.hwnd_prv_show, st.cfg.show_preview_panel);
+    let dock_idx = match st.cfg.preview_side {
+        PreviewDock::Left => 0,
+        PreviewDock::Bottom => 1,
+        PreviewDock::Right => 2,
+    };
+    SendMessageW(st.hwnd_prv_dock, CB_SETCURSEL, dock_idx, 0);
     set_chk(st.hwnd_prv_shell, st.cfg.preview_shell_handler);
     set_chk(st.hwnd_prv_fit, st.cfg.preview_auto_fit_path);
+    set_chk(st.hwnd_prv_wrap, st.cfg.preview_word_wrap);
+    set_chk(st.hwnd_prv_hover, st.cfg.preview_hover_full_line);
     SetWindowTextW(st.hwnd_prv_width, wide(&st.cfg.preview_panel_width.to_string()).as_ptr());
+    SetWindowTextW(st.hwnd_prv_height, wide(&st.cfg.preview_panel_height.to_string()).as_ptr());
     SetWindowTextW(st.hwnd_prv_maxkb, wide(&st.cfg.preview_max_text_kb.to_string()).as_ptr());
 
     // Indexes
@@ -436,6 +470,10 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         2 => EnterScrollAlign::Bottom,
         _ => EnterScrollAlign::Center,
     };
+    st.cfg.filter_position = match SendMessageW(st.hwnd_filter_pos, CB_GETCURSEL, 0, 0) {
+        1 => SidePos::Right,
+        _ => SidePos::Left,
+    };
     let fs_sel = SendMessageW(st.hwnd_font_size, CB_GETCURSEL, 0, 0);
     if (0..=4).contains(&fs_sel) {
         st.cfg.ui_font_size = 10 + fs_sel as i32;
@@ -450,10 +488,20 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
     st.cfg.folders_first = get_chk(st.hwnd_folders_first);
 
     st.cfg.show_preview_panel = get_chk(st.hwnd_prv_show);
+    st.cfg.preview_side = match SendMessageW(st.hwnd_prv_dock, CB_GETCURSEL, 0, 0) {
+        1 => PreviewDock::Bottom,
+        2 => PreviewDock::Right,
+        _ => PreviewDock::Left,
+    };
     st.cfg.preview_shell_handler = get_chk(st.hwnd_prv_shell);
     st.cfg.preview_auto_fit_path = get_chk(st.hwnd_prv_fit);
+    st.cfg.preview_word_wrap = get_chk(st.hwnd_prv_wrap);
+    st.cfg.preview_hover_full_line = get_chk(st.hwnd_prv_hover);
     if let Ok(pw) = edit_text(st.hwnd_prv_width).trim().parse::<i32>() {
         st.cfg.preview_panel_width = pw.clamp(200, 1200);
+    }
+    if let Ok(ph) = edit_text(st.hwnd_prv_height).trim().parse::<i32>() {
+        st.cfg.preview_panel_height = ph.clamp(140, 800);
     }
     if let Ok(kb) = edit_text(st.hwnd_prv_maxkb).trim().parse::<usize>() {
         st.cfg.preview_max_text_kb = kb.clamp(16, 1024);
@@ -806,6 +854,10 @@ unsafe extern "system" fn options_wnd_proc(
 
         make_lbl(px, gy + scale(3, dpi), lbl_w, scale(20, dpi), "Enter Select Scroll:", 0, &mut ctrls);
         st.hwnd_scroll = make_combo(ID_GEN_SCROLL, ctrl_x, gy, scale(220, dpi), &["Top", "Center (Default)", "Bottom"], 0, &mut ctrls);
+        gy += row_h;
+
+        make_lbl(px, gy + scale(3, dpi), lbl_w, scale(20, dpi), "Filter Bar Position:", 0, &mut ctrls);
+        st.hwnd_filter_pos = make_combo(ID_GEN_FILTER_POS, ctrl_x, gy, scale(220, dpi), &["Left (Default)", "Right"], 0, &mut ctrls);
         gy += row_h + scale(4, dpi);
 
         st.hwnd_startup = make_chk(ID_GEN_STARTUP, px, gy, pw, "Start Lighthing on Windows startup (minimized to tray)", 0, &mut ctrls);
@@ -918,20 +970,33 @@ unsafe extern "system" fn options_wnd_proc(
 
         // --- Page 2: Preview ---
         let mut py = top_y;
-        st.hwnd_prv_show = make_chk(ID_PRV_SHOW, px, py, pw, "Show Preview Panel on the right (Alt+P)", 2, &mut ctrls);
+        st.hwnd_prv_show = make_chk(ID_PRV_SHOW, px, py, pw, "Show Preview Panel (Alt+Shift+Q)", 2, &mut ctrls);
         py += scale(28, dpi);
+
+        make_lbl(px, py + scale(3, dpi), scale(210, dpi), scale(20, dpi), "Preview Panel Dock:", 2, &mut ctrls);
+        st.hwnd_prv_dock = make_combo(ID_PRV_DOCK, px + scale(216, dpi), py, scale(180, dpi), &["Left (Default)", "Bottom", "Right"], 2, &mut ctrls);
+        py += scale(28, dpi);
+
         st.hwnd_prv_shell = make_chk(ID_PRV_SHELL, px, py, pw, "Use Windows Preview Handler for PDF / Office / SVG (out-of-process)", 2, &mut ctrls);
-        py += scale(28, dpi);
+        py += scale(26, dpi);
         st.hwnd_prv_fit = make_chk(ID_PRV_FIT_PATH, px, py, pw, "Auto-fit Path column to fill window width (no right black margin)", 2, &mut ctrls);
-        py += scale(34, dpi);
+        py += scale(26, dpi);
+        st.hwnd_prv_wrap = make_chk(ID_PRV_WRAP, px, py, pw, "Auto word-wrap long text / code lines", 2, &mut ctrls);
+        py += scale(26, dpi);
+        st.hwnd_prv_hover = make_chk(ID_PRV_HOVER, px, py, pw, "Show full-line tooltip on hover when truncated", 2, &mut ctrls);
+        py += scale(30, dpi);
 
         make_lbl(px, py + scale(3, dpi), scale(210, dpi), scale(20, dpi), "Preview Panel width (px):", 2, &mut ctrls);
         st.hwnd_prv_width = make_edit(ID_PRV_WIDTH, px + scale(216, dpi), py, scale(90, dpi), scale(23, dpi), ES_NUMBER as u32, 2, &mut ctrls);
-        py += scale(32, dpi);
+        py += scale(28, dpi);
+
+        make_lbl(px, py + scale(3, dpi), scale(210, dpi), scale(20, dpi), "Preview Panel bottom height (px):", 2, &mut ctrls);
+        st.hwnd_prv_height = make_edit(ID_PRV_HEIGHT, px + scale(216, dpi), py, scale(90, dpi), scale(23, dpi), ES_NUMBER as u32, 2, &mut ctrls);
+        py += scale(28, dpi);
 
         make_lbl(px, py + scale(3, dpi), scale(210, dpi), scale(20, dpi), "Max Code / Text preview (KiB):", 2, &mut ctrls);
         st.hwnd_prv_maxkb = make_edit(ID_PRV_MAXKB, px + scale(216, dpi), py, scale(90, dpi), scale(23, dpi), ES_NUMBER as u32, 2, &mut ctrls);
-        py += scale(38, dpi);
+        py += scale(34, dpi);
 
         make_lbl(
             px,
@@ -1369,6 +1434,7 @@ pub fn open_options_window(
         hwnd_hl: null_mut(),
         hwnd_sb: null_mut(),
         hwnd_scroll: null_mut(),
+        hwnd_filter_pos: null_mut(),
         hwnd_font_size: null_mut(),
         hwnd_startup: null_mut(),
         hwnd_ime: null_mut(),
@@ -1387,9 +1453,13 @@ pub fn open_options_window(
         hwnd_kb_list: null_mut(),
         hwnd_kb_cmd_edit: null_mut(),
         hwnd_prv_show: null_mut(),
+        hwnd_prv_dock: null_mut(),
         hwnd_prv_shell: null_mut(),
         hwnd_prv_fit: null_mut(),
+        hwnd_prv_wrap: null_mut(),
+        hwnd_prv_hover: null_mut(),
         hwnd_prv_width: null_mut(),
+        hwnd_prv_height: null_mut(),
         hwnd_prv_maxkb: null_mut(),
         hwnd_idx_mode: null_mut(),
         hwnd_idx_live: null_mut(),

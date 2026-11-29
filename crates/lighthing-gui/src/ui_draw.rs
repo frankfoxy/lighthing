@@ -1,6 +1,6 @@
 use std::ptr::null_mut;
 
-use lighthing_core::StorageMode;
+use lighthing_core::{StorageMode, WholeMatchMode};
 use lighthing_ntfs::SyncPhase;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HMENU, MENUBARINFO, MENUITEMINFOW, MIIM_STRING, OBJID_MENU,
 };
 
-use crate::config::{FilterIndicatorStyle, StatusBarStyle};
+use crate::config::{FilterIndicatorStyle, PreviewDock, StatusBarStyle};
 use crate::theme::{rgb, scale, wide};
 
 pub const WM_UAHDRAWMENU: u32 = 0x0091;
@@ -32,6 +32,7 @@ const ODS_COMBOBOXEDIT: u32 = 0x1000;
 pub enum StatusIconKind {
     Case,
     Whole,
+    WholeName,
     Path,
     Regex,
     Pinyin,
@@ -605,6 +606,14 @@ fn draw_status_vector_aa(
             let br = [p(1.4, 10.2), p(1.4, 12.8), p(12.6, 12.8), p(12.6, 10.2)];
             cv.stroke_polyline_aa(&br, false, sw, color, 1.0);
         }
+        StatusIconKind::WholeName => {
+            // Tall enclosing square brackets '[' and ']' framing centered 'ab' (Full Name / whole2)
+            let sw = (1.35 * s).max(1.1);
+            let lb = [p(0.8, 1.8), p(-1.5, 1.8), p(-1.5, 12.2), p(0.8, 12.2)];
+            let rb = [p(13.2, 1.8), p(15.5, 1.8), p(15.5, 12.2), p(13.2, 12.2)];
+            cv.stroke_polyline_aa(&lb, false, sw, color, 1.0);
+            cv.stroke_polyline_aa(&rb, false, sw, color, 1.0);
+        }
         StatusIconKind::Path => {
             let pts = [
                 p(1.5, 2.7),
@@ -712,7 +721,7 @@ pub struct StatusDrawContext<'a> {
     pub sync_label: &'a str,
     pub ram_text: &'a str,
     pub match_case: bool,
-    pub whole_word: bool,
+    pub whole_mode: WholeMatchMode,
     pub match_path: bool,
     pub regex: bool,
     pub pinyin: bool,
@@ -825,7 +834,13 @@ fn active_pill_colors(
             }
         }
         StatusBarStyle::Orange => {
-            if dark {
+            if let Some(acc) = custom_accent {
+                if dark {
+                    (rgb(251, 191, 36), 0.18, acc, 1.0, rgb(254, 243, 199), acc, None)
+                } else {
+                    (rgb(217, 119, 6), 0.14, acc, 1.0, rgb(146, 64, 14), acc, None)
+                }
+            } else if dark {
                 (
                     rgb(72, 34, 9),
                     1.0,
@@ -888,13 +903,23 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
     let mut part_colors = [fg_muted; 10];
     let mut part_y_shift = [0i32; 10];
 
-    // Parts 1..=5: icon toggle pills (Aa, ab, Path, Regex, Pinyin)
-    for (part, (active, kind)) in [
-        (1usize, (ctx.match_case, StatusIconKind::Case)),
-        (2, (ctx.whole_word, StatusIconKind::Whole)),
-        (3, (ctx.match_path, StatusIconKind::Path)),
-        (4, (ctx.regex, StatusIconKind::Regex)),
-        (5, (ctx.pinyin, StatusIconKind::Pinyin)),
+    // Parts 1..=5: icon toggle pills (Aa, ab / [ab], Path, Regex, Pinyin)
+    let whole_accent = if ctx.whole_mode == WholeMatchMode::FullName {
+        Some(if dark { rgb(251, 191, 36) } else { rgb(217, 119, 6) })
+    } else {
+        None
+    };
+    let whole_kind = if ctx.whole_mode == WholeMatchMode::FullName {
+        StatusIconKind::WholeName
+    } else {
+        StatusIconKind::Whole
+    };
+    for (part, active, accent, kind) in [
+        (1usize, ctx.match_case, None, StatusIconKind::Case),
+        (2, ctx.whole_mode != WholeMatchMode::Off, whole_accent, whole_kind),
+        (3, ctx.match_path, None, StatusIconKind::Path),
+        (4, ctx.regex, None, StatusIconKind::Regex),
+        (5, ctx.pinyin, None, StatusIconKind::Pinyin),
     ] {
         let rc = rects[part];
         if rc.right - rc.left < 8 {
@@ -907,7 +932,7 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
         let hovered = ctx.hot_part == Some(part);
 
         let icon_col = if active {
-            let (fill, fa, border, ba, _, ic, ind) = active_pill_colors(ctx.style, dark, None);
+            let (fill, fa, border, ba, tc, ic, ind) = active_pill_colors(ctx.style, dark, accent);
             cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, fill, fa);
             cv.stroke_round_rect_aa(px0, py0, px1, py1, pill_rad, 1.0, border, ba);
             if let Some(ind_col) = ind {
@@ -923,7 +948,11 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
                 );
                 part_y_shift[part] = -ind_shift;
             }
-            ic
+            if accent.is_some() {
+                tc
+            } else {
+                ic
+            }
         } else {
             if hovered {
                 cv.fill_round_rect_aa(px0, py0, px1, py1, pill_rad, hover_bg, hover_alpha);
@@ -931,11 +960,20 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
             }
             icon_muted
         };
-        part_colors[part] = icon_col;
+        part_colors[part] = if accent.is_some() && active {
+            if dark { rgb(254, 243, 199) } else { rgb(146, 64, 14) }
+        } else {
+            icon_col
+        };
+        let vec_col = if active {
+            accent.unwrap_or(icon_col)
+        } else {
+            icon_col
+        };
         let cx = (px0 + px1) * 0.5;
         let cy = (py0 + py1) * 0.5 + part_y_shift[part] as f32;
         let isz = scale(13, dpi) as f32;
-        draw_status_vector_aa(&mut cv, cx, cy, isz, kind, icon_col);
+        draw_status_vector_aa(&mut cv, cx, cy, isz, kind, vec_col);
     }
 
     // Part 6: Active Filter pill
@@ -1188,17 +1226,26 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
             );
         }
 
-        // Part 2: "ab" above └─┘ bracket
+        // Part 2: "ab" (above └─┘ when Off/Word, centered inside [ ] when FullName)
         {
             let rc = rects[2];
             SelectObject(hdc_mem, ctx.font_micro_bold as _);
             SetTextColor(hdc_mem, part_colors[2]);
             let cy = (h / 2) + part_y_shift[2];
-            let mut tr = RECT {
-                left: rc.left + scale(3, dpi),
-                top: cy - scale(10, dpi),
-                right: rc.right - scale(2, dpi),
-                bottom: cy + scale(2, dpi),
+            let mut tr = if ctx.whole_mode == WholeMatchMode::FullName {
+                RECT {
+                    left: rc.left + scale(3, dpi),
+                    top: pad_y + part_y_shift[2],
+                    right: rc.right - scale(2, dpi),
+                    bottom: h - pad_y + part_y_shift[2],
+                }
+            } else {
+                RECT {
+                    left: rc.left + scale(3, dpi),
+                    top: cy - scale(10, dpi),
+                    right: rc.right - scale(2, dpi),
+                    bottom: cy + scale(2, dpi),
+                }
             };
             let ws = wide("ab");
             DrawTextW(
@@ -1641,6 +1688,158 @@ pub unsafe fn fix_dark_menu_bar_bottom_line(hwnd: HWND, dark: bool) {
         FillRect(hdc, &rc, br);
         DeleteObject(br as _);
         ReleaseDC(hwnd, hdc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_preview_edge_bar(
+    hdc: HDC,
+    w: i32,
+    h: i32,
+    dark: bool,
+    dpi: u32,
+    dock: PreviewDock,
+    expanded: bool,
+    hovered: bool,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(mut cv) = (unsafe { Canvas::new(hdc, w, h) }) else {
+        return;
+    };
+
+    let bg = if hovered {
+        if dark {
+            if expanded { rgb(30, 56, 98) } else { rgb(29, 78, 216) }
+        } else if expanded {
+            rgb(219, 234, 254)
+        } else {
+            rgb(191, 219, 254)
+        }
+    } else if dark {
+        if expanded { rgb(21, 25, 34) } else { rgb(18, 22, 30) }
+    } else if expanded {
+        rgb(236, 239, 245)
+    } else {
+        rgb(241, 244, 249)
+    };
+
+    let border_col = if hovered {
+        if dark { rgb(96, 165, 250) } else { rgb(59, 130, 246) }
+    } else if dark {
+        rgb(44, 52, 68)
+    } else {
+        rgb(206, 213, 224)
+    };
+
+    let grip_col = if hovered {
+        if dark { rgb(224, 242, 254) } else { rgb(30, 64, 175) }
+    } else if dark {
+        rgb(62, 74, 96)
+    } else {
+        rgb(168, 178, 194)
+    };
+
+    let arrow_col = if hovered {
+        if dark { rgb(255, 255, 255) } else { rgb(29, 78, 216) }
+    } else if dark {
+        rgb(168, 180, 198)
+    } else {
+        rgb(71, 85, 105)
+    };
+
+    cv.fill_solid(bg);
+
+    let wf = w as f32;
+    let hf = h as f32;
+    let cx = wf * 0.5;
+    let cy = hf * 0.5;
+    let aw = (3.4 * dpi as f32 / 96.0).max(3.0);
+    let ah = (5.0 * dpi as f32 / 96.0).max(4.5);
+
+    match dock {
+        PreviewDock::Bottom => {
+            cv.fill_rect_alpha(0, 0, w, 1, border_col, 1.0);
+            if expanded {
+                cv.fill_rect_alpha(0, h - 1, w, h, border_col, 0.85);
+            }
+            let bar_len = (22.0 * dpi as f32 / 96.0).min((wf - 40.0).max(8.0) * 0.25);
+            let bar_t = (1.8 * dpi as f32 / 96.0).max(1.5);
+            let gap = (12.0 * dpi as f32 / 96.0).max(10.0);
+            if wf > 44.0 {
+                cv.fill_round_rect_aa(
+                    cx - gap - bar_len,
+                    cy - bar_t * 0.5,
+                    cx - gap,
+                    cy + bar_t * 0.5,
+                    bar_t * 0.5,
+                    grip_col,
+                    0.9,
+                );
+                cv.fill_round_rect_aa(
+                    cx + gap,
+                    cy - bar_t * 0.5,
+                    cx + gap + bar_len,
+                    cy + bar_t * 0.5,
+                    bar_t * 0.5,
+                    grip_col,
+                    0.9,
+                );
+            }
+            // Outward down (expanded == false) / inward up (expanded == true)
+            let pts = if !expanded {
+                [(cx - ah, cy - aw * 0.55), (cx + ah, cy - aw * 0.55), (cx, cy + aw * 0.75)]
+            } else {
+                [(cx - ah, cy + aw * 0.55), (cx + ah, cy + aw * 0.55), (cx, cy - aw * 0.75)]
+            };
+            cv.fill_poly_aa(&pts, arrow_col, 1.0);
+        }
+        PreviewDock::Left | PreviewDock::Right => {
+            if dock == PreviewDock::Left || expanded {
+                cv.fill_rect_alpha(w - 1, 0, w, h, border_col, 1.0);
+            }
+            if dock == PreviewDock::Right || expanded {
+                cv.fill_rect_alpha(0, 0, 1, h, border_col, 1.0);
+            }
+            let bar_len = (22.0 * dpi as f32 / 96.0).min((hf - 40.0).max(8.0) * 0.25);
+            let bar_t = (1.8 * dpi as f32 / 96.0).max(1.5);
+            let gap = (12.0 * dpi as f32 / 96.0).max(10.0);
+            if hf > 44.0 {
+                cv.fill_round_rect_aa(
+                    cx - bar_t * 0.5,
+                    cy - gap - bar_len,
+                    cx + bar_t * 0.5,
+                    cy - gap,
+                    bar_t * 0.5,
+                    grip_col,
+                    0.9,
+                );
+                cv.fill_round_rect_aa(
+                    cx - bar_t * 0.5,
+                    cy + gap,
+                    cx + bar_t * 0.5,
+                    cy + gap + bar_len,
+                    bar_t * 0.5,
+                    grip_col,
+                    0.9,
+                );
+            }
+            // Left collapsed -> outward left (<); Left expanded -> inward right (>)
+            // Right collapsed -> outward right (>); Right expanded -> inward left (<)
+            let point_left = (dock == PreviewDock::Left && !expanded)
+                || (dock == PreviewDock::Right && expanded);
+            let pts = if point_left {
+                [(cx + aw * 0.55, cy - ah), (cx + aw * 0.55, cy + ah), (cx - aw * 0.75, cy)]
+            } else {
+                [(cx - aw * 0.55, cy - ah), (cx - aw * 0.55, cy + ah), (cx + aw * 0.75, cy)]
+            };
+            cv.fill_poly_aa(&pts, arrow_col, 1.0);
+        }
+    }
+
+    unsafe {
+        cv.blit_to(hdc, 0, 0);
     }
 }
 
