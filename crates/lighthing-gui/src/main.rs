@@ -23,7 +23,7 @@ use std::thread;
 use lighthing_core::{
     CompiledExclude, CompiledPathMatcher, DeltaOverlay, DeltaSnapshot, FutureMtimeMode,
     HybridEngine, IndexBuilder, IndexWal, ProcessMem, SearchHit, SearchOptions, SharedOverlay,
-    SortKey, StorageMode, VirtualBacking, VirtualSearchResult,
+    SortKey, StorageMode, VirtualBacking, VirtualSearchResult, DELTA_BIT,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
 use lighthing_ntfs::{
@@ -104,8 +104,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use config::{
-    AppConfig, ContextMenuMode, FilterIndicatorStyle, HighlightStyle, OnTopMode, StatusBarStyle,
-    ThemeMode,
+    AppConfig, ContextMenuMode, EnterScrollAlign, FilterIndicatorStyle, HighlightStyle, OnTopMode,
+    StatusBarStyle, ThemeMode,
 };
 use highlight::HighlightMatcher;
 use history::{RunHistory, RunRecord};
@@ -223,6 +223,9 @@ const CMD_TOOLS_CTX_FAST: usize = 2511;
 const CMD_TOOLS_CTX_WARMUP: usize = 2512;
 const CMD_TOOLS_GLOBAL_HOTKEY: usize = 2513;
 const CMD_TOOLS_OPEN_PERF_LOG: usize = 2515;
+const CMD_TOOLS_ENTER_SCROLL_TOP: usize = 2516;
+const CMD_TOOLS_ENTER_SCROLL_CENTER: usize = 2517;
+const CMD_TOOLS_ENTER_SCROLL_BOTTOM: usize = 2518;
 
 const CMD_HELP_SHORTCUTS: usize = 2601;
 const CMD_HELP_ABOUT: usize = 2602;
@@ -278,6 +281,7 @@ const VIRTUAL_ID_CAP: usize = 250_000;
 const LVM_GETITEMCOUNT: u32 = 0x1004;
 const LVM_GETNEXTITEM: u32 = 0x100C;
 const LVM_SCROLL: u32 = 0x1014;
+const LVM_GETCOUNTPERPAGE: u32 = 0x1028;
 const LVM_SETITEMSTATE: u32 = 0x102B;
 const LVNI_SELECTED: usize = 0x0002;
 const LVIR_BOUNDS: usize = 0;
@@ -316,6 +320,7 @@ struct QueryReq {
     mode: StorageMode,
     opts: SearchOptions,
     is_live_refresh: bool,
+    run_candidates: Vec<String>,
 }
 
 struct QueryResultPayload {
@@ -329,6 +334,7 @@ struct QueryResultPayload {
     is_refining: bool,
     live_added: usize,
     live_deleted: usize,
+    best_run_eid: Option<u32>,
 }
 
 struct ExportOutcome {
@@ -511,6 +517,7 @@ struct GuiState {
     matcher: HighlightMatcher,
     active_opts: SearchOptions,
     best_run_hit: Option<RunRecord>,
+    best_run_eid: Option<u32>,
     manual_selection: bool,
     status_left_text: String,
     status_sync_phase: SyncPhase,
@@ -933,7 +940,10 @@ fn maybe_start_idle_compaction(st: &mut GuiState) {
     }
     if let Some(live) = &st.live_sync {
         let s = live.snapshot();
-        if s.phase != SyncPhase::Live || s.pending_struct > 0 || s.pending_modify > 0 || s.ops_per_sec > 20 {
+        if !matches!(s.phase, SyncPhase::Live | SyncPhase::Throttled)
+            || s.pending_struct > 256
+            || s.ops_per_sec > 50
+        {
             return;
         }
     }
@@ -1293,15 +1303,17 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         compute_total_size: false,
     };
     st.active_opts = opts.clone();
+    let mut run_candidates: Vec<String> = Vec::new();
     if !is_live_refresh {
-        st.best_run_hit = if st.cfg.run_count_enter_top
-            && st.cfg.enable_run_history
-            && !raw.trim().is_empty()
-        {
-            st.run_history.lock().unwrap().best_match_for_query(&opts)
+        if st.cfg.run_count_enter_top && st.cfg.enable_run_history && !raw.trim().is_empty() {
+            let hist = st.run_history.lock().unwrap();
+            let recs = hist.matching_records_for_query(&opts, 16);
+            st.best_run_hit = recs.first().cloned();
+            run_candidates = recs.into_iter().map(|r| r.full_path).collect();
         } else {
-            None
-        };
+            st.best_run_hit = None;
+        }
+        st.best_run_eid = None;
     }
 
     let gen = st.req_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1316,6 +1328,7 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         mode: st.mode,
         opts,
         is_live_refresh,
+        run_candidates,
     });
 }
 
@@ -1854,6 +1867,11 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         let m_hist = CreatePopupMenu();
         AppendMenuW(m_hist, MF_STRING, CMD_TOOLS_RUN_HISTORY, wide(&menu_label(t("menu.history.run_history"), &sc.run_history)).as_ptr());
         AppendMenuW(m_hist, MF_STRING, CMD_TOOLS_RUN_ENTER_TOP, wide(t("menu.history.enter_top")).as_ptr());
+        let m_scroll = CreatePopupMenu();
+        AppendMenuW(m_scroll, MF_STRING, CMD_TOOLS_ENTER_SCROLL_TOP, wide(t("menu.history.enter_scroll.top")).as_ptr());
+        AppendMenuW(m_scroll, MF_STRING, CMD_TOOLS_ENTER_SCROLL_CENTER, wide(t("menu.history.enter_scroll.center")).as_ptr());
+        AppendMenuW(m_scroll, MF_STRING, CMD_TOOLS_ENTER_SCROLL_BOTTOM, wide(t("menu.history.enter_scroll.bottom")).as_ptr());
+        AppendMenuW(m_hist, MF_POPUP, m_scroll as usize, wide(t("menu.history.enter_scroll")).as_ptr());
         AppendMenuW(menu, MF_POPUP, m_hist as usize, wide(t("menu.history")).as_ptr());
 
         let m_tools = CreatePopupMenu();
@@ -2041,6 +2059,18 @@ fn sync_menu_checks(st: &GuiState) {
         CheckMenuRadioItem(m, CMD_INDEX_MODE_MMAP as u32, CMD_INDEX_MODE_MEM as u32, mode_id as u32, MF_BYCOMMAND);
 
         CheckMenuItem(m, CMD_TOOLS_RUN_ENTER_TOP as u32, MF_BYCOMMAND | check_flag(st.cfg.run_count_enter_top));
+        let scroll_id = match st.cfg.enter_scroll_align {
+            EnterScrollAlign::Top => CMD_TOOLS_ENTER_SCROLL_TOP,
+            EnterScrollAlign::Center => CMD_TOOLS_ENTER_SCROLL_CENTER,
+            EnterScrollAlign::Bottom => CMD_TOOLS_ENTER_SCROLL_BOTTOM,
+        };
+        CheckMenuRadioItem(
+            m,
+            CMD_TOOLS_ENTER_SCROLL_TOP as u32,
+            CMD_TOOLS_ENTER_SCROLL_BOTTOM as u32,
+            scroll_id as u32,
+            MF_BYCOMMAND,
+        );
         CheckMenuItem(m, CMD_TOOLS_IME_OFF as u32, MF_BYCOMMAND | check_flag(st.cfg.ime_default_off));
         CheckMenuItem(m, CMD_TOOLS_CLOSE_ON_EXEC as u32, MF_BYCOMMAND | check_flag(st.cfg.close_window_on_execute));
         CheckMenuItem(m, CMD_TOOLS_QUOTE_PATHS as u32, MF_BYCOMMAND | check_flag(st.cfg.double_quote_copy_path));
@@ -2858,8 +2888,53 @@ fn clear_list_selection(hwnd_list: HWND) {
     }
 }
 
-fn select_list_row(st: &mut GuiState, row: usize) {
+unsafe fn scroll_list_row_with_align(
+    hwnd_list: HWND,
+    hwnd_main: HWND,
+    row: usize,
+    total: usize,
+    align: EnterScrollAlign,
+) {
+    if total == 0 || row >= total {
+        return;
+    }
+    SendMessageW(hwnd_list, LVM_ENSUREVISIBLE, row, 0);
+    let page = SendMessageW(hwnd_list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+    let max_top = total.saturating_sub(page);
+    let target_top = match align {
+        EnterScrollAlign::Top => row.min(max_top),
+        EnterScrollAlign::Center => row.saturating_sub(page / 2).min(max_top),
+        EnterScrollAlign::Bottom => row.saturating_sub(page.saturating_sub(1)).min(max_top),
+    };
+    let cur_top = SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    if cur_top != target_top {
+        let mut rc_item: RECT = std::mem::zeroed();
+        rc_item.left = LVIR_BOUNDS as i32;
+        let row_h = if SendMessageW(
+            hwnd_list,
+            LVM_GETITEMRECT,
+            cur_top,
+            &mut rc_item as *mut _ as LPARAM,
+        ) != 0
+            && rc_item.bottom > rc_item.top
+        {
+            rc_item.bottom - rc_item.top
+        } else {
+            scale(22, window_dpi(hwnd_main))
+        };
+        let dy = (target_top as isize - cur_top as isize) * row_h as isize;
+        SendMessageW(hwnd_list, LVM_SCROLL, 0, dy as LPARAM);
+        let after_top = SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+        if row < after_top || row >= after_top.saturating_add(page) {
+            SendMessageW(hwnd_list, LVM_ENSUREVISIBLE, row, 0);
+        }
+    }
+    InvalidateRect(hwnd_list, null(), 0);
+}
+
+fn select_list_row_aligned(st: &mut GuiState, row: usize, align: Option<EnterScrollAlign>) {
     clear_list_selection(st.hwnd_list);
+    let total = st.snap.result.visible_count();
     unsafe {
         let set = LVITEMW {
             stateMask: LVIS_SELECTED | LVIS_FOCUSED,
@@ -2868,60 +2943,47 @@ fn select_list_row(st: &mut GuiState, row: usize) {
         };
         SendMessageW(st.hwnd_list, LVM_SETITEMSTATE, row, &set as *const _ as LPARAM);
         SendMessageW(st.hwnd_list, LVM_SETSELECTIONMARK, 0, row as LPARAM);
-        SendMessageW(st.hwnd_list, LVM_ENSUREVISIBLE, row, 0);
+        if let Some(a) = align {
+            scroll_list_row_with_align(st.hwnd_list, st.hwnd_main, row, total, a);
+        } else {
+            SendMessageW(st.hwnd_list, LVM_ENSUREVISIBLE, row, 0);
+        }
         SetFocus(st.hwnd_list);
     }
     st.manual_selection = true;
     update_status_bar(st);
 }
 
+fn select_list_row(st: &mut GuiState, row: usize) {
+    select_list_row_aligned(st, row, None);
+}
+
+fn best_run_eid_in_result(st: &GuiState) -> Option<usize> {
+    let eid = st.best_run_eid?;
+    match &st.snap.result.backing {
+        VirtualBacking::AllById { total, ascending } => {
+            if (eid & DELTA_BIT) != 0 {
+                None
+            } else {
+                let idx = eid as usize;
+                if idx < *total {
+                    Some(if *ascending { idx } else { *total - 1 - idx })
+                } else {
+                    None
+                }
+            }
+        }
+        VirtualBacking::HitIds(ids) => ids.iter().position(|&id| id == eid),
+    }
+}
+
 fn find_best_run_count_row(st: &GuiState) -> Option<usize> {
-    let mut candidates: Vec<String> = Vec::new();
-    if st.cfg.run_count_enter_top && st.cfg.enable_run_history {
-        if !st.active_opts.query.trim().is_empty() {
-            for rec in st
-                .run_history
-                .lock()
-                .unwrap()
-                .matching_records_for_query(&st.active_opts, 16)
-            {
-                candidates.push(rec.full_path);
-            }
-        } else if let Some(b) = &st.best_run_hit {
-            candidates.push(b.full_path.clone());
-        }
-    }
-
-    let mut target_eids = Vec::new();
-    if !candidates.is_empty() {
-        let eng = st.engine.read().unwrap();
-        for p in &candidates {
-            if let Some(eid) = eng.find_entry_id_by_path(p) {
-                target_eids.push(eid);
-                break;
-            }
-        }
-    }
-
     let visible = st.snap.result.visible_count();
     if visible == 0 {
         return None;
     }
-    if let Some(&eid) = target_eids.first() {
-        match &st.snap.result.backing {
-            VirtualBacking::AllById { total, ascending } => {
-                let idx = eid as usize;
-                if idx < *total {
-                    let row = if *ascending { idx } else { *total - 1 - idx };
-                    return Some(row);
-                }
-            }
-            VirtualBacking::HitIds(ids) => {
-                if let Some(pos) = ids.iter().position(|&id| id == eid) {
-                    return Some(pos);
-                }
-            }
-        }
+    if let Some(pos) = best_run_eid_in_result(st) {
+        return Some(pos);
     }
     Some(0)
 }
@@ -3540,6 +3602,15 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             st.save_config();
             trigger_query(st);
         }
+        CMD_TOOLS_ENTER_SCROLL_TOP | CMD_TOOLS_ENTER_SCROLL_CENTER | CMD_TOOLS_ENTER_SCROLL_BOTTOM => {
+            st.cfg.enter_scroll_align = match cmd_id {
+                CMD_TOOLS_ENTER_SCROLL_TOP => EnterScrollAlign::Top,
+                CMD_TOOLS_ENTER_SCROLL_BOTTOM => EnterScrollAlign::Bottom,
+                _ => EnterScrollAlign::Center,
+            };
+            st.save_config();
+            sync_menu_checks(st);
+        }
         CMD_TOOLS_QUICK_10 => {
             st.cfg.quick_select_alt_mode = 10;
             st.save_config();
@@ -3762,7 +3833,7 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
                 let sel = selected_rows(st.hwnd_list);
                 if sel.is_empty() {
                     if let Some(r) = find_best_run_count_row(st) {
-                        select_list_row(st, r);
+                        select_list_row_aligned(st, r, Some(st.cfg.enter_scroll_align));
                     }
                 } else if let Some((_, p, _)) = selected_items_info(st).first() {
                     execute_open_path(st, p, OpenMode::Open);
@@ -5402,6 +5473,9 @@ unsafe extern "system" fn wnd_proc(
                     st.snap.gen = p.gen;
                     st.snap.last_ov_added = p.live_added;
                     st.snap.last_ov_deleted = p.live_deleted;
+                    if stage != STAGE_LIVE_UPDATE {
+                        st.best_run_eid = p.best_run_eid;
+                    }
                     st.snap.clear_cache();
 
                     let show_n = st.snap.result.visible_count();
@@ -5542,10 +5616,20 @@ unsafe extern "system" fn wnd_proc(
                         0
                     };
                     SendMessageW(st.hwnd_list, LVM_SETITEMCOUNT, show_n, flags);
-                    if stage == STAGE_RESET && st.pending_select_on_done {
-                        st.pending_select_on_done = false;
-                        if let Some(r) = find_best_run_count_row(st) {
-                            select_list_row(st, r);
+                    if st.pending_select_on_done && (stage == STAGE_RESET || stage == STAGE_EXPAND) {
+                        let wait_expand = stage == STAGE_RESET
+                            && is_refining
+                            && st.best_run_eid.is_some()
+                            && best_run_eid_in_result(st).is_none();
+                        if wait_expand {
+                            update_status_bar(st);
+                        } else {
+                            st.pending_select_on_done = false;
+                            if let Some(r) = find_best_run_count_row(st) {
+                                select_list_row_aligned(st, r, Some(st.cfg.enter_scroll_align));
+                            } else {
+                                update_status_bar(st);
+                            }
                         }
                     } else {
                         update_status_bar(st);
@@ -5975,6 +6059,40 @@ fn main() {
         }
     }
 
+    let resolve_best_run_eid =
+        |eng: &HybridEngine, ov: &DeltaSnapshot, candidates: &[String]| -> Option<u32> {
+            if candidates.is_empty() {
+                return None;
+            }
+            let norms: Vec<String> = candidates
+                .iter()
+                .map(|c| lighthing_core::overlay::normalize_win_path(c))
+                .collect();
+            if ov.has_live_added() {
+                for norm in &norms {
+                    if let Some((idx, _)) = ov
+                        .added
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, e)| !e.deleted && e.full_path.eq_ignore_ascii_case(norm))
+                    {
+                        return Some(DELTA_BIT | (idx as u32));
+                    }
+                }
+            }
+            let refs: Vec<&str> = norms.iter().map(String::as_str).collect();
+            let base_lists = eng.find_all_entry_ids_by_paths_batch(&refs);
+            for ids in base_lists {
+                for gid in ids {
+                    if !ov.is_deleted(gid as usize) {
+                        return Some(gid);
+                    }
+                }
+            }
+            None
+        };
+
     let worker = thread::spawn(move || {
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), 1);
@@ -6056,6 +6174,7 @@ fn main() {
                     is_refining: false,
                     live_added,
                     live_deleted,
+                    best_run_eid: None,
                 });
                 continue;
             }
@@ -6073,9 +6192,12 @@ fn main() {
                     ov_ref,
                     Some((&req_gen_bg, req.gen)),
                 );
-                res.map(|r| (r, eng.mode().label(), eng.total_entries()))
+                res.map(|r| {
+                    let best_eid = resolve_best_run_eid(&eng, &ov_snap1, &req.run_candidates);
+                    (r, eng.mode().label(), eng.total_entries(), best_eid)
+                })
             };
-            let Some((res1, mode_label, total_items)) = stage1 else {
+            let Some((res1, mode_label, total_items, best_run_eid1)) = stage1 else {
                 continue;
             };
             if req.gen != req_gen_bg.load(Ordering::Acquire) {
@@ -6090,13 +6212,14 @@ fn main() {
                 gen: req.gen,
                 stage: STAGE_RESET,
                 result: res1,
-                overlay_snap: ov_snap1,
+                overlay_snap: ov_snap1.clone(),
                 mode_label,
                 total_items,
                 first_paint_ms: first_ms,
                 is_refining: needs_stage2,
                 live_added: live_added1,
                 live_deleted: live_deleted1,
+                best_run_eid: best_run_eid1,
             });
 
             if needs_stage2 {
@@ -6107,17 +6230,25 @@ fn main() {
                 let has_delta2 = ov_snap2.has_live_added() || ov_snap2.deleted_count() > 0;
                 let live_added2 = ov_snap2.live_added_count();
                 let live_deleted2 = ov_snap2.deleted_count();
-                let res2_opt = {
+                let stage2_opt = {
                     let eng = eng_bg.read().unwrap();
                     let ov_ref = if has_delta2 { Some(&*ov_snap2) } else { None };
-                    eng.search_virtual_cancellable(
+                    let res2 = eng.search_virtual_cancellable(
                         &req.opts,
                         VIRTUAL_ID_CAP,
                         ov_ref,
                         Some((&req_gen_bg, req.gen)),
-                    )
+                    );
+                    res2.map(|r| {
+                        let best_eid = if ov_snap2.mutation_seq() != ov_snap1.mutation_seq() {
+                            resolve_best_run_eid(&eng, &ov_snap2, &req.run_candidates)
+                        } else {
+                            best_run_eid1
+                        };
+                        (r, best_eid)
+                    })
                 };
-                let Some(res2) = res2_opt else {
+                let Some((res2, best_run_eid2)) = stage2_opt else {
                     continue;
                 };
                 if req.gen != req_gen_bg.load(Ordering::Acquire) {
@@ -6134,6 +6265,7 @@ fn main() {
                     is_refining: false,
                     live_added: live_added2,
                     live_deleted: live_deleted2,
+                    best_run_eid: best_run_eid2,
                 });
             }
         }
@@ -6245,6 +6377,7 @@ fn main() {
         matcher: HighlightMatcher::default(),
         active_opts: SearchOptions::default(),
         best_run_hit: None,
+        best_run_eid: None,
         manual_selection: false,
         status_left_text: init_left,
         status_sync_phase: init_sync_phase,

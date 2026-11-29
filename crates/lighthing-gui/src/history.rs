@@ -244,6 +244,7 @@ impl RunHistory {
         out
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn best_match_for_query(&self, opts: &SearchOptions) -> Option<RunRecord> {
         self.matching_records_for_query(opts, 1).into_iter().next()
     }

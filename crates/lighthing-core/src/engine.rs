@@ -242,6 +242,123 @@ fn as_entry_filter(c: &CompiledExpr) -> Option<EntryFilter> {
     }
 }
 
+const DIR_BLOOM_WORDS: usize = 262_144; // 2^24 bits = 2 MiB
+const DIR_BLOOM_MASK: u64 = (1 << 24) - 1;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline(always)]
+fn fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ (b as u64)).wrapping_mul(FNV_PRIME)
+}
+
+#[inline]
+fn fnv_str_lower(mut h: u64, bytes: &[u8]) -> u64 {
+    if bytes.is_ascii() {
+        for &b in bytes {
+            h = fnv_byte(h, b.to_ascii_lowercase());
+        }
+        h
+    } else {
+        let low = String::from_utf8_lossy(bytes).to_lowercase();
+        for &b in low.as_bytes() {
+            h = fnv_byte(h, b);
+        }
+        h
+    }
+}
+
+struct DirPathFilter {
+    bits: Vec<u64>,
+}
+
+impl DirPathFilter {
+    fn build(dirs: (&[u32], &[u32], &[u8])) -> Option<Self> {
+        if dirs.0.len() < 4096 {
+            return None;
+        }
+        Some(Self::build_unconditional(dirs))
+    }
+
+    fn build_unconditional(dirs: (&[u32], &[u32], &[u8])) -> Self {
+        let (dp, dno, dnb) = dirs;
+        let m = dp.len();
+        let mut hashes = vec![0u64; m];
+        let mut done = vec![0u8; m];
+        let mut chain = Vec::with_capacity(32);
+
+        for d in 0..m {
+            if done[d] != 0 {
+                continue;
+            }
+            chain.clear();
+            let mut cur = d as u32;
+            let mut base_hash = loop {
+                let ci = cur as usize;
+                if ci >= m {
+                    break None;
+                }
+                if done[ci] != 0 {
+                    break Some(hashes[ci]);
+                }
+                if chain.contains(&cur) {
+                    break None;
+                }
+                chain.push(cur);
+                let p = dp[ci];
+                if p == u32::MAX || p == cur {
+                    break None;
+                }
+                cur = p;
+            };
+            for &node in chain.iter().rev() {
+                let ni = node as usize;
+                let s = dno[ni] as usize;
+                let e = dno[ni + 1] as usize;
+                let seed = match base_hash {
+                    Some(ph) => fnv_byte(ph, b'\\'),
+                    None => FNV_OFFSET,
+                };
+                let h = fnv_str_lower(seed, &dnb[s..e]);
+                hashes[ni] = h;
+                done[ni] = 1;
+                base_hash = Some(h);
+            }
+        }
+
+        let mut bits = vec![0u64; DIR_BLOOM_WORDS];
+        for &h in &hashes {
+            let h2 = h.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_right(29);
+            for pos in [
+                (h & DIR_BLOOM_MASK) as usize,
+                ((h >> 24) & DIR_BLOOM_MASK) as usize,
+                (h2 & DIR_BLOOM_MASK) as usize,
+                ((h2 >> 24) & DIR_BLOOM_MASK) as usize,
+            ] {
+                bits[pos >> 6] |= 1u64 << (pos & 63);
+            }
+        }
+        Self { bits }
+    }
+
+    #[inline]
+    fn may_contain(&self, clean_trimmed: &str) -> bool {
+        let h = fnv_str_lower(FNV_OFFSET, clean_trimmed.as_bytes());
+        let h2 = h.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_right(29);
+        for pos in [
+            (h & DIR_BLOOM_MASK) as usize,
+            ((h >> 24) & DIR_BLOOM_MASK) as usize,
+            (h2 & DIR_BLOOM_MASK) as usize,
+            ((h2 >> 24) & DIR_BLOOM_MASK) as usize,
+        ] {
+            if (self.bits[pos >> 6] & (1u64 << (pos & 63))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub struct HybridEngine {
     path: PathBuf,
     mode: StorageMode,
@@ -255,6 +372,7 @@ pub struct HybridEngine {
     ext_post_spans: Vec<u64>,
     ram: Option<InRamData>,
     dir_rank: OnceLock<Vec<u32>>,
+    dir_path_filter: OnceLock<Option<DirPathFilter>>,
     pinyin_index: OnceLock<PinyinIndex>,
 }
 
@@ -325,6 +443,7 @@ impl HybridEngine {
             ext_post_spans,
             ram,
             dir_rank: OnceLock::new(),
+            dir_path_filter: OnceLock::new(),
             pinyin_index: OnceLock::new(),
         })
     }
@@ -956,6 +1075,14 @@ impl HybridEngine {
         out
     }
 
+    #[inline]
+    fn dir_path_may_exist(&self, clean_trimmed: &str) -> bool {
+        self.dir_path_filter
+            .get_or_init(|| DirPathFilter::build(self.dir_slices()))
+            .as_ref()
+            .is_none_or(|f| f.may_contain(clean_trimmed))
+    }
+
     pub fn find_dir_id_by_path(&self, full_dir_path: &str) -> Option<u32> {
         let norm_buf = crate::overlay::normalize_win_path(full_dir_path);
         let clean = if norm_buf.len() == 3
@@ -966,7 +1093,7 @@ impl HybridEngine {
         } else {
             norm_buf.as_str()
         };
-        if clean.is_empty() {
+        if clean.is_empty() || !self.dir_path_may_exist(clean) {
             return None;
         }
         let leaf = clean.rsplit('\\').next().unwrap_or(clean);
@@ -1115,7 +1242,7 @@ impl HybridEngine {
             if clean.len() == 3 && clean.as_bytes()[1] == b':' && clean.ends_with('\\') {
                 clean.pop();
             }
-            if clean.is_empty() {
+            if clean.is_empty() || !self.dir_path_may_exist(&clean) {
                 continue;
             }
             let leaf = clean.rsplit('\\').next().unwrap_or(&clean);
@@ -1217,12 +1344,18 @@ impl HybridEngine {
     }
 
     pub fn private_heap_estimate_bytes(&self) -> usize {
+        let bloom_bytes = self
+            .dir_path_filter
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, |f| f.bits.len() * 8);
         let base = self.exts.memory_bytes()
             + self.block_offsets.len() * 8
             + self.raw_block_lens.len() * 4
             + self.trigram_keys.len() * 4
             + self.trigram_spans.len() * 8
-            + self.ext_post_spans.len() * 8;
+            + self.ext_post_spans.len() * 8
+            + bloom_bytes;
         base + self.ram.as_ref().map_or(0, InRamData::heap_bytes)
     }
 
@@ -4552,5 +4685,28 @@ mod tests {
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_path_bloom_filter_exact_prefix_match() {
+        let dir_parent = vec![u32::MAX, 0, 1, 0];
+        let names: [&[u8]; 4] = [b"C:", b"Users", b"Frank", b"\xE5\xB0\x8F\xE5\x8E\xBF\xE5\x9F\x8E"];
+        let mut dir_name_offsets = vec![0u32];
+        let mut dir_name_bytes = Vec::new();
+        for s in names {
+            dir_name_bytes.extend_from_slice(s);
+            dir_name_offsets.push(dir_name_bytes.len() as u32);
+        }
+        let bloom = DirPathFilter::build_unconditional((
+            &dir_parent,
+            &dir_name_offsets,
+            &dir_name_bytes,
+        ));
+        assert!(bloom.may_contain("c:"));
+        assert!(bloom.may_contain(r"C:\users"));
+        assert!(bloom.may_contain(r"c:\USERS\frank"));
+        assert!(bloom.may_contain("C:\\小县城"));
+        assert!(!bloom.may_contain(r"C:\Temp\nonexistent_temp_12345.tmp"));
+        assert!(!bloom.may_contain(r"D:\Users\Frank"));
     }
 }

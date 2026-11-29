@@ -57,6 +57,15 @@ pub enum ContextMenuMode {
     Fast,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnterScrollAlign {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncThrottleConfig {
@@ -128,6 +137,7 @@ pub struct AppConfig {
     pub close_window_on_execute: bool,
     pub double_quote_copy_path: bool,
     pub run_count_enter_top: bool,
+    pub enter_scroll_align: EnterScrollAlign,
     pub enable_run_history: bool,
     pub quick_select_alt_mode: u8,
     pub terminal_cmd: String,
@@ -447,6 +457,7 @@ impl Default for AppConfig {
             close_window_on_execute: false,
             double_quote_copy_path: false,
             run_count_enter_top: true,
+            enter_scroll_align: EnterScrollAlign::Center,
             enable_run_history: true,
             quick_select_alt_mode: 10,
             terminal_cmd: String::from("wt -d \"{dir}\""),
@@ -664,6 +675,14 @@ impl AppConfig {
                     self.run_count_enter_top = b;
                 }
             }
+            "enter_scroll_align" => match val.trim().to_ascii_lowercase().as_str() {
+                "top" | "up" => self.enter_scroll_align = EnterScrollAlign::Top,
+                "center" | "middle" | "mid" => {
+                    self.enter_scroll_align = EnterScrollAlign::Center;
+                }
+                "bottom" | "down" => self.enter_scroll_align = EnterScrollAlign::Bottom,
+                _ => {}
+            },
             "enable_run_history" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.enable_run_history = b;
@@ -938,6 +957,11 @@ impl AppConfig {
             FutureMtimeMode::Exclude => "exclude",
             FutureMtimeMode::Normal => "normal",
         };
+        let enter_scroll = match self.enter_scroll_align {
+            EnterScrollAlign::Top => "top",
+            EnterScrollAlign::Center => "center",
+            EnterScrollAlign::Bottom => "bottom",
+        };
         let custom_folders_joined = self.custom_folders.join("|");
         let recent_joined = self.recent_indexes.join("|");
         let exclude_folders_joined = self.exclude.exclude_folders.join("|");
@@ -979,6 +1003,8 @@ ime_default_off = {}
 close_window_on_execute = {}
 double_quote_copy_path = {}
 run_count_enter_top = {}
+; top | center | bottom
+enter_scroll_align = {enter_scroll}
 enable_run_history = {}
 ; 10 = Alt+0..9, 36 = Alt+0..9 + A..Z
 quick_select_alt_mode = {}
@@ -1157,6 +1183,7 @@ mod tests {
             filter_index: 4,
             last_active_filter: 4,
             folders_first: true,
+            enter_scroll_align: EnterScrollAlign::Bottom,
             future_mtime_sort: FutureMtimeMode::Exclude,
             storage_mode: StorageMode::InMemory,
             quick_select_alt_mode: 36,
@@ -1186,8 +1213,10 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         // Legacy storage_mode spelling still parses cleanly
-        let legacy_ini = "[General]\nstorage_mode = ssd-mmap\n[SyncThrottle]\ndisk_busy_pct_threshold = 70\n";
-        assert_eq!(AppConfig::from_ini(legacy_ini).storage_mode, StorageMode::SsdMmap);
+        let legacy_ini = "[General]\nstorage_mode = ssd-mmap\nenter_scroll_align = top\n[SyncThrottle]\ndisk_busy_pct_threshold = 70\n";
+        let legacy_parsed = AppConfig::from_ini(legacy_ini);
+        assert_eq!(legacy_parsed.storage_mode, StorageMode::SsdMmap);
+        assert_eq!(legacy_parsed.enter_scroll_align, EnterScrollAlign::Top);
 
         // Legacy JSON still parses seamlessly when loaded explicitly
         let json_path = dir.join("config.json");

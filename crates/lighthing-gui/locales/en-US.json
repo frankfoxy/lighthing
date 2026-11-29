@@ -82,6 +82,10 @@
 
   "menu.history.run_history": "&Run History...",
   "menu.history.enter_top": "Enter Selects &Top Run Count",
+  "menu.history.enter_scroll": "Enter Select &Scroll Position",
+  "menu.history.enter_scroll.top": "Scroll to &Top",
+  "menu.history.enter_scroll.center": "Scroll to &Center (Default)",
+  "menu.history.enter_scroll.bottom": "Scroll to &Bottom",
 
   "menu.tools.run_history": "&Run History...",
   "menu.tools.ime_off": "Auto Turn Off &IME in Search Box",

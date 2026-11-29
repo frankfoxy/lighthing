@@ -82,6 +82,10 @@
 
   "menu.history.run_history": "运行历史与热度(&R)...",
   "menu.history.enter_top": "未选中时回车选最高 Run Count(&T)",
+  "menu.history.enter_scroll": "回车自动选中时滚动位置(&S)",
+  "menu.history.enter_scroll.top": "滚动到上方(&T)",
+  "menu.history.enter_scroll.center": "滚动到中部（默认）(&C)",
+  "menu.history.enter_scroll.bottom": "滚动到下方(&B)",
 
   "menu.tools.run_history": "运行历史与热度(&R)...",
   "menu.tools.ime_off": "聚焦搜索框时自动关闭中文输入法(&I)",

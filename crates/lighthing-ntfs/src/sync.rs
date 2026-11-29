@@ -576,9 +576,6 @@ impl LiveSyncHandle {
                 filter,
                 policy,
                 priority_gate,
-                active_roots,
-                backend_str,
-                err_opt,
                 on_change,
             );
         });
@@ -664,9 +661,6 @@ fn run_coordinator_loop(
     filter: CompiledExclude,
     policy: SyncThrottlePolicy,
     priority_gate: Option<Arc<SearchPriorityGate>>,
-    active_roots: Vec<PathBuf>,
-    backend_str: String,
-    init_err: Option<String>,
     on_change: Arc<dyn Fn() + Send + Sync>,
 ) {
     unsafe {
@@ -677,25 +671,33 @@ fn run_coordinator_loop(
     let mut cpu_sampler = CpuSampler::new();
     let mut last_cpu_tick = start_now;
     let mut cpu_pct = 0u8;
+    let mut last_display_phase = SyncPhase::Live;
+    let mut last_pending = (0usize, 0usize);
+    let mut last_rebuild_scanned = 0u64;
+    let mut first_pub = true;
 
     while !stop_flag.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_millis(80)) {
+        let had_events = match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(first) => {
                 let now = Instant::now();
                 core.ingest(first, now);
                 while let Ok(more) = rx.try_recv() {
                     core.ingest(more, now);
                 }
+                true
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
+        };
 
         let now = Instant::now();
-        if now.duration_since(last_cpu_tick) >= Duration::from_secs(1) {
+        let cpu_updated = if now.duration_since(last_cpu_tick) >= Duration::from_secs(1) {
             cpu_pct = cpu_sampler.sample_pct();
             last_cpu_tick = now;
-        }
+            true
+        } else {
+            false
+        };
 
         let paused = paused_flag.load(Ordering::Relaxed);
         let override_phase = *busy_override.read().unwrap();
@@ -723,32 +725,44 @@ fn run_coordinator_loop(
             }
         }
 
-        let ov_snap = overlay.snapshot();
-        let (ov_added, ov_deleted) = (ov_snap.live_added_count(), ov_snap.deleted_count());
-        let (wal_frames, wal_bytes) = {
-            let w = wal.lock().unwrap();
-            (w.frames_written(), w.file_bytes())
-        };
+        let cur_pending = (core.struct_pending.len(), core.modify_pending.len());
+        let rb_scanned = rebuild_scanned.load(Ordering::Relaxed);
+        let need_pub = first_pub
+            || had_events
+            || !ops.is_empty()
+            || cpu_updated
+            || display_phase != last_display_phase
+            || cur_pending != last_pending
+            || (display_phase == SyncPhase::Rebuilding && rb_scanned != last_rebuild_scanned);
 
-        {
+        if need_pub {
+            first_pub = false;
+            last_display_phase = display_phase;
+            last_pending = cur_pending;
+            last_rebuild_scanned = rb_scanned;
+
+            let ov_snap = overlay.snapshot();
+            let (ov_added, ov_deleted) = (ov_snap.live_added_count(), ov_snap.deleted_count());
+            let (wal_frames, wal_bytes) = {
+                let w = wal.lock().unwrap();
+                (w.frames_written(), w.file_bytes())
+            };
+
             let mut sn = snapshot.write().unwrap();
             sn.phase = display_phase;
-            sn.backend = backend_str.clone();
-            sn.watched_roots = active_roots.clone();
             sn.events_processed = core.events_processed;
             sn.coalesced_saved = core.coalesced_saved;
             sn.overflow_count = core.overflow_count;
             sn.ops_per_sec = core.struct_rate_window.len() as u32;
             sn.modify_ops_per_sec = core.modify_rate_window.len() as u32;
-            sn.pending_struct = core.struct_pending.len();
-            sn.pending_modify = core.modify_pending.len();
+            sn.pending_struct = cur_pending.0;
+            sn.pending_modify = cur_pending.1;
             sn.cpu_pct = cpu_pct;
             sn.overlay_added = ov_added;
             sn.overlay_deleted = ov_deleted;
             sn.wal_frames = wal_frames;
             sn.wal_bytes = wal_bytes;
-            sn.rebuild_scanned = rebuild_scanned.load(Ordering::Relaxed);
-            sn.last_error = init_err.clone();
+            sn.rebuild_scanned = rb_scanned;
         }
 
         if !changed_items.is_empty() {
@@ -872,38 +886,76 @@ fn apply_flushed_ops(
         return Vec::new();
     }
 
-    // Phase 2 (short shared engine.read() only): resolve ext IDs & base index IDs (incl. dir cascade).
+    // Phase 2 (short shared engine.read() only): batch-resolve ext IDs & base index IDs.
     let resolved: Vec<ResolvedOp> = {
+        let lookup_paths: Vec<&str> = prepared
+            .iter()
+            .map(|p| match p {
+                PreparedOp::Upsert { full_path, .. } | PreparedOp::Remove { full_path } => {
+                    full_path.as_str()
+                }
+            })
+            .collect();
         let eng = engine.read().unwrap();
+        let mut all_base_ids = eng.find_all_entry_ids_by_paths_batch(&lookup_paths);
+        let mut remove_is_dir = vec![false; prepared.len()];
+
+        for (i, p) in prepared.iter().enumerate() {
+            if let PreparedOp::Remove { full_path } = p {
+                let ids = &mut all_base_ids[i];
+                let entry_is_dir = ids.iter().any(|&gid| eng.is_entry_dir(gid as usize));
+                let has_base_dir = entry_is_dir
+                    || (ids.is_empty() && eng.find_dir_id_by_path(full_path).is_some());
+                if has_base_dir {
+                    remove_is_dir[i] = true;
+                    ids.extend(eng.collect_dir_descendant_ids(full_path));
+                    if ids.len() > 1 {
+                        ids.sort_unstable();
+                        ids.dedup();
+                    }
+                }
+            }
+        }
+
+        let ext_ids: Vec<u16> = prepared
+            .iter()
+            .map(|p| match p {
+                PreparedOp::Upsert {
+                    full_path,
+                    is_dir: false,
+                    ..
+                } => {
+                    let (_, name) = split_parent_and_name(full_path);
+                    eng.find_ext_id(&name)
+                }
+                _ => 0,
+            })
+            .collect();
+        drop(eng);
+
         prepared
             .into_iter()
-            .map(|p| match p {
+            .zip(all_base_ids)
+            .enumerate()
+            .map(|(i, (p, base_ids))| match p {
                 PreparedOp::Upsert {
                     full_path,
                     is_dir,
                     size,
                     mtime_sec,
-                } => {
-                    let (_, name) = split_parent_and_name(&full_path);
-                    let ext_id = if is_dir { 0 } else { eng.find_ext_id(&name) };
-                    let base_ids = eng.find_all_entry_ids_by_path(&full_path);
-                    ResolvedOp::Upsert {
-                        full_path,
-                        is_dir,
-                        size,
-                        mtime_sec,
-                        ext_id,
-                        base_ids,
-                    }
-                }
-                PreparedOp::Remove { full_path } => {
-                    let (base_ids, is_dir) = eng.resolve_remove_base_ids(&full_path, false);
-                    ResolvedOp::Remove {
-                        full_path,
-                        base_ids,
-                        is_dir,
-                    }
-                }
+                } => ResolvedOp::Upsert {
+                    full_path,
+                    is_dir,
+                    size,
+                    mtime_sec,
+                    ext_id: ext_ids[i],
+                    base_ids,
+                },
+                PreparedOp::Remove { full_path } => ResolvedOp::Remove {
+                    full_path,
+                    base_ids,
+                    is_dir: remove_is_dir[i],
+                },
             })
             .collect()
     };
