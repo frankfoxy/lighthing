@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use lighthing_core::filter::CompiledExclude;
 use lighthing_core::overlay::{
     normalize_win_path, split_parent_and_name, SharedOverlay,
@@ -190,6 +190,7 @@ struct SyncCoordinatorCore {
     ignore_prefix: Option<String>,
     struct_pending: HashMap<String, (String, StructAction)>,
     modify_pending: HashMap<String, PendingModify>,
+    flushed_live_keys: HashSet<String>,
     struct_rate_window: VecDeque<Instant>,
     modify_rate_window: VecDeque<Instant>,
     last_struct_flush: Instant,
@@ -218,6 +219,7 @@ impl SyncCoordinatorCore {
             ignore_prefix,
             struct_pending: HashMap::new(),
             modify_pending: HashMap::new(),
+            flushed_live_keys: HashSet::new(),
             struct_rate_window: VecDeque::with_capacity(512),
             modify_rate_window: VecDeque::with_capacity(512),
             last_struct_flush: now,
@@ -307,17 +309,19 @@ impl SyncCoordinatorCore {
                     let was_fresh = matches!(prev, StructAction::Upsert { fresh_create: true, .. });
                     *prev = StructAction::Upsert {
                         is_renamed_new: is_ren,
-                        fresh_create: was_fresh || ev.kind == FsChangeKind::Added,
+                        fresh_create: was_fresh,
                     };
                     self.coalesced_saved += 1;
                 } else if self.struct_pending.len() < MAX_PENDING_PATHS {
+                    let fresh_create =
+                        ev.kind == FsChangeKind::Added && !self.flushed_live_keys.contains(&key);
                     self.struct_pending.insert(
                         key,
                         (
                             clean,
                             StructAction::Upsert {
                                 is_renamed_new: is_ren,
-                                fresh_create: ev.kind == FsChangeKind::Added,
+                                fresh_create,
                             },
                         ),
                     );
@@ -420,18 +424,26 @@ impl SyncCoordinatorCore {
         if !self.struct_pending.is_empty()
             && now.duration_since(self.last_struct_flush) >= struct_interval
         {
-            for (_, (path, act)) in self.struct_pending.drain() {
+            for (key, (path, act)) in self.struct_pending.drain() {
                 match act {
-                    StructAction::Upsert { is_renamed_new, .. } => flushed.push(FlushedOp {
-                        full_path: path,
-                        is_remove: false,
-                        is_renamed_new,
-                    }),
-                    StructAction::Remove => flushed.push(FlushedOp {
-                        full_path: path,
-                        is_remove: true,
-                        is_renamed_new: false,
-                    }),
+                    StructAction::Upsert { is_renamed_new, .. } => {
+                        if self.flushed_live_keys.len() < 65_536 {
+                            self.flushed_live_keys.insert(key);
+                        }
+                        flushed.push(FlushedOp {
+                            full_path: path,
+                            is_remove: false,
+                            is_renamed_new,
+                        });
+                    }
+                    StructAction::Remove => {
+                        self.flushed_live_keys.remove(&key);
+                        flushed.push(FlushedOp {
+                            full_path: path,
+                            is_remove: true,
+                            is_renamed_new: false,
+                        });
+                    }
                 }
             }
             self.last_struct_flush = now;
@@ -1205,6 +1217,41 @@ mod tests {
         );
         assert_eq!(settled.len(), 1);
         assert_eq!(settled[0].full_path, r"D:\build\huge.iso");
+    }
+
+    #[test]
+    fn recurring_lock_dir_coalescing_preserves_remove() {
+        let t0 = Instant::now();
+        let policy = SyncThrottlePolicy {
+            enable_burst_cooldown: false,
+            enable_frn_coalescing: true,
+            ..Default::default()
+        };
+        let mut core = SyncCoordinatorCore::new(policy, None, t0);
+
+        // 1. Remove -> Added -> Removed within 250ms must NOT swallow the final Remove
+        let lock_a = r"G:\ClaudeDesktop\OfficialCodeConfig\plugins\store\foo.json.lock";
+        core.ingest(FsChangeEvent { full_path: lock_a.into(), kind: FsChangeKind::Removed }, t0);
+        core.ingest(FsChangeEvent { full_path: lock_a.into(), kind: FsChangeKind::Added }, t0);
+        core.ingest(FsChangeEvent { full_path: lock_a.into(), kind: FsChangeKind::Removed }, t0);
+        let (_, ops1) = core.evaluate_phase_and_flush(t0 + Duration::from_millis(300), 10, false, false);
+        assert_eq!(ops1.len(), 1);
+        assert!(ops1[0].is_remove, "Remove -> Added -> Removed must flush Remove");
+
+        // 2. Added (flushed live) -> later Added -> Removed must NOT swallow the Remove
+        let lock_b = r"G:\ClaudeDesktop\OfficialCodeConfig\plugins\store\bar.json.lock";
+        let t1 = t0 + Duration::from_secs(1);
+        core.ingest(FsChangeEvent { full_path: lock_b.into(), kind: FsChangeKind::Added }, t1);
+        let (_, ops2) = core.evaluate_phase_and_flush(t1 + Duration::from_millis(300), 10, false, false);
+        assert_eq!(ops2.len(), 1);
+        assert!(!ops2[0].is_remove);
+
+        let t2 = t1 + Duration::from_secs(1);
+        core.ingest(FsChangeEvent { full_path: lock_b.into(), kind: FsChangeKind::Added }, t2);
+        core.ingest(FsChangeEvent { full_path: lock_b.into(), kind: FsChangeKind::Removed }, t2);
+        let (_, ops3) = core.evaluate_phase_and_flush(t2 + Duration::from_millis(300), 10, false, false);
+        assert_eq!(ops3.len(), 1);
+        assert!(ops3[0].is_remove, "Already-flushed path Added -> Removed must flush Remove");
     }
 
     #[test]

@@ -36,9 +36,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, RestoreDC, SaveDC, ScreenToClient,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT,
+    GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MapWindowPoints, RestoreDC, SaveDC,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER,
+    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT,
     TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -57,17 +57,18 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM,
-    CDIS_HOT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, CDRF_NOTIFYSUBITEMDRAW,
-    CDRF_SKIPDEFAULT, HDF_CENTER, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDI_TEXT,
-    HDITEMW, HDM_GETITEMW, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCF_FMT,
-    LVCF_TEXT, LVCF_WIDTH, LVCFMT_CENTER, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE,
-    LVIF_TEXT, LVIR_LABEL, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMRECT,
-    LVM_GETITEMSTATE, LVM_GETSUBITEMRECT, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW,
-    LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMCOUNT, LVM_SETSELECTIONMARK, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_GETDISPINFOW,
-    LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP,
-    LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, MEASUREITEMSTRUCT, NMCUSTOMDRAW,
-    NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, NMITEMACTIVATE, NM_CUSTOMDRAW,
+    CDIS_HOT, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT,
+    CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, HDF_CENTER, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP,
+    HDI_FORMAT, HDI_TEXT, HDITEMW, HDM_GETITEMRECT, HDM_GETITEMW, ICC_BAR_CLASSES,
+    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_CENTER,
+    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIR_LABEL, LVITEMW,
+    LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETSUBITEMRECT,
+    LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETSELECTIONMARK,
+    LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_EX_LABELTIP,
+    LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, MEASUREITEMSTRUCT, NMCUSTOMDRAW, NMHDR,
+    NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, NMITEMACTIVATE, NM_CUSTOMDRAW,
     NM_DBLCLK, NM_RCLICK, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW,
     TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_LISTVIEWW,
 };
@@ -1369,6 +1370,8 @@ fn row_full_path_and_meta(st: &mut GuiState, row: usize) -> Option<(String, Stri
     let h = st.snap.get_row(row)?;
     let full = if h.path.is_empty() {
         h.name.clone()
+    } else if h.path.ends_with('\\') {
+        format!("{}{}", h.path, h.name)
     } else {
         format!("{}\\{}", h.path, h.name)
     };
@@ -1382,6 +1385,8 @@ fn selected_items_info(st: &mut GuiState) -> Vec<(String, String, bool)> {
         if let Some(h) = st.snap.get_row(r) {
             let full = if h.path.is_empty() {
                 h.name.clone()
+            } else if h.path.ends_with('\\') {
+                format!("{}{}", h.path, h.name)
             } else {
                 format!("{}\\{}", h.path, h.name)
             };
@@ -2454,7 +2459,20 @@ fn show_list_context_menu(st: &mut GuiState) {
             }
             return;
         }
-        ShellMenuOutcome::FallbackNeeded => {}
+        ShellMenuOutcome::FallbackNeeded => {
+            let missing: Vec<(String, bool)> = candidates
+                .iter()
+                .filter(|(p, _)| !path_exists_exact(p))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                st.pending_shell_reconcile_paths = missing.clone();
+                spawn_reconcile_paths(st, missing);
+                unsafe {
+                    SetTimer(st.hwnd_main, TIMER_SHELL_RECONCILE, 250, None);
+                }
+            }
+        }
     }
 
     let _ = show_quick_context_menu(st, &items, &paths, pt, false);
@@ -2589,6 +2607,63 @@ fn show_status_filter_menu(st: &mut GuiState) {
             set_filter_index(st, cmd - CMD_SEARCH_FILTER_BASE);
         }
     }
+}
+
+unsafe fn list_subitem_cell_rect(
+    hwnd_list: HWND,
+    hwnd_header: HWND,
+    row: usize,
+    col: i32,
+) -> Option<RECT> {
+    let mut row_rc: RECT = std::mem::zeroed();
+    row_rc.left = LVIR_BOUNDS as i32;
+    if SendMessageW(
+        hwnd_list,
+        LVM_GETITEMRECT,
+        row,
+        &mut row_rc as *mut _ as LPARAM,
+    ) == 0
+    {
+        return None;
+    }
+    if !hwnd_header.is_null() {
+        let mut hdr_rc: RECT = std::mem::zeroed();
+        if SendMessageW(
+            hwnd_header,
+            HDM_GETITEMRECT,
+            col as usize,
+            &mut hdr_rc as *mut _ as LPARAM,
+        ) != 0
+        {
+            MapWindowPoints(hwnd_header, hwnd_list, &mut hdr_rc as *mut _ as *mut POINT, 2);
+            let cell = RECT {
+                left: hdr_rc.left,
+                top: row_rc.top,
+                right: hdr_rc.right,
+                bottom: row_rc.bottom,
+            };
+            if cell.right > cell.left && cell.bottom > cell.top {
+                return Some(cell);
+            }
+        }
+    }
+    if col > 0 {
+        let mut sub_rc: RECT = std::mem::zeroed();
+        sub_rc.left = LVIR_BOUNDS as i32;
+        sub_rc.top = col;
+        if SendMessageW(
+            hwnd_list,
+            LVM_GETSUBITEMRECT,
+            row,
+            &mut sub_rc as *mut _ as LPARAM,
+        ) != 0
+            && sub_rc.right > sub_rc.left
+            && sub_rc.bottom > sub_rc.top
+        {
+            return Some(sub_rc);
+        }
+    }
+    Some(row_rc)
 }
 
 fn draw_highlighted_subitem(
@@ -5109,7 +5184,8 @@ unsafe extern "system" fn wnd_proc(
                                     ) != 0;
                                     cd.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_HOT);
                                     if is_sel {
-                                        cd.clrTextBk = if GetFocus() == st.hwnd_list {
+                                        let focused = GetFocus() == st.hwnd_list;
+                                        cd.clrTextBk = if focused {
                                             st.pal.sel_bg
                                         } else {
                                             st.pal.sel_unfocused_bg
@@ -5119,6 +5195,21 @@ unsafe extern "system" fn wnd_proc(
                                         } else {
                                             st.pal.sel_fg
                                         };
+                                        // ComCtl32 DarkMode_Explorer draws hot/focused subitems with transparent bk,
+                                        // dropping clrTextBk across unselected-looking columns unless we fill the cell.
+                                        if let Some(cell_rc) = list_subitem_cell_rect(
+                                            st.hwnd_list,
+                                            st.hwnd_header,
+                                            row,
+                                            cd.iSubItem,
+                                        ) {
+                                            let bg_brush = if focused {
+                                                st.brush_sel_bg
+                                            } else {
+                                                st.brush_sel_unfocused_bg
+                                            };
+                                            FillRect(cd.nmcd.hdc, &cell_rc, bg_brush);
+                                        }
                                     } else {
                                         cd.clrTextBk = st.pal.list_bg;
                                         cd.clrText = if cd.iSubItem == 1 {
@@ -5130,9 +5221,9 @@ unsafe extern "system" fn wnd_proc(
                                     if (cd.iSubItem == 0 || cd.iSubItem == 4)
                                         && st.matcher.is_active()
                                     {
-                                        return CDRF_NOTIFYPOSTPAINT as LRESULT;
+                                        return (CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT) as LRESULT;
                                     }
-                                    return CDRF_DODEFAULT as LRESULT;
+                                    return CDRF_NEWFONT as LRESULT;
                                 }
                                 s if s == (CDDS_ITEMPOSTPAINT | CDDS_SUBITEM) => {
                                     if (cd.iSubItem == 0 || cd.iSubItem == 4)

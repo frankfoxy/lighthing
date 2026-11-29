@@ -6,6 +6,7 @@ use std::thread;
 
 use windows_sys::core::{GUID, HRESULT, PCSTR, PCWSTR};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -221,37 +222,97 @@ impl Drop for PidlList {
 }
 
 fn normalize_shell_path(raw: &str) -> String {
-    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw);
-    let bytes = trimmed.as_bytes();
-    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return format!("{trimmed}\\");
+    let stripped = raw.trim_matches(['\r', '\n', '\0']);
+    let no_ext = if let Some(unc) = stripped.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        stripped.strip_prefix(r"\\?\").unwrap_or(stripped).to_string()
+    };
+    let slashed = no_ext.replace('/', "\\");
+    let is_unc = slashed.starts_with(r"\\");
+    let mut collapsed = String::with_capacity(slashed.len());
+    let mut prev_slash = false;
+    for (idx, ch) in slashed.chars().enumerate() {
+        if ch == '\\' {
+            if !prev_slash || (is_unc && idx == 1) {
+                collapsed.push(ch);
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
     }
-    trimmed.to_string()
+    let bytes = collapsed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{collapsed}\\");
+    }
+    if collapsed.len() > 3 && collapsed.ends_with('\\') {
+        return collapsed.trim_end_matches('\\').to_string();
+    }
+    collapsed
 }
 
-unsafe fn path_to_pidl(path: &str) -> *mut ITEMIDLIST {
+unsafe fn try_parse_pidl(path: &str) -> *mut ITEMIDLIST {
     let wp = wide(path);
     let mut pidl: *mut ITEMIDLIST = null_mut();
     let hr = SHParseDisplayName(wp.as_ptr(), null_mut(), &mut pidl, 0, null_mut());
     if hr >= 0 && !pidl.is_null() {
         return pidl;
     }
-    let il = ILCreateFromPathW(wp.as_ptr());
-    if !il.is_null() {
-        return il;
+    ILCreateFromPathW(wp.as_ptr())
+}
+
+unsafe fn path_to_pidl(path: &str) -> *mut ITEMIDLIST {
+    let pidl = try_parse_pidl(path);
+    if !pidl.is_null() {
+        return pidl;
     }
-    if path.len() > 248 && !path.starts_with(r"\\?\") {
-        let ext = if let Some(unc) = path.strip_prefix(r"\\") {
-            format!(r"\\?\UNC\{unc}")
-        } else {
-            format!(r"\\?\{path}")
-        };
-        let we = wide(&ext);
-        let hr_ext = SHParseDisplayName(we.as_ptr(), null_mut(), &mut pidl, 0, null_mut());
-        if hr_ext >= 0 && !pidl.is_null() {
-            return pidl;
+    let ext = if let Some(unc) = path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{unc}")
+    } else {
+        format!(r"\\?\{path}")
+    };
+    let we = wide(&ext);
+    let mut short_buf = [0u16; 1024];
+    let slen = GetShortPathNameW(we.as_ptr(), short_buf.as_mut_ptr(), short_buf.len() as u32);
+    if slen > 0 && (slen as usize) < short_buf.len() {
+        let short_str = String::from_utf16_lossy(&short_buf[..slen as usize]);
+        let short_clean = normalize_shell_path(&short_str);
+        let spidl = try_parse_pidl(&short_clean);
+        if !spidl.is_null() {
+            return spidl;
         }
-        return ILCreateFromPathW(we.as_ptr());
+    }
+    try_parse_pidl(&ext)
+}
+
+unsafe fn bind_context_menu_via_item_array(abs_pidls: &PidlList) -> *mut c_void {
+    let raw_pidls: Vec<*const ITEMIDLIST> = abs_pidls
+        .items
+        .iter()
+        .map(|(_, p)| *p as *const ITEMIDLIST)
+        .collect();
+    let mut item_array: *mut c_void = null_mut();
+    let hr_arr = SHCreateShellItemArrayFromIDLists(
+        raw_pidls.len() as u32,
+        raw_pidls.as_ptr(),
+        &mut item_array,
+    );
+    if hr_arr >= 0 && !item_array.is_null() {
+        let vtbl = *(item_array as *const *const IShellItemArrayVtbl);
+        let mut icm: *mut c_void = null_mut();
+        let hr_bind = ((*vtbl).bind_to_handler)(
+            item_array,
+            null_mut(),
+            &BHID_SFUIOBJECT,
+            &IID_ICONTEXTMENU,
+            &mut icm,
+        );
+        com_release(item_array);
+        if hr_bind >= 0 && !icm.is_null() {
+            return icm;
+        }
     }
     null_mut()
 }
@@ -274,35 +335,14 @@ unsafe fn resolve_context_menu(
     // Multi-selection across different directories uses IShellItemArray::BindToHandler(BHID_SFUIObject)
     // so Explorer shows the unified native context menu for all selected items.
     if !all_same_parent && abs_pidls.items.len() > 1 {
-        let raw_pidls: Vec<*const ITEMIDLIST> = abs_pidls
-            .items
-            .iter()
-            .map(|(_, p)| *p as *const ITEMIDLIST)
-            .collect();
-        let mut item_array: *mut c_void = null_mut();
-        let hr_arr = SHCreateShellItemArrayFromIDLists(
-            raw_pidls.len() as u32,
-            raw_pidls.as_ptr(),
-            &mut item_array,
-        );
-        if hr_arr >= 0 && !item_array.is_null() {
-            let vtbl = *(item_array as *const *const IShellItemArrayVtbl);
-            let mut icm: *mut c_void = null_mut();
-            let hr_bind = ((*vtbl).bind_to_handler)(
-                item_array,
-                null_mut(),
-                &BHID_SFUIOBJECT,
-                &IID_ICONTEXTMENU,
-                &mut icm,
-            );
-            com_release(item_array);
-            if hr_bind >= 0 && !icm.is_null() {
-                return icm;
-            }
+        let icm = bind_context_menu_via_item_array(abs_pidls);
+        if !icm.is_null() {
+            return icm;
         }
     }
 
     let mut parent_folder: *mut c_void = null_mut();
+    let mut direct_child_pidl: *mut ITEMIDLIST = null_mut();
     let mut used_cached = false;
 
     if use_cache && !first_parent.is_empty() {
@@ -318,16 +358,15 @@ unsafe fn resolve_context_menu(
     }
 
     if parent_folder.is_null() {
-        let mut unused_child: *mut ITEMIDLIST = null_mut();
         let hr_bind = SHBindToParent(
             abs_pidls.items[0].1,
             &IID_ISHELLFOLDER,
             &mut parent_folder,
-            &mut unused_child,
+            &mut direct_child_pidl,
         );
         if hr_bind < 0 || parent_folder.is_null() {
             com_release(parent_folder);
-            return null_mut();
+            return bind_context_menu_via_item_array(abs_pidls);
         }
         if !first_parent.is_empty() {
             LAST_PARENT_FOLDER.with(|slot| {
@@ -342,28 +381,32 @@ unsafe fn resolve_context_menu(
     }
 
     let mut rel_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(abs_pidls.items.len());
-    for (idx, (item_path, abs_p)) in abs_pidls.items.iter().enumerate() {
-        if idx == 0 {
-            let rel = ILFindLastID(*abs_p);
-            if !rel.is_null() {
-                rel_pidls.push(rel as *const ITEMIDLIST);
-            }
-        } else {
-            let item_parent = Path::new(item_path)
-                .parent()
-                .map(|p| p.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if item_parent == first_parent {
+    if abs_pidls.items.len() == 1 && !direct_child_pidl.is_null() {
+        rel_pidls.push(direct_child_pidl as *const ITEMIDLIST);
+    } else {
+        for (idx, (item_path, abs_p)) in abs_pidls.items.iter().enumerate() {
+            if idx == 0 {
                 let rel = ILFindLastID(*abs_p);
                 if !rel.is_null() {
                     rel_pidls.push(rel as *const ITEMIDLIST);
+                }
+            } else {
+                let item_parent = Path::new(item_path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if item_parent == first_parent {
+                    let rel = ILFindLastID(*abs_p);
+                    if !rel.is_null() {
+                        rel_pidls.push(rel as *const ITEMIDLIST);
+                    }
                 }
             }
         }
     }
     if rel_pidls.is_empty() {
         com_release(parent_folder);
-        return null_mut();
+        return bind_context_menu_via_item_array(abs_pidls);
     }
 
     let sf_vtbl = *(parent_folder as *const *const IShellFolderVtbl);
@@ -388,7 +431,7 @@ unsafe fn resolve_context_menu(
         return resolve_context_menu(hwnd, abs_pidls, first_parent, false);
     }
 
-    null_mut()
+    bind_context_menu_via_item_array(abs_pidls)
 }
 
 unsafe fn build_native_shell_menu(
@@ -421,26 +464,38 @@ unsafe fn build_native_shell_menu(
         return None;
     }
 
-    let hmenu = CreatePopupMenu();
+    let mut hmenu = CreatePopupMenu();
     if hmenu.is_null() {
         com_release(icm);
         return None;
     }
 
-    let mut qcm_flags = CMF_NORMAL | CMF_EXPLORE;
-    if extended {
-        qcm_flags |= CMF_EXTENDEDVERBS;
-    }
-
+    let ext_flag = if extended { CMF_EXTENDEDVERBS } else { 0 };
     let icm_vtbl = *(icm as *const *const IContextMenu3Vtbl);
-    let hr_qcm = ((*icm_vtbl).query_context_menu)(
+    let mut hr_qcm = ((*icm_vtbl).query_context_menu)(
         icm,
         hmenu,
         0,
         SHELL_ID_FIRST,
         SHELL_ID_LAST,
-        qcm_flags,
+        CMF_NORMAL | CMF_EXPLORE | ext_flag,
     );
+    if hr_qcm < 0 {
+        DestroyMenu(hmenu);
+        hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            com_release(icm);
+            return None;
+        }
+        hr_qcm = ((*icm_vtbl).query_context_menu)(
+            icm,
+            hmenu,
+            0,
+            SHELL_ID_FIRST,
+            SHELL_ID_LAST,
+            CMF_NORMAL | ext_flag,
+        );
+    }
     if hr_qcm < 0 {
         DestroyMenu(hmenu);
         com_release(icm);
@@ -670,12 +725,19 @@ mod tests {
             let dir_tmp = std::env::temp_dir();
             let dir_cur = std::env::current_dir().unwrap();
             let test_file = dir_tmp.join("lighthing_shell_menu_probe.txt");
+            let dot_lock_dir = dir_tmp.join("session-test.json.lock");
             fs::write(&test_file, b"probe").unwrap();
+            let _ = fs::create_dir_all(&dot_lock_dir);
+            let dbl_slash_dir = dot_lock_dir.to_string_lossy().replacen('\\', r"\\", 1);
+            let trailing_slash_dir = format!(r"{}\\", dir_cur.display());
 
             for target in [
                 dir_tmp.to_string_lossy().into_owned(),
                 dir_cur.to_string_lossy().into_owned(),
                 test_file.to_string_lossy().into_owned(),
+                dot_lock_dir.to_string_lossy().into_owned(),
+                trailing_slash_dir,
+                dbl_slash_dir,
                 String::from("C:"),
                 String::from(r"C:\"),
             ] {
@@ -693,6 +755,9 @@ mod tests {
                     "Expected >= 3 native Explorer menu items for '{target}', got {count}"
                 );
             }
+            assert_eq!(normalize_shell_path(r"G:\\ClaudeDesktop\\"), r"G:\ClaudeDesktop");
+
+            let _ = fs::remove_dir_all(&dot_lock_dir);
 
             let missing = dir_tmp.join("__definitely_missing_path_for_menu_test_9999__");
             assert!(
