@@ -1731,7 +1731,6 @@ pub fn show_shortcuts_window(parent: HWND, cfg: &AppConfig, dark: bool, i18n: &I
                     (sc.delete_by_wsl.clone(), bi(i18n, "使用 WSL 强制删除选中项...", "Force Delete selected item(s) via WSL...").into()),
                     (sc.open_options.clone(), bi(i18n, "打开选项设置窗口", "Open Options dialog").into()),
                     (format!("{} / {}", sc.new_window, sc.export_results), bi(i18n, "新建窗口 / 导出搜索结果", "New Window / Export Search Results").into()),
-                    (format!("{} / {}", sc.close_window, sc.exit_app), bi(i18n, "隐藏窗口 / 彻底退出程序", "Close Window / Exit App").into()),
                     (sort_keys, bi(i18n, "按 名称 / 路径 / 大小 / 修改日期 排序", "Sort Name / Path / Size / Modified").into()),
                     (format!("{} / Ctrl+J", sc.run_history), bi(i18n, "运行历史与热度管理器", "Open Run History Manager").into()),
                     (format!("{} / Ctrl+Shift+I", sc.index_info), bi(i18n, "查看索引统计与实时监控健康度", "Index Statistics & Health").into()),

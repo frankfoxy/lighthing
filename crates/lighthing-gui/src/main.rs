@@ -43,7 +43,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
     GetMonitorInfoW, GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MapWindowPoints,
-    MonitorFromWindow, RedrawWindow, RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkColor,
+    MonitorFromRect, MonitorFromWindow, RedrawWindow, RestoreDC, SaveDC, ScreenToClient,
+    SelectObject, SetBkColor,
     SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
@@ -103,8 +104,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE, IDYES,
     MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MENUITEMINFOW, MFT_RIGHTJUSTIFY, MFT_STRING,
     MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MIIM_FTYPE, MIIM_ID, MIIM_STRING, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN,
+    MIIM_FTYPE, MIIM_ID, MIIM_STRING, MSG, SIZE_MAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
@@ -646,6 +648,7 @@ struct GuiState {
     available_update: Option<updater::ReleaseInfo>,
     update_check_in_flight: bool,
     pending_restart_exe: Option<PathBuf>,
+    pending_elevate_restart: bool,
     all_search_tags: Vec<SearchTagItem>,
     search_tags: Vec<SearchTagItem>,
     search_tag_rects: Vec<RECT>,
@@ -1606,11 +1609,18 @@ fn update_window_title(st: &GuiState) {
     let raw = get_edit_text(st.hwnd_edit);
     let q = raw.trim();
     let filter_name = st.i18n.filter_name(st.filter_idx);
-    let brand = if let Some(ref upd) = st.available_update {
-        format!("{}  [↑ {}]", app_brand_title(), upd.tag_name)
-    } else {
-        app_brand_title()
-    };
+    let mut brand = app_brand_title();
+    if config::is_process_elevated() {
+        let adm = if st.i18n.lang_code().starts_with("zh") {
+            "管理员"
+        } else {
+            "Administrator"
+        };
+        brand.push_str(&format!(" [{adm}]"));
+    }
+    if let Some(ref upd) = st.available_update {
+        brand.push_str(&format!("  [↑ {}]", upd.tag_name));
+    }
     let title = if q.is_empty() && st.filter_idx == 0 {
         brand
     } else if q.is_empty() {
@@ -6485,6 +6495,64 @@ unsafe extern "system" fn splitter_wnd_proc(
     }
 }
 
+fn clamp_window_rect_to_visible_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let probe = RECT {
+            left: x,
+            top: y,
+            right: x + w.max(640),
+            bottom: y + h.max(400),
+        };
+        let mon = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return (x.max(0), y.max(0), w.clamp(640, 3840), h.clamp(400, 2160));
+        }
+        let work = mi.rcWork;
+        let work_w = (work.right - work.left).max(640);
+        let work_h = (work.bottom - work.top).max(400);
+        let cw = w.clamp(640, work_w);
+        let ch = h.clamp(400, work_h);
+        let cx = x.clamp(work.left, (work.right - cw).max(work.left));
+        let cy = y.clamp(work.top, (work.bottom - ch).max(work.top));
+        (cx, cy, cw, ch)
+    }
+}
+
+unsafe fn capture_window_geometry(st: &mut GuiState, save_now: bool) {
+    if st.smoke_test || st.hwnd_main.is_null() || IsIconic(st.hwnd_main) != 0 {
+        return;
+    }
+    let zoomed = IsZoomed(st.hwnd_main) != 0;
+    let mut changed = st.cfg.window_maximized != zoomed;
+    st.cfg.window_maximized = zoomed;
+
+    if !zoomed {
+        let mut rc: RECT = std::mem::zeroed();
+        if GetWindowRect(st.hwnd_main, &mut rc) != 0 {
+            let nx = Some(rc.left);
+            let ny = Some(rc.top);
+            let nw = (rc.right - rc.left).clamp(640, 3840);
+            let nh = (rc.bottom - rc.top).clamp(400, 2160);
+            if st.cfg.window_x != nx
+                || st.cfg.window_y != ny
+                || st.cfg.window_width != nw
+                || st.cfg.window_height != nh
+            {
+                st.cfg.window_x = nx;
+                st.cfg.window_y = ny;
+                st.cfg.window_width = nw;
+                st.cfg.window_height = nh;
+                changed = true;
+            }
+        }
+    }
+    if changed && save_now {
+        st.save_config();
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -7101,6 +7169,9 @@ unsafe extern "system" fn wnd_proc(
                     return 0;
                 }
                 layout_children(st);
+                if wparam == SIZE_MAXIMIZED as usize || (wparam == 0 && st.cfg.window_maximized) {
+                    capture_window_geometry(st, true);
+                }
             }
             0
         }
@@ -7114,31 +7185,8 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_EXITSIZEMOVE => {
-            if !ptr.is_null() && IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 {
-                let st = &mut *ptr;
-                let mut rc: RECT = std::mem::zeroed();
-                if GetWindowRect(hwnd, &mut rc) != 0 {
-                    let mut w = rc.right - rc.left;
-                    let mut h = rc.bottom - rc.top;
-                    if st.cfg.show_preview_panel && st.preview.is_some() {
-                        let dpi = window_dpi(hwnd);
-                        match st.cfg.preview_side {
-                            PreviewDock::Left | PreviewDock::Right => {
-                                w -= scale(st.cfg.preview_panel_width, dpi);
-                            }
-                            PreviewDock::Bottom => {
-                                h -= scale(st.cfg.preview_panel_height, dpi);
-                            }
-                        }
-                    }
-                    let w = w.clamp(640, 3840);
-                    let h = h.clamp(400, 2160);
-                    if w != st.cfg.window_width || h != st.cfg.window_height {
-                        st.cfg.window_width = w;
-                        st.cfg.window_height = h;
-                        st.save_config();
-                    }
-                }
+            if !ptr.is_null() {
+                capture_window_geometry(&mut *ptr, true);
             }
             0
         }
@@ -7395,16 +7443,42 @@ unsafe extern "system" fn wnd_proc(
                 let st = &mut *ptr;
                 if wparam != 0 && lparam != 0 {
                     let res = Box::from_raw(lparam as *mut options_dlg::OptionsResult);
-                    if let Err(err_reg) = config::set_run_at_startup(res.run_at_startup) {
+                    let old_cfg = st.cfg.clone();
+                    let new_cfg = res.cfg;
+                    let mut gen_errs: Vec<String> = Vec::new();
+                    if res.startup_changed
+                        || (res.run_at_startup && old_cfg.run_as_administrator != new_cfg.run_as_administrator)
+                    {
+                        if let Err(err_reg) =
+                            config::set_run_at_startup(res.run_at_startup, new_cfg.run_as_administrator)
+                        {
+                            gen_errs.push(err_reg);
+                        }
+                    }
+                    if res.folder_ctx_changed {
+                        let is_zh = st.i18n.lang_code().starts_with("zh");
+                        if let Err(err_ctx) = config::set_folder_context_menu(res.folder_context_menu, is_zh) {
+                            gen_errs.push(format!("Folder context menu error {err_ctx}"));
+                        }
+                    }
+                    if res.start_menu_changed {
+                        if let Err(e) = config::set_start_menu_shortcut(res.start_menu_shortcut) {
+                            gen_errs.push(e);
+                        }
+                    }
+                    if res.desktop_changed {
+                        if let Err(e) = config::set_desktop_shortcut(res.desktop_shortcut) {
+                            gen_errs.push(e);
+                        }
+                    }
+                    if !gen_errs.is_empty() {
                         show_modeless_notice(
                             st,
                             "startup_reg_err",
                             st.i18n.t("opt.title"),
-                            &format!("Failed to update Windows startup registry entry (error {err_reg})."),
+                            &gen_errs.join("\n"),
                         );
                     }
-                    let old_cfg = st.cfg.clone();
-                    let new_cfg = res.cfg;
                     let lang_changed = old_cfg.language != new_cfg.language;
                     let font_changed = old_cfg.ui_font_size != new_cfg.ui_font_size
                         || old_cfg.ui_font_family != new_cfg.ui_font_family;
@@ -7611,6 +7685,24 @@ unsafe extern "system" fn wnd_proc(
                         trigger_mode_switch(st);
                     }
                     update_status_bar(st);
+                    if st.cfg.run_as_administrator
+                        && !old_cfg.run_as_administrator
+                        && !config::is_process_elevated()
+                        && !st.smoke_test
+                    {
+                        let choice = MessageBoxW(
+                            hwnd,
+                            wide(st.i18n.t("dlg.elevate.prompt")).as_ptr(),
+                            wide(st.i18n.t("dlg.elevate.title")).as_ptr(),
+                            MB_YESNO | MB_ICONINFORMATION,
+                        );
+                        if choice == IDYES {
+                            st.save_config();
+                            st.pending_elevate_restart = true;
+                            let _ = DestroyWindow(hwnd);
+                            return 0;
+                        }
+                    }
                 } else if let Some(t) = st.tray.as_mut() {
                     let _ = t.update_all_hotkeys(
                         &st.cfg.global_hotkey,
@@ -8773,6 +8865,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             if !ptr.is_null() {
                 let st = &mut *ptr;
+                capture_window_geometry(st, true);
                 dismiss_shortcut_osd(st);
                 if st.cfg.run_in_background && st.tray.is_some() && !st.smoke_test {
                     hide_main_window(st);
@@ -8787,6 +8880,7 @@ unsafe extern "system" fn wnd_proc(
             release_shell_cache();
             if !ptr.is_null() {
                 let st = &mut *ptr;
+                capture_window_geometry(st, true);
                 dismiss_shortcut_osd(st);
                 st.osd = None;
                 if let Some(p) = st.preview.as_mut() {
@@ -8940,6 +9034,7 @@ fn main() {
     let mut enable_ipc = true;
     let mut start_hidden = false;
     let mut updated_relaunch = false;
+    let mut elevated_attempt = false;
     let mut pinyin = cfg.pinyin_search;
     let mut import_history: Option<Option<PathBuf>> = None;
 
@@ -8997,6 +9092,16 @@ fn main() {
             "--no-ipc" => enable_ipc = false,
             "--minimized" | "--startup" => start_hidden = true,
             "--updated" => updated_relaunch = true,
+            "--elevated-attempt" => elevated_attempt = true,
+            "--search-folder" => {
+                i += 1;
+                if i < args.len() {
+                    let trimmed = args[i].trim().trim_matches('"').trim_end_matches(['\\', '/']);
+                    if !trimmed.is_empty() {
+                        initial_query = format!("\"{trimmed}\" ");
+                    }
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -9028,6 +9133,24 @@ fn main() {
 
     if smoke_test {
         attach_parent_console_if_needed();
+    }
+
+    if !smoke_test
+        && import_history.is_none()
+        && cfg.run_as_administrator
+        && !config::is_process_elevated()
+        && !elevated_attempt
+    {
+        let mut fwd_args: Vec<String> = args.iter().skip(1).cloned().collect();
+        fwd_args.push(String::from("--elevated-attempt"));
+        if config::relaunch_as_administrator(&fwd_args).is_ok() {
+            if ole_ok {
+                unsafe {
+                    OleUninitialize();
+                }
+            }
+            return;
+        }
     }
 
     let cls_name = wide("LighthingWnd");
@@ -9571,6 +9694,7 @@ fn main() {
         available_update: None,
         update_check_in_flight: false,
         pending_restart_exe: None,
+        pending_elevate_restart: false,
         all_search_tags: Vec::new(),
         search_tags: Vec::new(),
         search_tag_rects: Vec::new(),
@@ -9756,15 +9880,31 @@ fn main() {
 
         let title = wide(&app_brand_title());
         let st_ptr = &mut *state as *mut GuiState;
+        let init_maximized = !smoke_test && state.cfg.window_maximized;
+        let (raw_x, raw_y) = match (state.cfg.window_x, state.cfg.window_y) {
+            (Some(x), Some(y)) => {
+                if new_window {
+                    (x + 28, y + 28)
+                } else {
+                    (x, y)
+                }
+            }
+            _ => (120, 100),
+        };
+        let (init_x, init_y, init_w, init_h) = if smoke_test {
+            (120, 100, init_win_w, init_win_h)
+        } else {
+            clamp_window_rect_to_visible_monitor(raw_x, raw_y, init_win_w, init_win_h)
+        };
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            120,
-            100,
-            init_win_w,
-            init_win_h,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
             null_mut(),
             null_mut(),
             hinst,
@@ -9783,10 +9923,11 @@ fn main() {
             process::exit(1);
         }
         *hwnd_slot.lock().unwrap() = hwnd as isize;
+        update_window_title(&state);
 
         if !smoke_test {
             if !start_hidden {
-                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, if init_maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
                 UpdateWindow(hwnd);
             }
             perf.log_startup(
@@ -9827,6 +9968,7 @@ fn main() {
     }
 
     let restart_exe = state.pending_restart_exe.take();
+    let elevate_restart = state.pending_elevate_restart;
     if let Some(mut srv) = ipc_server.take() {
         srv.stop();
     }
@@ -9842,7 +9984,12 @@ fn main() {
             OleUninitialize();
         }
     }
-    if let Some(exe) = restart_exe {
+    if elevate_restart {
+        let _ = config::relaunch_as_administrator(&[
+            String::from("--updated"),
+            String::from("--elevated-attempt"),
+        ]);
+    } else if let Some(exe) = restart_exe {
         let _ = process::Command::new(exe).arg("--updated").spawn();
     }
 }

@@ -1584,6 +1584,8 @@ mod tests {
         assert!(!is_newer_version("0.5.0", "v0.4.9"));
         assert!(!is_newer_version("0.5.0", "v0.5.0-beta.1"));
         assert!(is_newer_version("0.5.0-beta.1", "v0.5.0"));
+        assert!(!is_newer_version("0.5.1-dev1", "v0.5.0"));
+        assert!(is_newer_version("0.5.1-dev1", "v0.5.1"));
     }
 
     #[test]

@@ -246,10 +246,14 @@ pub struct AppConfig {
     pub preview_word_wrap: bool,
     pub preview_hover_full_line: bool,
     pub ui_font_size: i32,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
     pub window_width: i32,
     pub window_height: i32,
+    pub window_maximized: bool,
     pub auto_refresh: bool,
     pub auto_check_updates: bool,
+    pub run_as_administrator: bool,
     pub watched_drives: String,
     pub custom_folders: Vec<String>,
     pub recent_indexes: Vec<String>,
@@ -666,8 +670,8 @@ impl Default for ShortcutConfig {
             open_options: String::from("Ctrl+P"),
             new_window: String::from("Ctrl+N"),
             export_results: String::from("Ctrl+S"),
-            close_window: String::from("Ctrl+Shift+W"),
-            exit_app: String::from("Ctrl+Shift+Q"),
+            close_window: String::from("none"),
+            exit_app: String::from("none"),
             reset_search: String::from("Alt+Shift+A"),
             toggle_folders_first: String::from("Alt+G"),
             cycle_always_on_top: String::from("Alt+X"),
@@ -730,10 +734,14 @@ impl Default for AppConfig {
             preview_word_wrap: false,
             preview_hover_full_line: true,
             ui_font_size: 11,
+            window_x: None,
+            window_y: None,
             window_width: 1050,
             window_height: 640,
+            window_maximized: false,
             auto_refresh: true,
             auto_check_updates: true,
+            run_as_administrator: false,
             watched_drives: String::from("auto"),
             custom_folders: Vec::new(),
             recent_indexes: Vec::new(),
@@ -1144,6 +1152,16 @@ impl AppConfig {
                     self.ui_font_size = n.clamp(9, 16);
                 }
             }
+            "window_x" => {
+                if let Ok(n) = val.parse::<i32>() {
+                    self.window_x = Some(n);
+                }
+            }
+            "window_y" => {
+                if let Ok(n) = val.parse::<i32>() {
+                    self.window_y = Some(n);
+                }
+            }
             "window_width" => {
                 if let Ok(n) = val.parse::<i32>() {
                     self.window_width = n.clamp(640, 3840);
@@ -1154,6 +1172,11 @@ impl AppConfig {
                     self.window_height = n.clamp(400, 2160);
                 }
             }
+            "window_maximized" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.window_maximized = b;
+                }
+            }
             "auto_refresh" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.auto_refresh = b;
@@ -1162,6 +1185,11 @@ impl AppConfig {
             "auto_check_updates" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.auto_check_updates = b;
+                }
+            }
+            "run_as_administrator" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.run_as_administrator = b;
                 }
             }
             "watched_drives" => {
@@ -1620,6 +1648,10 @@ impl AppConfig {
         let rescan_mins = self.folder_rescan_interval_mins.min(1440);
         let file_lists_joined = self.file_lists.join("|");
         let auto_check_updates = self.auto_check_updates;
+        let run_as_administrator = self.run_as_administrator;
+        let win_x = self.window_x.map(|v| v.to_string()).unwrap_or_default();
+        let win_y = self.window_y.map(|v| v.to_string()).unwrap_or_default();
+        let win_max = self.window_maximized;
 
         format!(
             "\
@@ -1685,10 +1717,14 @@ preview_auto_fit_path = {}
 preview_word_wrap = {}
 preview_hover_full_line = {}
 font_size = {}
+window_x = {win_x}
+window_y = {win_y}
 window_width = {}
 window_height = {}
+window_maximized = {win_max}
 auto_refresh = {}
 auto_check_updates = {auto_check_updates}
+run_as_administrator = {run_as_administrator}
 ; auto (all fixed local NTFS/non-removable drives) or comma-separated letters e.g. C,D,E
 watched_drives = {}
 custom_folders = {custom_folders_joined}
@@ -2059,6 +2095,18 @@ ctx_vis_set_run_count = {cv_rc}
                         applied += 1;
                     }
                 }
+                "window_x" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        self.window_x = Some(n);
+                        applied += 1;
+                    }
+                }
+                "window_y" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        self.window_y = Some(n);
+                        applied += 1;
+                    }
+                }
                 "window_wide" => {
                     if let Ok(n) = val.parse::<i32>() {
                         self.window_width = n.clamp(640, 3840);
@@ -2071,6 +2119,12 @@ ctx_vis_set_run_count = {cv_rc}
                         applied += 1;
                     }
                 }
+                "maximized" => {
+                    if let Some(b) = parse_ini_bool(val) {
+                        self.window_maximized = b;
+                        applied += 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -2080,12 +2134,99 @@ ctx_vis_set_run_count = {cv_rc}
 
 const STARTUP_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_VALUE_NAME: &str = "Lighthing";
+const STARTUP_TASK_NAME: &str = "LighthingStartup";
+const FOLDER_CTX_SUBKEYS: [&str; 2] = [
+    r"Software\Classes\Directory\shell\Lighthing",
+    r"Software\Classes\Directory\Background\shell\Lighthing",
+];
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn is_run_at_startup() -> bool {
+pub fn is_process_elevated() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut elev: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut _ as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut slashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            slashes += 1;
+        } else if ch == '"' {
+            out.push_str(&"\\".repeat(slashes * 2 + 1));
+            out.push('"');
+            slashes = 0;
+        } else {
+            out.push_str(&"\\".repeat(slashes));
+            out.push(ch);
+            slashes = 0;
+        }
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
+}
+
+pub fn relaunch_as_administrator(extra_args: &[String]) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let params = extra_args
+        .iter()
+        .map(|a| quote_win_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let verb_w = to_wide_z("runas");
+    let file_w = to_wide_z(&exe.to_string_lossy());
+    let params_w = to_wide_z(&params);
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.lpVerb = verb_w.as_ptr();
+    sei.lpFile = file_w.as_ptr();
+    sei.lpParameters = if params.is_empty() {
+        std::ptr::null()
+    } else {
+        params_w.as_ptr()
+    };
+    sei.nShow = 1; // SW_SHOWNORMAL
+    let ok = unsafe { ShellExecuteExW(&mut sei) != 0 };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{}", io::Error::last_os_error()))
+    }
+}
+
+fn is_hkcu_run_registered() -> bool {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ,
     };
@@ -2110,7 +2251,7 @@ pub fn is_run_at_startup() -> bool {
     }
 }
 
-pub fn set_run_at_startup(enabled: bool) -> Result<(), u32> {
+fn set_hkcu_run_entry(enabled: bool) -> Result<(), u32> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE,
         REG_SZ,
@@ -2138,16 +2279,287 @@ pub fn set_run_at_startup(enabled: bool) -> Result<(), u32> {
             )
         } else {
             let del = RegDeleteValueW(hkey, name.as_ptr());
-            // ERROR_FILE_NOT_FOUND (2) is fine when already absent
             if del == 2 { 0 } else { del }
         };
         RegCloseKey(hkey);
-        if res == 0 {
-            Ok(())
+        if res == 0 { Ok(()) } else { Err(res) }
+    }
+}
+
+fn is_startup_task_registered() -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", STARTUP_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn run_schtasks_elevated_if_needed(params: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+
+    if is_process_elevated() {
+        let out = std::process::Command::new("schtasks.exe")
+            .raw_arg(params)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to invoke schtasks.exe: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() {
+            format!("schtasks exited with {:?}", out.status.code())
         } else {
-            Err(res)
+            msg
+        });
+    }
+
+    let verb_w = to_wide_z("runas");
+    let file_w = to_wide_z("schtasks.exe");
+    let params_w = to_wide_z(params);
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = 0x0000_0040; // SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = verb_w.as_ptr();
+    sei.lpFile = file_w.as_ptr();
+    sei.lpParameters = params_w.as_ptr();
+    sei.nShow = 0; // SW_HIDE
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) != 0 };
+    if !ok || sei.hProcess.is_null() {
+        return Err(format!("UAC cancelled or failed: {}", io::Error::last_os_error()));
+    }
+    let mut code = 1u32;
+    unsafe {
+        WaitForSingleObject(sei.hProcess, INFINITE);
+        let _ = GetExitCodeProcess(sei.hProcess, &mut code);
+        CloseHandle(sei.hProcess);
+    }
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("schtasks exited with code {code}"))
+    }
+}
+
+pub fn is_run_at_startup() -> bool {
+    is_hkcu_run_registered() || is_startup_task_registered()
+}
+
+pub fn set_run_at_startup(enabled: bool, run_as_admin: bool) -> Result<(), String> {
+    if !enabled {
+        let reg_res = set_hkcu_run_entry(false);
+        if is_startup_task_registered() {
+            run_schtasks_elevated_if_needed(&format!("/Delete /TN \"{STARTUP_TASK_NAME}\" /F"))?;
+        }
+        return reg_res.map_err(|e| format!("Registry delete failed (Win32 error {e})"));
+    }
+
+    if run_as_admin {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lighthing-gui.exe"));
+        let tr_cmd = format!("\\\"{}\\\" --minimized", exe.display());
+        let create_args = format!(
+            "/Create /TN \"{STARTUP_TASK_NAME}\" /SC ONLOGON /RL HIGHEST /TR \"{tr_cmd}\" /F"
+        );
+        match run_schtasks_elevated_if_needed(&create_args) {
+            Ok(()) => {
+                let _ = set_hkcu_run_entry(false);
+                Ok(())
+            }
+            Err(err) => {
+                // Keep standard user logon entry working instead of leaving startup disabled.
+                let _ = set_hkcu_run_entry(true);
+                Err(format!(
+                    "Created standard HKCU startup entry instead of elevated scheduled task: {err}"
+                ))
+            }
+        }
+    } else {
+        set_hkcu_run_entry(true).map_err(|e| format!("Registry write failed (Win32 error {e})"))?;
+        if is_startup_task_registered() {
+            let _ = run_schtasks_elevated_if_needed(&format!("/Delete /TN \"{STARTUP_TASK_NAME}\" /F"));
+        }
+        Ok(())
+    }
+}
+
+pub fn is_folder_context_menu_enabled() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ,
+    };
+    let check_path = format!("{}\\command", FOLDER_CTX_SUBKEYS[0]);
+    let sub = to_wide_z(&check_path);
+    let mut hkey = std::ptr::null_mut();
+    let ok = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) == 0 };
+    if ok {
+        unsafe {
+            RegCloseKey(hkey);
         }
     }
+    ok
+}
+
+pub fn set_folder_context_menu(enabled: bool, is_zh: bool) -> Result<(), u32> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_SZ,
+    };
+
+    unsafe {
+        if !enabled {
+            for base in FOLDER_CTX_SUBKEYS {
+                let sub = to_wide_z(base);
+                let rc = RegDeleteTreeW(HKEY_CURRENT_USER, sub.as_ptr());
+                if rc != 0 && rc != 2 {
+                    return Err(rc);
+                }
+            }
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lighthing-gui.exe"));
+        let exe_str = exe.display().to_string();
+        let label = if is_zh {
+            "用 Lighthing 搜索..."
+        } else {
+            "Search with Lighthing..."
+        };
+        let icon_val = format!("{exe_str},0");
+        let cmd_val = format!("\"{exe_str}\" --new-window --search-folder \"%V\"");
+
+        let write_str = |hkey: windows_sys::Win32::System::Registry::HKEY, name: Option<&str>, val: &str| -> u32 {
+            let wide_v = to_wide_z(val);
+            let bytes = std::slice::from_raw_parts(wide_v.as_ptr() as *const u8, wide_v.len() * 2);
+            let name_w = name.map(to_wide_z);
+            let name_ptr = name_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+            RegSetValueExW(hkey, name_ptr, 0, REG_SZ, bytes.as_ptr(), bytes.len() as u32)
+        };
+
+        for base in FOLDER_CTX_SUBKEYS {
+            let sub = to_wide_z(base);
+            let mut hkey = std::ptr::null_mut();
+            let rc = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            );
+            if rc != 0 {
+                return Err(rc);
+            }
+            let r1 = write_str(hkey, None, label);
+            let r2 = write_str(hkey, Some("Icon"), &icon_val);
+            RegCloseKey(hkey);
+            if r1 != 0 {
+                return Err(r1);
+            }
+            if r2 != 0 {
+                return Err(r2);
+            }
+
+            let cmd_sub = to_wide_z(&format!("{base}\\command"));
+            let mut hcmd = std::ptr::null_mut();
+            let rc2 = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                cmd_sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hcmd,
+                std::ptr::null_mut(),
+            );
+            if rc2 != 0 {
+                return Err(rc2);
+            }
+            let r3 = write_str(hcmd, None, &cmd_val);
+            RegCloseKey(hcmd);
+            if r3 != 0 {
+                return Err(r3);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn start_menu_shortcut_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join(r"Microsoft\Windows\Start Menu\Programs\Lighthing.lnk"))
+}
+
+fn desktop_shortcut_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|p| p.join(r"Desktop\Lighthing.lnk"))
+}
+
+pub fn is_start_menu_shortcut_installed() -> bool {
+    start_menu_shortcut_path().is_some_and(|p| p.is_file())
+}
+
+pub fn is_desktop_shortcut_installed() -> bool {
+    desktop_shortcut_path().is_some_and(|p| p.is_file())
+}
+
+fn set_windows_shortcut(lnk_path: Option<PathBuf>, enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    let Some(path) = lnk_path else {
+        return Err("Cannot resolve shortcut folder".to_string());
+    };
+    if !enabled {
+        if path.is_file() {
+            fs::remove_file(&path).map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let exe_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let esc = |p: &Path| p.display().to_string().replace('\'', "''");
+    let script = format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.IconLocation='{},0';$s.Save()",
+        esc(&path),
+        esc(&exe),
+        esc(exe_dir),
+        esc(&exe)
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to create shortcut: {e}"))?;
+    if out.status.success() && path.is_file() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("Shortcut creation failed (code {:?})", out.status.code())
+        } else {
+            err
+        })
+    }
+}
+
+pub fn set_start_menu_shortcut(enabled: bool) -> Result<(), String> {
+    set_windows_shortcut(start_menu_shortcut_path(), enabled)
+}
+
+pub fn set_desktop_shortcut(enabled: bool) -> Result<(), String> {
+    set_windows_shortcut(desktop_shortcut_path(), enabled)
 }
 
 #[cfg(test)]
@@ -2183,10 +2595,14 @@ mod tests {
             preview_word_wrap: true,
             preview_hover_full_line: false,
             ui_font_size: 12,
+            window_x: Some(-1200),
+            window_y: Some(180),
             window_width: 1120,
             window_height: 700,
+            window_maximized: true,
             auto_refresh: false,
             auto_check_updates: false,
+            run_as_administrator: true,
             watched_drives: "C,D".into(),
             custom_folders: vec![r"E:\Work".into(), r"F:\Media".into()],
             language: "zh-CN".into(),

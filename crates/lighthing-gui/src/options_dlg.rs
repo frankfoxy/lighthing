@@ -47,10 +47,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    append_chord_spec, colorref_to_hex, is_run_at_startup, parse_chord_list, AppConfig,
-    ContextMenuMode, CtxItemVis, EnterScrollAlign, FilterIndicatorStyle, HighlightStyle,
-    HomeTriState, KeyChord, OnTopMode, PreviewDock, ShortcutConfig, SidePos, StatusBarStyle,
-    ThemeMode,
+    append_chord_spec, colorref_to_hex, is_desktop_shortcut_installed,
+    is_folder_context_menu_enabled, is_run_at_startup, is_start_menu_shortcut_installed,
+    parse_chord_list, AppConfig, ContextMenuMode, CtxItemVis, EnterScrollAlign,
+    FilterIndicatorStyle, HighlightStyle, HomeTriState, KeyChord, OnTopMode, PreviewDock,
+    ShortcutConfig, SidePos, StatusBarStyle, ThemeMode,
 };
 use crate::dialogs::{
     center_on_parent, edit_text, find_existing_dialog, register_hotkey_capture_edit,
@@ -104,6 +105,13 @@ pub const OPT_ACT_RESCAN_FOLDERS: usize = 7;
 pub struct OptionsResult {
     pub cfg: AppConfig,
     pub run_at_startup: bool,
+    pub startup_changed: bool,
+    pub folder_context_menu: bool,
+    pub folder_ctx_changed: bool,
+    pub start_menu_shortcut: bool,
+    pub start_menu_changed: bool,
+    pub desktop_shortcut: bool,
+    pub desktop_changed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +160,10 @@ const ID_GEN_IME: usize = 1104;
 const ID_GEN_PINYIN: usize = 1105;
 const ID_GEN_QUICK_COL: usize = 1106;
 const ID_GEN_AUTO_UPDATE: usize = 1107;
+const ID_GEN_RUN_ADMIN: usize = 1108;
+const ID_GEN_FOLDER_CTX: usize = 1109;
+const ID_GEN_START_MENU_LNK: usize = 1110;
+const ID_GEN_DESKTOP_LNK: usize = 1111;
 
 // Page 1: UI
 const ID_UI_THEME: usize = 1121;
@@ -372,6 +384,13 @@ struct OptionsState {
     brush_edit: HBRUSH,
     cfg: AppConfig,
     run_at_startup: bool,
+    orig_run_at_startup: bool,
+    folder_context_menu: bool,
+    orig_folder_context_menu: bool,
+    start_menu_shortcut: bool,
+    orig_start_menu_shortcut: bool,
+    desktop_shortcut: bool,
+    orig_desktop_shortcut: bool,
     active_tab: usize,
     active_global_slot: usize, // 0 = toggle, 1 = show, 2 = new
     selected_cmd_idx: Option<usize>,
@@ -402,6 +421,10 @@ struct OptionsState {
     hwnd_pinyin: HWND,
     hwnd_quick_col: HWND,
     hwnd_auto_update: HWND,
+    hwnd_run_admin: HWND,
+    hwnd_folder_ctx: HWND,
+    hwnd_start_menu_lnk: HWND,
+    hwnd_desktop_lnk: HWND,
 
     // Page 1: UI
     hwnd_theme: HWND,
@@ -1088,6 +1111,10 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
     let qm_idx = if st.cfg.quick_select_alt_mode >= 36 { 1 } else { 0 };
     SendMessageW(st.hwnd_quick_mode, CB_SETCURSEL, qm_idx, 0);
     set_chk(st.hwnd_startup, st.run_at_startup);
+    set_chk(st.hwnd_run_admin, st.cfg.run_as_administrator);
+    set_chk(st.hwnd_folder_ctx, st.folder_context_menu);
+    set_chk(st.hwnd_start_menu_lnk, st.start_menu_shortcut);
+    set_chk(st.hwnd_desktop_lnk, st.desktop_shortcut);
     set_chk(st.hwnd_ime, st.cfg.ime_default_off);
     set_chk(st.hwnd_pinyin, st.cfg.pinyin_search);
     set_chk(st.hwnd_quick_col, st.cfg.show_quick_select_col);
@@ -1286,6 +1313,10 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         10
     };
     st.run_at_startup = get_chk(st.hwnd_startup);
+    st.cfg.run_as_administrator = get_chk(st.hwnd_run_admin);
+    st.folder_context_menu = get_chk(st.hwnd_folder_ctx);
+    st.start_menu_shortcut = get_chk(st.hwnd_start_menu_lnk);
+    st.desktop_shortcut = get_chk(st.hwnd_desktop_lnk);
     st.cfg.ime_default_off = get_chk(st.hwnd_ime);
     st.cfg.pinyin_search = get_chk(st.hwnd_pinyin);
     st.cfg.show_quick_select_col = get_chk(st.hwnd_quick_col);
@@ -1626,9 +1657,25 @@ unsafe fn submit_options(st: &mut OptionsState, close_after: bool) {
     if !st.hwnd_apply.is_null() {
         EnableWindow(st.hwnd_apply, 0);
     }
+    let startup_changed = st.run_at_startup != st.orig_run_at_startup;
+    let folder_ctx_changed = st.folder_context_menu != st.orig_folder_context_menu;
+    let start_menu_changed = st.start_menu_shortcut != st.orig_start_menu_shortcut;
+    let desktop_changed = st.desktop_shortcut != st.orig_desktop_shortcut;
+    st.orig_run_at_startup = st.run_at_startup;
+    st.orig_folder_context_menu = st.folder_context_menu;
+    st.orig_start_menu_shortcut = st.start_menu_shortcut;
+    st.orig_desktop_shortcut = st.desktop_shortcut;
+
     let res = Box::new(OptionsResult {
         cfg: st.cfg.clone(),
         run_at_startup: st.run_at_startup,
+        startup_changed,
+        folder_context_menu: st.folder_context_menu,
+        folder_ctx_changed,
+        start_menu_shortcut: st.start_menu_shortcut,
+        start_menu_changed,
+        desktop_shortcut: st.desktop_shortcut,
+        desktop_changed,
     });
     let wp = if close_after { 2 } else { 1 };
     PostMessageW(st.owner, WM_OPTIONS_APPLIED, wp, Box::into_raw(res) as LPARAM);
@@ -1849,17 +1896,25 @@ unsafe extern "system" fn options_wnd_proc(
             0,
             &mut ctrls,
         );
-        gy += row_h + scale(6, dpi);
-
-        st.hwnd_startup = make_chk(ID_GEN_STARTUP, px, gy, pw, tr(is_zh, "Start Lighthing on Windows startup (minimized to tray)", "开机自启并在后台最小化到系统托盘"), 0, &mut ctrls);
-        gy += scale(26, dpi);
+        gy += row_h + scale(4, dpi);
+        let gen_step = scale(24, dpi);
+        st.hwnd_auto_update = make_chk(ID_GEN_AUTO_UPDATE, px, gy, pw, tr(is_zh, "Check for updates on GitHub at startup", "启动时自动检查 GitHub 新版本更新"), 0, &mut ctrls);
+        gy += gen_step;
+        st.hwnd_startup = make_chk(ID_GEN_STARTUP, px, gy, pw, tr(is_zh, "Start Lighthing on system startup (minimized to tray)", "开机自启并在后台最小化到系统托盘"), 0, &mut ctrls);
+        gy += gen_step;
+        st.hwnd_run_admin = make_chk(ID_GEN_RUN_ADMIN, px, gy, pw, tr(is_zh, "Run as administrator (elevated UAC + startup task)", "以管理员身份运行（自动请求提权并支持高权限自启）"), 0, &mut ctrls);
+        gy += gen_step;
+        st.hwnd_folder_ctx = make_chk(ID_GEN_FOLDER_CTX, px, gy, pw, tr(is_zh, "Show \"Search with Lighthing...\" folder context menu item", "在文件夹右键菜单显示“用 Lighthing 搜索...”"), 0, &mut ctrls);
+        gy += gen_step;
+        st.hwnd_start_menu_lnk = make_chk(ID_GEN_START_MENU_LNK, px, gy, pw, tr(is_zh, "Start menu shortcut", "创建“开始”菜单快捷方式"), 0, &mut ctrls);
+        gy += gen_step;
+        st.hwnd_desktop_lnk = make_chk(ID_GEN_DESKTOP_LNK, px, gy, pw, tr(is_zh, "Desktop shortcut", "创建桌面快捷方式"), 0, &mut ctrls);
+        gy += gen_step;
         st.hwnd_ime = make_chk(ID_GEN_IME, px, gy, pw, tr(is_zh, "Disable IME by default in search box", "聚焦搜索框时默认关闭中文输入法"), 0, &mut ctrls);
-        gy += scale(26, dpi);
+        gy += gen_step;
         st.hwnd_pinyin = make_chk(ID_GEN_PINYIN, px, gy, pw, tr(is_zh, "Enable Chinese Pinyin mixed search (Alt+Z)", "启用中文拼音与中英混搜 (Alt+Z)"), 0, &mut ctrls);
-        gy += scale(26, dpi);
+        gy += gen_step;
         st.hwnd_quick_col = make_chk(ID_GEN_QUICK_COL, px, gy, pw, tr(is_zh, "Show Quick Select key column in result list", "在结果列表中显示快速选择键列 (Key)"), 0, &mut ctrls);
-        gy += scale(26, dpi);
-        st.hwnd_auto_update = make_chk(ID_GEN_AUTO_UPDATE, px, gy, pw, tr(is_zh, "Automatically check for updates on GitHub at startup", "启动时自动检查 GitHub 新版本更新"), 0, &mut ctrls);
 
         // --- Page 1: UI ---
         let mut uy = top_y;
@@ -3474,6 +3529,9 @@ unsafe extern "system" fn options_wnd_proc(
                 ID_BTN_DEFAULTS => {
                     st.cfg = AppConfig::default();
                     st.run_at_startup = false;
+                    st.folder_context_menu = false;
+                    st.start_menu_shortcut = false;
+                    st.desktop_shortcut = false;
                     mark_dirty(st);
                     sync_all_controls_from_cfg(st);
                 }
@@ -3669,6 +3727,13 @@ pub fn open_options_window(
         brush_edit: unsafe { CreateSolidBrush(pal.edit_bg) },
         cfg: cfg.clone(),
         run_at_startup: is_run_at_startup(),
+        orig_run_at_startup: is_run_at_startup(),
+        folder_context_menu: is_folder_context_menu_enabled(),
+        orig_folder_context_menu: is_folder_context_menu_enabled(),
+        start_menu_shortcut: is_start_menu_shortcut_installed(),
+        orig_start_menu_shortcut: is_start_menu_shortcut_installed(),
+        desktop_shortcut: is_desktop_shortcut_installed(),
+        orig_desktop_shortcut: is_desktop_shortcut_installed(),
         active_tab: initial_tab as usize,
         active_global_slot: 0,
         selected_cmd_idx: Some(0),
@@ -3694,6 +3759,10 @@ pub fn open_options_window(
         hwnd_pinyin: null_mut(),
         hwnd_quick_col: null_mut(),
         hwnd_auto_update: null_mut(),
+        hwnd_run_admin: null_mut(),
+        hwnd_folder_ctx: null_mut(),
+        hwnd_start_menu_lnk: null_mut(),
+        hwnd_desktop_lnk: null_mut(),
         hwnd_theme: null_mut(),
         hwnd_hl: null_mut(),
         hwnd_sb: null_mut(),
