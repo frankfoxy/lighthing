@@ -271,5 +271,11 @@
   "preview.truncated": "仅预览文件头部内容（共读取 {lines} 行）",
   "preview.btn.shell": "系统预览",
   "preview.btn.builtin": "内置",
-  "preview.folder": "文件夹"
+  "preview.folder": "文件夹",
+
+  "search.tip.history": "搜索历史 — 点击展开 / 滚轮快速切换",
+  "search.tip.tag_filter": "当前筛选：{name} — 点击重置为全部（{keys}）",
+  "search.tip.tag_toggle": "{label}（{key}）— 点击取消",
+  "search.tip.tag_overflow": "还有 {count} 个已启用条件：{items}（点击管理）",
+  "splitter.tip": "预览面板（{key}）— 点击展开/收起 / 拖动调整宽度"
 }

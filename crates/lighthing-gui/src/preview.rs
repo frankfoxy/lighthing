@@ -1985,6 +1985,9 @@ struct PaneState {
     txt_shell_lbl: String,
     txt_builtin_lbl: String,
     txt_folder_lbl: String,
+    is_zh: bool,
+    sc_flip_dock: String,
+    sc_close_preview: String,
     cfg_shell_enabled: bool,
     cfg_max_text_kb: usize,
     gen_slot: Arc<AtomicU64>,
@@ -2002,7 +2005,14 @@ struct PaneState {
     vid_scrubbing: bool,
     vid_last_scrub_send: Instant,
     vid_scrub_preview_hns: Option<i64>,
+    bb_dc: HDC,
+    bb_bmp: HBITMAP,
+    bb_old: HGDIOBJ,
+    bb_w: i32,
+    bb_h: i32,
 }
+
+const WM_KILLFOCUS_PANE: u32 = 0x0008;
 
 fn create_mono_font(dpi: u32) -> HFONT {
     let height = -((11 * dpi as i32 + 48) / 96);
@@ -2319,6 +2329,49 @@ fn next_video_speed(cur: f32) -> f32 {
     }
 }
 
+unsafe fn release_back_buffer(st: &mut PaneState) {
+    if !st.bb_dc.is_null() {
+        if !st.bb_old.is_null() {
+            SelectObject(st.bb_dc, st.bb_old);
+        }
+        if !st.bb_bmp.is_null() {
+            DeleteObject(st.bb_bmp as _);
+        }
+        DeleteDC(st.bb_dc);
+    } else if !st.bb_bmp.is_null() {
+        DeleteObject(st.bb_bmp as _);
+    }
+    st.bb_dc = null_mut();
+    st.bb_bmp = null_mut();
+    st.bb_old = null_mut();
+    st.bb_w = 0;
+    st.bb_h = 0;
+}
+
+unsafe fn ensure_back_buffer(st: &mut PaneState, hdc_win: HDC, w: i32, h: i32) -> HDC {
+    if st.bb_dc.is_null() || st.bb_bmp.is_null() || st.bb_w != w || st.bb_h != h {
+        release_back_buffer(st);
+        let dc = CreateCompatibleDC(hdc_win);
+        let bmp = CreateCompatibleBitmap(hdc_win, w, h);
+        if dc.is_null() || bmp.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp as _);
+            }
+            if !dc.is_null() {
+                DeleteDC(dc);
+            }
+            return null_mut();
+        }
+        let old = SelectObject(dc, bmp as HGDIOBJ);
+        st.bb_dc = dc;
+        st.bb_bmp = bmp;
+        st.bb_old = old;
+        st.bb_w = w;
+        st.bb_h = h;
+    }
+    st.bb_dc
+}
+
 unsafe fn paint_pane(st: &mut PaneState) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc_win = BeginPaint(st.hwnd, &mut ps);
@@ -2327,9 +2380,11 @@ unsafe fn paint_pane(st: &mut PaneState) {
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
 
-    let hdc = CreateCompatibleDC(hdc_win);
-    let hbm = CreateCompatibleBitmap(hdc_win, w, h);
-    let old_bmp = SelectObject(hdc, hbm as HGDIOBJ);
+    let hdc = ensure_back_buffer(st, hdc_win, w, h);
+    if hdc.is_null() {
+        EndPaint(st.hwnd, &ps);
+        return;
+    }
 
     let dpi = st.dpi;
     let hdr_h = scale(36, dpi);
@@ -3026,9 +3081,6 @@ unsafe fn paint_pane(st: &mut PaneState) {
 
     SelectObject(hdc, old_f);
     let _ = BitBlt(hdc_win, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
-    SelectObject(hdc, old_bmp);
-    DeleteObject(hbm as _);
-    DeleteDC(hdc);
     EndPaint(st.hwnd, &ps);
 }
 
@@ -3344,7 +3396,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 }
             }
             hide_pane_tip(st);
-            if matches!(st.content, PreviewContent::Code { .. }) {
+            if bw > 1 && bh > 1 && matches!(st.content, PreviewContent::Code { .. }) {
                 rebuild_visual_rows(st);
             }
             sync_pane_scrollbar(st);
@@ -3412,12 +3464,15 @@ unsafe extern "system" fn preview_pane_wnd_proc(
 
             if hw || hh || hm || hf || hc {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                let (tip_key, tip_rc, tip_txt) = if hw {
+                let owned_tip: String;
+                let (tip_key, tip_rc, tip_txt): (usize, RECT, &str) = if hw {
                     (
                         10_001usize,
                         st.btn_wrap_rect,
                         if st.word_wrap {
-                            "Word Wrap: ON (click to disable)"
+                            if st.is_zh { "自动换行：开启（点击关闭）" } else { "Word Wrap: ON (click to disable)" }
+                        } else if st.is_zh {
+                            "自动换行：关闭（点击开启）"
                         } else {
                             "Word Wrap: OFF (click to enable)"
                         },
@@ -3427,17 +3482,33 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                         10_002usize,
                         st.btn_hover_rect,
                         if st.hover_full_line {
-                            "Hover full line on truncated rows: ON"
+                            if st.is_zh { "悬停查看截断整行：开启" } else { "Hover full line on truncated rows: ON" }
+                        } else if st.is_zh {
+                            "悬停查看截断整行：关闭"
                         } else {
                             "Hover full line on truncated rows: OFF"
                         },
                     )
                 } else if hm {
-                    (10_003usize, st.btn_mode_rect, "Switch Built-in / Shell preview")
+                    (
+                        10_003usize,
+                        st.btn_mode_rect,
+                        if st.is_zh { "切换 内置 / 系统 Shell 预览" } else { "Switch Built-in / Shell preview" },
+                    )
                 } else if hf {
-                    (10_004usize, st.btn_flip_rect, "Cycle Preview Dock: Left / Bottom / Right (Alt+Shift+E)")
+                    owned_tip = if st.is_zh {
+                        format!("切换预览面板位置：左 / 下 / 右 ({})", st.sc_flip_dock)
+                    } else {
+                        format!("Cycle Preview Dock: Left / Bottom / Right ({})", st.sc_flip_dock)
+                    };
+                    (10_004usize, st.btn_flip_rect, owned_tip.as_str())
                 } else {
-                    (10_005usize, st.btn_close_rect, "Close Preview (Alt+Shift+Q)")
+                    owned_tip = if st.is_zh {
+                        format!("关闭预览面板 ({})", st.sc_close_preview)
+                    } else {
+                        format!("Close Preview ({})", st.sc_close_preview)
+                    };
+                    (10_005usize, st.btn_close_rect, owned_tip.as_str())
                 };
                 show_pane_tip(st, tip_key, tip_txt, tip_rc.left, tip_rc.bottom + scale(4, st.dpi), false);
             } else if let Some(vbi) = new_vid_hot_btn {
@@ -3794,8 +3865,13 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_KILLFOCUS_PANE => {
+            hide_pane_tip(st);
+            0
+        }
         WM_NCDESTROY => {
             st.video_ctrl.shutdown();
+            release_back_buffer(st);
             if let Some(mut sh) = st.shell_host.take() {
                 sh.unload();
             }
@@ -3965,6 +4041,8 @@ impl PreviewPane {
         dark: bool,
         dpi: u32,
         i18n: &I18n,
+        flip_shortcut: &str,
+        close_shortcut: &str,
     ) -> Option<Self> {
         unsafe {
             let hinst = GetModuleHandleW(null());
@@ -4006,7 +4084,7 @@ impl PreviewPane {
 
             let gen_slot = Arc::new(AtomicU64::new(0));
             let tx = spawn_preview_worker(parent, Arc::clone(&gen_slot));
-            let video_ctrl = VideoController::spawn(parent);
+            let video_ctrl = VideoController::new(parent);
             let pal = ThemePalette::for_mode(dark, Default::default());
             let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             let mut state = Box::new(PaneState {
@@ -4058,6 +4136,9 @@ impl PreviewPane {
                 txt_shell_lbl: i18n.t("preview.btn.shell").to_string(),
                 txt_builtin_lbl: i18n.t("preview.btn.builtin").to_string(),
                 txt_folder_lbl: i18n.t("preview.folder").to_string(),
+                is_zh: i18n.lang_code().starts_with("zh"),
+                sc_flip_dock: flip_shortcut.to_string(),
+                sc_close_preview: close_shortcut.to_string(),
                 cfg_shell_enabled: true,
                 cfg_max_text_kb: 128,
                 gen_slot,
@@ -4075,6 +4156,11 @@ impl PreviewPane {
                 vid_scrubbing: false,
                 vid_last_scrub_send: Instant::now(),
                 vid_scrub_preview_hns: None,
+                bb_dc: null_mut(),
+                bb_bmp: null_mut(),
+                bb_old: null_mut(),
+                bb_w: 0,
+                bb_h: 0,
             });
             let raw_ptr = &mut *state as *mut PaneState;
             let cls = wide(CLS_PREVIEW_PANE);
@@ -4250,6 +4336,7 @@ impl PreviewPane {
             st.txt_shell_lbl = i18n.t("preview.btn.shell").to_string();
             st.txt_builtin_lbl = i18n.t("preview.btn.builtin").to_string();
             st.txt_folder_lbl = i18n.t("preview.folder").to_string();
+            st.is_zh = i18n.lang_code().starts_with("zh");
             apply_control_theme(st.hwnd, dark);
             if !st.hwnd_tip.is_null() {
                 apply_control_theme(st.hwnd_tip, dark);
@@ -4335,8 +4422,31 @@ impl PreviewPane {
             st.sel_caret = None;
             st.sel_dragging = false;
             st.content = PreviewContent::Empty;
+            release_back_buffer(st);
             sync_pane_scrollbar(st);
             InvalidateRect(st.hwnd, null(), 0);
+        }
+    }
+
+    pub fn update_shortcuts(&mut self, flip_shortcut: &str, close_shortcut: &str, is_zh: bool) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.sc_flip_dock = flip_shortcut.to_string();
+            st.sc_close_preview = close_shortcut.to_string();
+            st.is_zh = is_zh;
+        }
+    }
+
+    pub fn pause_video(&mut self) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            if let PreviewContent::Video(v) = &mut st.content {
+                if v.playing {
+                    v.playing = false;
+                    st.video_ctrl.set_playing(false);
+                    InvalidateRect(st.hwnd, null(), 0);
+                }
+            }
         }
     }
 

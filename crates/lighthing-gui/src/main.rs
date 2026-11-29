@@ -25,10 +25,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use lighthing_core::{
-    trim_process_heap, CompiledExclude, CompiledPathMatcher, DeltaOverlay, DeltaSnapshot,
-    FutureMtimeMode, HybridEngine, IndexBuilder, IndexWal, ProcessMem, SearchHit, SearchOptions,
-    SharedOverlay, SortKey, StorageMode, VirtualBacking, VirtualSearchResult, WholeMatchMode,
-    DELTA_BIT,
+    configure_desktop_thread_pool, trim_process_heap, CompiledExclude, CompiledPathMatcher,
+    DeltaOverlay, DeltaSnapshot, FutureMtimeMode, HybridEngine, IndexBuilder, IndexWal, ProcessMem,
+    SearchHit, SearchOptions, SharedOverlay, SortKey, StorageMode, VirtualBacking,
+    VirtualSearchResult, WholeMatchMode, DELTA_BIT,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
 use lighthing_ntfs::{
@@ -40,12 +40,12 @@ use windows_sys::Win32::Foundation::{
     WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
-    GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MapWindowPoints, MonitorFromWindow,
-    RedrawWindow, RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetMonitorInfoW, GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MapWindowPoints,
+    MonitorFromWindow, RedrawWindow, RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{
@@ -75,9 +75,9 @@ use windows_sys::Win32::UI::Controls::{
     LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
     LVS_EX_HEADERDRAGDROP, LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS,
     MEASUREITEMSTRUCT, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN,
-    NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, TOOLTIPS_CLASSW, TTF_SUBCLASS,
-    TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
-    WC_LISTVIEWW,
+    NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
+    TTF_SUBCLASS, TTF_TRACK, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
+    TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
@@ -145,7 +145,7 @@ use tray::{
 };
 use ui_draw::{
     draw_filter_chip, draw_filter_combo_item, draw_search_hist_button,
-    fix_dark_menu_bar_bottom_line, handle_dark_menu_bar, measure_search_tag_rects,
+    fit_search_tags_to_width, fix_dark_menu_bar_bottom_line, handle_dark_menu_bar,
     paint_preview_edge_bar, paint_search_tag_strip, paint_status_bar, status_bar_height,
     status_grip_width, status_part_rects, SearchTagItem, SearchTagKind, StatusDrawContext,
     WM_UAHDRAWMENU, WM_UAHDRAWMENUITEM,
@@ -281,9 +281,13 @@ const CDIS_SELECTED: u32 = 0x0001;
 const VK_F2: u16 = 0x71;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_KILLFOCUS: u32 = 0x0008;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_ENTERMENULOOP: u32 = 0x0211;
+const WM_ENTERSIZEMOVE: u32 = 0x0231;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_PRINT: u32 = 0x0317;
 const WM_PRINTCLIENT: u32 = 0x0318;
+const SIZE_MINIMIZED: usize = 1;
 const IDC_SIZENS: *const u16 = 32645 as *const u16;
 const TTF_IDISHWND: u32 = 0x0001;
 const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
@@ -598,8 +602,11 @@ struct GuiState {
     icons: Option<IconCache>,
     hwnd_splitter: HWND,
     hwnd_splitter_tip: HWND,
+    hwnd_search_tip: HWND,
+    search_tip_key: usize,
     preview: Option<preview::PreviewPane>,
     osd: Option<osd::ShortcutOsd>,
+    osd_shown_for_alt: bool,
     pre_preview_window_rect: Option<(i32, i32, i32, i32)>,
     splitter_hot: bool,
     splitter_tracking_mouse: bool,
@@ -612,6 +619,7 @@ struct GuiState {
     list_paint_depth: u32,
     hist_btn_hot: bool,
     hist_btn_tracking: bool,
+    all_search_tags: Vec<SearchTagItem>,
     search_tags: Vec<SearchTagItem>,
     search_tag_rects: Vec<RECT>,
     tag_hot_idx: Option<usize>,
@@ -677,6 +685,12 @@ impl GuiState {
         }
         if !self.hwnd_splitter_tip.is_null() {
             apply_control_theme(self.hwnd_splitter_tip, self.dark);
+        }
+        if !self.hwnd_search_tip.is_null() {
+            apply_control_theme(self.hwnd_search_tip, self.dark);
+        }
+        if let Some(o) = self.osd.as_mut() {
+            o.invalidate_cache();
         }
         update_status_bar_icon(self);
         unsafe {
@@ -766,6 +780,15 @@ impl GuiState {
             if !self.hwnd_status.is_null() {
                 InvalidateRect(self.hwnd_status, null(), 0);
             }
+            if !self.hwnd_tag_strip.is_null() {
+                InvalidateRect(self.hwnd_tag_strip, null(), 0);
+            }
+            if !self.hwnd_hist_btn.is_null() {
+                InvalidateRect(self.hwnd_hist_btn, null(), 0);
+            }
+        }
+        if let Some(o) = self.osd.as_mut() {
+            o.invalidate_cache();
         }
     }
 }
@@ -1935,7 +1958,7 @@ fn layout_children(st: &mut GuiState) {
         };
         let total_edit_w = (w - reserved_other).max(scale(160, dpi));
 
-        st.search_tags = build_active_search_tags(
+        st.all_search_tags = build_active_search_tags(
             st.filter_idx,
             st.i18n.filter_name(st.filter_idx),
             st.match_case,
@@ -1944,18 +1967,19 @@ fn layout_children(st: &mut GuiState) {
             st.regex,
             st.pinyin,
         );
-        let (raw_tags_w, tag_rects) =
-            measure_search_tag_rects(&st.search_tags, top_h, dpi, st.font);
         let max_tags_w = (total_edit_w - hist_w - scale(140, dpi)).max(0);
-        let tags_w = if st.hwnd_tag_strip.is_null() || st.search_tags.is_empty() || max_tags_w < scale(36, dpi) {
-            0
-        } else {
-            raw_tags_w.min(max_tags_w)
-        };
+        let (fitted_tags, tag_rects, tags_w) =
+            if st.hwnd_tag_strip.is_null() || st.all_search_tags.is_empty() || max_tags_w < scale(36, dpi) {
+                (Vec::new(), Vec::new(), 0)
+            } else {
+                fit_search_tags_to_width(&st.all_search_tags, max_tags_w, top_h, dpi, st.font)
+            };
+        st.search_tags = fitted_tags;
         st.search_tag_rects = tag_rects;
         if let Some(hot) = st.tag_hot_idx {
             if hot >= st.search_tags.len() {
                 st.tag_hot_idx = None;
+                hide_search_tip(st);
             }
         }
 
@@ -2133,12 +2157,16 @@ fn auto_fit_path_column(st: &GuiState) {
 }
 
 fn hide_main_window(st: &mut GuiState) {
+    st.osd_shown_for_alt = false;
     dismiss_shortcut_osd(st);
+    hide_search_tip(st);
     commit_current_query_to_history(st);
     save_search_history(&st.search_history);
     if let Some(p) = st.preview.as_mut() {
         p.unload_and_clear();
     }
+    st.snap.clear_cache();
+    trim_process_heap();
     unsafe {
         ShowWindow(st.hwnd_main, SW_HIDE);
     }
@@ -2561,9 +2589,19 @@ fn apply_language_change(st: &mut GuiState) {
     }
     layout_children(st);
     let dpi = window_dpi(st.hwnd_main);
+    let is_zh = st.i18n.lang_code().starts_with("zh");
     if let Some(p) = st.preview.as_mut() {
         p.update_theme(st.dark, dpi, &st.i18n);
+        p.update_shortcuts(
+            &st.cfg.shortcuts.flip_preview_side,
+            &st.cfg.shortcuts.toggle_preview,
+            is_zh,
+        );
     }
+    if let Some(o) = st.osd.as_mut() {
+        o.invalidate_cache();
+    }
+    refresh_splitter_tooltip(st);
     update_window_title(st);
     update_status_bar(st);
 }
@@ -3239,7 +3277,7 @@ fn show_quick_context_menu(
     }
 }
 
-fn show_status_filter_menu(st: &mut GuiState) {
+fn show_filter_popup_at_point(st: &mut GuiState, x: i32, y: i32) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -3249,13 +3287,42 @@ fn show_status_filter_menu(st: &mut GuiState) {
             let flag = if i == st.filter_idx { MF_STRING | MF_CHECKED } else { MF_STRING };
             AppendMenuW(menu, flag, CMD_SEARCH_FILTER_BASE + i, wide(st.i18n.filter_name(i)).as_ptr());
         }
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
         SetForegroundWindow(st.hwnd_main);
-        let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, st.hwnd_main, null()) as usize;
+        let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, x, y, 0, st.hwnd_main, null()) as usize;
         DestroyMenu(menu);
         if (CMD_SEARCH_FILTER_BASE..CMD_SEARCH_FILTER_BASE + FILTERS.len()).contains(&cmd) {
             set_filter_index(st, cmd - CMD_SEARCH_FILTER_BASE);
+        }
+    }
+}
+
+fn show_status_filter_menu(st: &mut GuiState) {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        show_filter_popup_at_point(st, pt.x, pt.y);
+    }
+}
+
+fn open_filter_selector(st: &mut GuiState) {
+    unsafe {
+        if st.cfg.show_filter_bar && !st.hwnd_filter.is_null() {
+            SetFocus(st.hwnd_filter);
+            SendMessageW(st.hwnd_filter, CB_SHOWDROPDOWN, 1, 0);
+            return;
+        }
+        let dpi = window_dpi(st.hwnd_main);
+        let mut rc: RECT = std::mem::zeroed();
+        let anchor = if !st.hwnd_tag_strip.is_null() && IsWindowVisible(st.hwnd_tag_strip) != 0 {
+            st.hwnd_tag_strip
+        } else {
+            st.hwnd_edit
+        };
+        if !anchor.is_null() && GetWindowRect(anchor, &mut rc) != 0 {
+            let x = (rc.right - scale(140, dpi)).max(rc.left);
+            show_filter_popup_at_point(st, x, rc.bottom + 2);
+        } else {
+            show_status_filter_menu(st);
         }
     }
 }
@@ -4558,12 +4625,7 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             update_status_bar(st);
             sync_menu_checks(st);
         }
-        CMD_FOCUS_FILTER => unsafe {
-            if st.cfg.show_filter_bar {
-                SetFocus(st.hwnd_filter);
-                SendMessageW(st.hwnd_filter, CB_SHOWDROPDOWN, 1, 0);
-            }
-        },
+        CMD_FOCUS_FILTER => open_filter_selector(st),
         CMD_INDEX_MODE_TOGGLE => {
             let next_cmd = if st.mode == StorageMode::SsdMmap {
                 CMD_INDEX_MODE_MEM
@@ -4788,9 +4850,13 @@ fn dismiss_shortcut_osd(st: &mut GuiState) {
 
 unsafe fn update_osd_from_live_keys(st: &mut GuiState) {
     let Some(mod_kind) = current_osd_modifier(st) else {
+        st.osd_shown_for_alt = false;
         dismiss_shortcut_osd(st);
         return;
     };
+    if matches!(mod_kind, osd::OsdModifier::Alt | osd::OsdModifier::AltShift) {
+        st.osd_shown_for_alt = true;
+    }
     let dpi = window_dpi(st.hwnd_main);
     let status_h = if st.cfg.show_status_bar { status_bar_height(dpi) } else { 0 };
     let is_zh = st.i18n.lang_code().starts_with("zh");
@@ -4811,18 +4877,28 @@ unsafe fn update_osd_from_live_keys(st: &mut GuiState) {
     SetTimer(st.hwnd_main, TIMER_OSD_POLL, 60, None);
 }
 
-unsafe fn handle_osd_key_event(st: &mut GuiState, msg: &MSG) {
-    if !st.cfg.show_shortcut_osd || st.smoke_test {
-        return;
-    }
+/// Handles Alt/Ctrl hold-to-peek OSD lifecycle. Returns `true` when `VK_MENU` release should
+/// be consumed to stop Windows from focusing the menu bar after closing the Alt OSD.
+unsafe fn handle_osd_key_event(st: &mut GuiState, msg: &MSG) -> bool {
     if msg.hwnd != st.hwnd_main && GetAncestor(msg.hwnd, GA_ROOT) != st.hwnd_main {
-        return;
+        return false;
+    }
+    if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN) {
+        st.osd_shown_for_alt = false;
+        dismiss_shortcut_osd(st);
+        return false;
+    }
+    if !st.cfg.show_shortcut_osd || st.smoke_test {
+        return false;
     }
     match msg.message {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = msg.wParam as u16;
             if vk == VK_MENU || vk == VK_CONTROL {
                 if (msg.lParam & (1 << 30)) == 0 {
+                    if vk == VK_MENU {
+                        st.osd_shown_for_alt = false;
+                    }
                     let already = st.osd.as_ref().is_some_and(|o| o.is_visible());
                     if already {
                         update_osd_from_live_keys(st);
@@ -4837,19 +4913,26 @@ unsafe fn handle_osd_key_event(st: &mut GuiState, msg: &MSG) {
                     update_osd_from_live_keys(st);
                 }
             } else if vk != VK_LWIN && vk != VK_RWIN {
+                st.osd_shown_for_alt = false;
                 dismiss_shortcut_osd(st);
             }
         }
         WM_KEYUP | WM_SYSKEYUP => {
             let vk = msg.wParam as u16;
             if vk == VK_MENU || vk == VK_CONTROL {
+                let suppress_alt_menu = vk == VK_MENU && st.osd_shown_for_alt;
+                st.osd_shown_for_alt = false;
                 dismiss_shortcut_osd(st);
+                if suppress_alt_menu {
+                    return true;
+                }
             } else if vk == VK_SHIFT && st.osd.as_ref().is_some_and(|o| o.is_visible()) {
                 update_osd_from_live_keys(st);
             }
         }
         _ => {}
     }
+    false
 }
 
 /// Centralized main-window keyboard accelerator handler called before `TranslateMessage`.
@@ -4960,10 +5043,7 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
         return true;
     }
     if config::chord_matches(&st.cfg.shortcuts.open_filter_dropdown, ctrl, alt, shift, vk) {
-        if st.cfg.show_filter_bar && !st.hwnd_filter.is_null() {
-            SetFocus(st.hwnd_filter);
-            SendMessageW(st.hwnd_filter, CB_SHOWDROPDOWN, 1, 0);
-        }
+        open_filter_selector(st);
         return true;
     }
     if config::chord_matches(&st.cfg.shortcuts.toggle_folder_only, ctrl, alt, shift, vk) {
@@ -5124,6 +5204,195 @@ unsafe extern "system" fn edit_subclass_proc(
     CallWindowProcW(ORIG_EDIT_PROC, hwnd, msg, wparam, lparam)
 }
 
+fn hide_search_tip(st: &mut GuiState) {
+    if st.search_tip_key == 0 || st.hwnd_search_tip.is_null() {
+        return;
+    }
+    st.search_tip_key = 0;
+    unsafe {
+        let mut ti: TTTOOLINFOW = std::mem::zeroed();
+        ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+        ti.hwnd = st.hwnd_main;
+        ti.uId = 1;
+        SendMessageW(
+            st.hwnd_search_tip,
+            TTM_TRACKACTIVATE,
+            0,
+            &ti as *const _ as LPARAM,
+        );
+    }
+}
+
+unsafe fn show_search_tip(
+    st: &mut GuiState,
+    key: usize,
+    text: &str,
+    src_hwnd: HWND,
+    client_x: i32,
+    client_y: i32,
+) {
+    if st.hwnd_search_tip.is_null() || text.is_empty() || src_hwnd.is_null() {
+        return;
+    }
+    let mut pt = POINT { x: client_x, y: client_y };
+    ClientToScreen(src_hwnd, &mut pt);
+    let lp = ((pt.x & 0xFFFF) as u32 | (((pt.y & 0xFFFF) as u32) << 16)) as LPARAM;
+    if st.search_tip_key != key {
+        st.search_tip_key = key;
+        let mut wt = wide(text);
+        let mut ti: TTTOOLINFOW = std::mem::zeroed();
+        ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+        ti.hwnd = st.hwnd_main;
+        ti.uId = 1;
+        ti.lpszText = wt.as_mut_ptr();
+        SendMessageW(
+            st.hwnd_search_tip,
+            TTM_UPDATETIPTEXTW,
+            0,
+            &ti as *const _ as LPARAM,
+        );
+        SendMessageW(st.hwnd_search_tip, TTM_TRACKPOSITION, 0, lp);
+        SendMessageW(
+            st.hwnd_search_tip,
+            TTM_TRACKACTIVATE,
+            1,
+            &ti as *const _ as LPARAM,
+        );
+    } else {
+        SendMessageW(st.hwnd_search_tip, TTM_TRACKPOSITION, 0, lp);
+    }
+}
+
+fn refresh_splitter_tooltip(st: &GuiState) {
+    if st.hwnd_splitter_tip.is_null() || st.hwnd_splitter.is_null() {
+        return;
+    }
+    let tip = st
+        .i18n
+        .tf("splitter.tip", &[("key", &st.cfg.shortcuts.toggle_preview)]);
+    unsafe {
+        let mut wt = wide(&tip);
+        let mut ti: TTTOOLINFOW = std::mem::zeroed();
+        ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+        ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+        ti.hwnd = st.hwnd_main;
+        ti.uId = st.hwnd_splitter as usize;
+        ti.lpszText = wt.as_mut_ptr();
+        SendMessageW(
+            st.hwnd_splitter_tip,
+            TTM_UPDATETIPTEXTW,
+            0,
+            &ti as *const _ as LPARAM,
+        );
+    }
+}
+
+fn search_tag_tooltip(st: &GuiState, item: &SearchTagItem) -> String {
+    let sc = &st.cfg.shortcuts;
+    match item.kind {
+        SearchTagKind::Filter(fidx) => {
+            let fname = st.i18n.filter_name(fidx);
+            let fkeys = format!(
+                "{} / {} / {}",
+                sc.toggle_folder_only, sc.toggle_media_filter, sc.toggle_work_filter
+            );
+            st.i18n
+                .tf("search.tip.tag_filter", &[("name", fname), ("keys", &fkeys)])
+        }
+        SearchTagKind::MatchCase => st.i18n.tf(
+            "search.tip.tag_toggle",
+            &[("label", "Aa"), ("key", &sc.toggle_match_case)],
+        ),
+        SearchTagKind::WholeWord => st.i18n.tf(
+            "search.tip.tag_toggle",
+            &[("label", &item.label), ("key", &sc.toggle_whole_word)],
+        ),
+        SearchTagKind::MatchPath => st.i18n.tf(
+            "search.tip.tag_toggle",
+            &[("label", "Path"), ("key", &sc.toggle_match_path)],
+        ),
+        SearchTagKind::Regex => st.i18n.tf(
+            "search.tip.tag_toggle",
+            &[("label", "Regex"), ("key", &sc.toggle_regex)],
+        ),
+        SearchTagKind::Pinyin => st.i18n.tf(
+            "search.tip.tag_toggle",
+            &[("label", "Pinyin"), ("key", &sc.toggle_pinyin)],
+        ),
+        SearchTagKind::Overflow(hidden) => {
+            let start = st.all_search_tags.len().saturating_sub(hidden);
+            let hidden_names: Vec<&str> = st.all_search_tags[start..]
+                .iter()
+                .map(|t| t.label.as_str())
+                .collect();
+            st.i18n.tf(
+                "search.tip.tag_overflow",
+                &[
+                    ("count", &hidden.to_string()),
+                    ("items", &hidden_names.join(", ")),
+                ],
+            )
+        }
+    }
+}
+
+unsafe fn toggle_search_tag_kind(st: &mut GuiState, kind: SearchTagKind) {
+    match kind {
+        SearchTagKind::Filter(_) => set_filter_index(st, 0),
+        SearchTagKind::MatchCase => handle_command(st, CMD_SEARCH_CASE),
+        SearchTagKind::WholeWord => {
+            st.whole_mode = WholeMatchMode::Off;
+            st.cfg.whole_mode = WholeMatchMode::Off;
+            st.save_config();
+            layout_children(st);
+            trigger_query(st);
+            update_status_bar(st);
+            sync_menu_checks(st);
+        }
+        SearchTagKind::MatchPath => handle_command(st, CMD_SEARCH_PATH),
+        SearchTagKind::Regex => handle_command(st, CMD_SEARCH_REGEX),
+        SearchTagKind::Pinyin => handle_command(st, CMD_SEARCH_PINYIN),
+        SearchTagKind::Overflow(_) => {}
+    }
+}
+
+unsafe fn show_overflow_tags_menu(st: &mut GuiState, rc: RECT) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    for (idx, it) in st.all_search_tags.iter().enumerate() {
+        AppendMenuW(menu, MF_STRING | MF_CHECKED, 100 + idx, wide(&it.label).as_ptr());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        200,
+        wide(&format!("Reset ({})", st.cfg.shortcuts.reset_search)).as_ptr(),
+    );
+    let mut pt = POINT { x: rc.left, y: rc.bottom + 2 };
+    ClientToScreen(st.hwnd_tag_strip, &mut pt);
+    SetForegroundWindow(st.hwnd_main);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        st.hwnd_main,
+        null(),
+    ) as usize;
+    DestroyMenu(menu);
+    if cmd == 200 {
+        handle_command(st, CMD_SEARCH_RESET_ALL);
+    } else if (100..100 + st.all_search_tags.len()).contains(&cmd) {
+        if let Some(it) = st.all_search_tags.get(cmd - 100).cloned() {
+            toggle_search_tag_kind(st, it.kind);
+        }
+    }
+}
+
 unsafe extern "system" fn hist_btn_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -5150,6 +5419,11 @@ unsafe extern "system" fn hist_btn_subclass_proc(
                     st.hist_btn_hot = true;
                     InvalidateRect(hwnd, null(), 0);
                 }
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut cr);
+                let tip = st.i18n.t("search.tip.history").to_string();
+                let dpi = window_dpi(st.hwnd_main);
+                show_search_tip(st, 1, &tip, hwnd, cr.left, cr.bottom + scale(4, dpi));
             }
             WM_MOUSELEAVE => {
                 st.hist_btn_tracking = false;
@@ -5157,6 +5431,12 @@ unsafe extern "system" fn hist_btn_subclass_proc(
                     st.hist_btn_hot = false;
                     InvalidateRect(hwnd, null(), 0);
                 }
+                if st.search_tip_key == 1 {
+                    hide_search_tip(st);
+                }
+            }
+            WM_LBUTTONDOWN => {
+                hide_search_tip(st);
             }
             _ => {}
         }
@@ -5352,6 +5632,17 @@ unsafe extern "system" fn tag_strip_wnd_proc(
                 st.tag_hot_idx = hot;
                 InvalidateRect(hwnd, null(), 0);
             }
+            if let Some(idx) = hot {
+                if let (Some(item), Some(rc)) =
+                    (st.search_tags.get(idx).cloned(), st.search_tag_rects.get(idx).copied())
+                {
+                    let tip = search_tag_tooltip(st, &item);
+                    let dpi = window_dpi(st.hwnd_main);
+                    show_search_tip(st, 100 + idx, &tip, hwnd, rc.left, rc.bottom + scale(4, dpi));
+                }
+            } else if st.search_tip_key >= 100 {
+                hide_search_tip(st);
+            }
             0
         }
         WM_MOUSELEAVE => {
@@ -5359,6 +5650,13 @@ unsafe extern "system" fn tag_strip_wnd_proc(
             if st.tag_hot_idx.take().is_some() {
                 InvalidateRect(hwnd, null(), 0);
             }
+            if st.search_tip_key >= 100 {
+                hide_search_tip(st);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            hide_search_tip(st);
             0
         }
         WM_SETCURSOR => {
@@ -5380,22 +5678,14 @@ unsafe extern "system" fn tag_strip_wnd_proc(
             let x = (lparam as i16) as i32;
             let y = ((lparam >> 16) as i16) as i32;
             if let Some(idx) = tag_hit_at(st, x, y) {
-                if let Some(item) = st.search_tags.get(idx).cloned() {
-                    match item.kind {
-                        SearchTagKind::Filter(_) => set_filter_index(st, 0),
-                        SearchTagKind::MatchCase => handle_command(st, CMD_SEARCH_CASE),
-                        SearchTagKind::WholeWord => {
-                            st.whole_mode = WholeMatchMode::Off;
-                            st.cfg.whole_mode = WholeMatchMode::Off;
-                            st.save_config();
-                            layout_children(st);
-                            trigger_query(st);
-                            update_status_bar(st);
-                            sync_menu_checks(st);
-                        }
-                        SearchTagKind::MatchPath => handle_command(st, CMD_SEARCH_PATH),
-                        SearchTagKind::Regex => handle_command(st, CMD_SEARCH_REGEX),
-                        SearchTagKind::Pinyin => handle_command(st, CMD_SEARCH_PINYIN),
+                if let (Some(item), Some(rc)) =
+                    (st.search_tags.get(idx).cloned(), st.search_tag_rects.get(idx).copied())
+                {
+                    hide_search_tip(st);
+                    if matches!(item.kind, SearchTagKind::Overflow(_)) {
+                        show_overflow_tags_menu(st, rc);
+                    } else {
+                        toggle_search_tag_kind(st, item.kind);
                     }
                     SetFocus(st.hwnd_edit);
                 }
@@ -6090,10 +6380,9 @@ unsafe extern "system" fn wnd_proc(
                     );
                     if !st.hwnd_splitter_tip.is_null() {
                         apply_control_theme(st.hwnd_splitter_tip, st.dark);
-                        let tip = format!(
-                            "Preview Panel ({}) — Click to toggle / Drag to resize",
-                            st.cfg.shortcuts.toggle_preview
-                        );
+                        let tip = st
+                            .i18n
+                            .tf("splitter.tip", &[("key", &st.cfg.shortcuts.toggle_preview)]);
                         let mut empty = wide(&tip);
                         let mut ti: TTTOOLINFOW = std::mem::zeroed();
                         ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
@@ -6109,6 +6398,37 @@ unsafe extern "system" fn wnd_proc(
                         );
                     }
                 }
+                st.hwnd_search_tip = CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    TOOLTIPS_CLASSW,
+                    null(),
+                    WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                    0,
+                    0,
+                    0,
+                    0,
+                    hwnd,
+                    null_mut(),
+                    hinst,
+                    null(),
+                );
+                if !st.hwnd_search_tip.is_null() {
+                    apply_control_theme(st.hwnd_search_tip, st.dark);
+                    SendMessageW(st.hwnd_search_tip, TTM_SETMAXTIPWIDTH, 0, scale(420, dpi) as LPARAM);
+                    let mut empty_txt = wide("");
+                    let mut ti: TTTOOLINFOW = std::mem::zeroed();
+                    ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+                    ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+                    ti.hwnd = hwnd;
+                    ti.uId = 1;
+                    ti.lpszText = empty_txt.as_mut_ptr();
+                    SendMessageW(
+                        st.hwnd_search_tip,
+                        TTM_ADDTOOLW,
+                        0,
+                        &ti as *const _ as LPARAM,
+                    );
+                }
                 st.preview = preview::PreviewPane::create(
                     hwnd,
                     ID_PREVIEW,
@@ -6119,6 +6439,8 @@ unsafe extern "system" fn wnd_proc(
                     st.dark,
                     dpi,
                     &st.i18n,
+                    &st.cfg.shortcuts.flip_preview_side,
+                    &st.cfg.shortcuts.toggle_preview,
                 );
                 st.tray = Some(TrayHandle::init(
                     hwnd,
@@ -6233,9 +6555,29 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SIZE => {
             if !ptr.is_null() {
-                layout_children(&mut *ptr);
+                let st = &mut *ptr;
+                if wparam == SIZE_MINIMIZED {
+                    st.osd_shown_for_alt = false;
+                    dismiss_shortcut_osd(st);
+                    hide_search_tip(st);
+                    if let Some(p) = st.preview.as_mut() {
+                        p.pause_video();
+                    }
+                    trim_process_heap();
+                    return 0;
+                }
+                layout_children(st);
             }
             0
+        }
+        WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.osd_shown_for_alt = false;
+                dismiss_shortcut_osd(st);
+                hide_search_tip(st);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_EXITSIZEMOVE => {
             if !ptr.is_null() && IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 {
@@ -6581,7 +6923,20 @@ unsafe extern "system" fn wnd_proc(
                         if preview_text_opts_changed {
                             p.set_text_opts(st.cfg.preview_word_wrap, st.cfg.preview_hover_full_line);
                         }
+                        p.update_shortcuts(
+                            &st.cfg.shortcuts.flip_preview_side,
+                            &st.cfg.shortcuts.toggle_preview,
+                            st.i18n.lang_code().starts_with("zh"),
+                        );
                     }
+                    if !st.cfg.show_shortcut_osd {
+                        st.osd_shown_for_alt = false;
+                        dismiss_shortcut_osd(st);
+                    }
+                    if let Some(o) = st.osd.as_mut() {
+                        o.invalidate_cache();
+                    }
+                    refresh_splitter_tooltip(st);
                     if preview_vis_changed {
                         let target_vis = st.cfg.show_preview_panel;
                         st.cfg.show_preview_panel = old_cfg.show_preview_panel;
@@ -7642,6 +7997,14 @@ unsafe extern "system" fn wnd_proc(
                     let _ = DestroyWindow(st.hwnd_status_tip);
                     st.hwnd_status_tip = null_mut();
                 }
+                if !st.hwnd_splitter_tip.is_null() {
+                    let _ = DestroyWindow(st.hwnd_splitter_tip);
+                    st.hwnd_splitter_tip = null_mut();
+                }
+                if !st.hwnd_search_tip.is_null() {
+                    let _ = DestroyWindow(st.hwnd_search_tip);
+                    st.hwnd_search_tip = null_mut();
+                }
                 for f in [st.font, st.font_bold, st.font_micro_bold, st.font_pinyin] {
                     if !f.is_null() {
                         DeleteObject(f);
@@ -7738,6 +8101,7 @@ unsafe fn activate_window(hwnd: HWND) {
 
 fn main() {
     enable_dpi_awareness();
+    configure_desktop_thread_pool();
     let ole_ok = unsafe { OleInitialize(null()) >= 0 };
     let mut cfg = AppConfig::load();
     let i18n = I18n::load(&cfg.language);
@@ -7938,6 +8302,7 @@ fn main() {
         });
     let wal_replay_ms = t_wal.elapsed().as_secs_f64() * 1000.0;
     let init_wal_bytes = wal.file_bytes();
+    trim_process_heap();
     let perf = Arc::new(perf_log::PerfLogger::new(
         perf_log::PerfLogger::default_path(),
         !smoke_test,
@@ -8296,6 +8661,7 @@ fn main() {
         hmenu_main: null_mut(),
         hist_btn_hot: false,
         hist_btn_tracking: false,
+        all_search_tags: Vec::new(),
         search_tags: Vec::new(),
         search_tag_rects: Vec::new(),
         tag_hot_idx: None,
@@ -8384,8 +8750,11 @@ fn main() {
         icons: None,
         hwnd_splitter: null_mut(),
         hwnd_splitter_tip: null_mut(),
+        hwnd_search_tip: null_mut(),
+        search_tip_key: 0,
         preview: None,
         osd: None,
+        osd_shown_for_alt: false,
         pre_preview_window_rect: None,
         splitter_hot: false,
         splitter_tracking_mouse: false,
@@ -8522,7 +8891,9 @@ fn main() {
             if dialogs::handle_modeless_key(&msg) {
                 continue;
             }
-            handle_osd_key_event(&mut state, &msg);
+            if handle_osd_key_event(&mut state, &msg) {
+                continue;
+            }
             if handle_hover_mouse_wheel(&mut state, &msg) {
                 continue;
             }
@@ -8616,5 +8987,27 @@ mod tests {
         }
         assert_eq!(h.len(), MAX_SEARCH_HISTORY);
         assert_eq!(h[0], "item-59");
+    }
+
+    #[test]
+    fn tag_strip_overflow_prevents_half_clipped_pills() {
+        let tags = build_active_search_tags(
+            9,
+            "Code",
+            true,
+            WholeMatchMode::Word,
+            true,
+            true,
+            true,
+        );
+        let max_w = 180;
+        let (fitted, rects, used_w) = fit_search_tags_to_width(&tags, max_w, 21, 96, null_mut());
+        assert!(!fitted.is_empty());
+        assert!(used_w <= max_w, "used_w {used_w} exceeded max_w {max_w}");
+        assert!(rects.iter().all(|r| r.right <= used_w), "every pill must fit cleanly inside used_w");
+        assert!(
+            matches!(fitted.last().map(|t| t.kind), Some(SearchTagKind::Overflow(n)) if n >= 1),
+            "expected trailing Overflow badge when constrained, got {fitted:?}"
+        );
     }
 }

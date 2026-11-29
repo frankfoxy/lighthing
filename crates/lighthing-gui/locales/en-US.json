@@ -271,5 +271,11 @@
   "preview.truncated": "Head preview only ({lines} lines read)",
   "preview.btn.shell": "Shell",
   "preview.btn.builtin": "Built-in",
-  "preview.folder": "Folder"
+  "preview.folder": "Folder",
+
+  "search.tip.history": "Search History — click to open / scroll to cycle",
+  "search.tip.tag_filter": "Active Filter: {name} — click to reset to All ({keys})",
+  "search.tip.tag_toggle": "{label} ({key}) — click to disable",
+  "search.tip.tag_overflow": "{count} more active filter(s): {items} (click to manage)",
+  "splitter.tip": "Preview Panel ({key}) — click to toggle / drag to resize"
 }

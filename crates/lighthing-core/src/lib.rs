@@ -22,6 +22,24 @@ pub use query::{
 };
 pub use wal::{IndexWal, WalStats};
 
+/// Bounds the global Rayon pool for desktop responsiveness and lower idle stack/arena memory.
+pub fn configure_desktop_thread_pool() {
+    let threads = std::env::var("LIGHTHING_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 12)
+        });
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("lighthing-rayon-{i}"))
+        .build_global();
+}
+
 /// Returns the canonical default index path (`%LOCALAPPDATA%\Lighthing\index.lthg`,
 /// falling back to `index.lthg` in the current directory if `LOCALAPPDATA` is unset).
 pub fn default_index_path() -> std::path::PathBuf {

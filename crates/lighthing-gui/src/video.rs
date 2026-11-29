@@ -37,7 +37,8 @@ const MF_SOURCE_READER_MEDIASOURCE: u32 = 0xFFFF_FFFF;
 const MF_SOURCE_READERF_ERROR: u32 = 0x1;
 const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
 
-const MAX_HISTORY_FRAMES: usize = 24;
+const MAX_HISTORY_FRAMES: usize = 20;
+const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 
 const GUID_NULL: GUID = GUID::from_u128(0);
 const IID_IMF2DBUFFER: GUID = GUID::from_u128(0x7dc9d5f9_9ed9_44ec_9bbf_0600bb589fbb);
@@ -371,21 +372,35 @@ enum VideoCmd {
 }
 
 pub struct VideoController {
-    tx: mpsc::Sender<VideoCmd>,
+    owner: HWND,
+    tx: Option<mpsc::Sender<VideoCmd>>,
 }
 
 impl VideoController {
-    pub fn spawn(owner: HWND) -> Self {
-        let (tx, rx) = mpsc::channel::<VideoCmd>();
-        let owner_val = owner as isize;
-        let _ = thread::Builder::new()
-            .name(String::from("lighthing-video"))
-            .spawn(move || video_worker_loop(owner_val as HWND, rx));
-        Self { tx }
+    pub fn new(owner: HWND) -> Self {
+        Self { owner, tx: None }
     }
 
-    pub fn open(&self, gen: u64, path: PathBuf, max_dim: u32, muted: bool, speed: f32) {
-        let _ = self.tx.send(VideoCmd::Open {
+    #[cfg(test)]
+    pub fn is_spawned(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    fn ensure_worker(&mut self) -> &mpsc::Sender<VideoCmd> {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<VideoCmd>();
+            let owner_val = self.owner as isize;
+            let _ = thread::Builder::new()
+                .name(String::from("lighthing-video"))
+                .spawn(move || video_worker_loop(owner_val as HWND, rx));
+            self.tx = Some(tx);
+        }
+        self.tx.as_ref().expect("video worker sender initialized")
+    }
+
+    pub fn open(&mut self, gen: u64, path: PathBuf, max_dim: u32, muted: bool, speed: f32) {
+        let tx = self.ensure_worker();
+        let _ = tx.send(VideoCmd::Open {
             gen,
             path,
             max_dim: max_dim.clamp(320, 960),
@@ -395,35 +410,51 @@ impl VideoController {
     }
 
     pub fn set_playing(&self, playing: bool) {
-        let _ = self.tx.send(VideoCmd::SetPlaying(playing));
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(VideoCmd::SetPlaying(playing));
+        }
     }
 
     pub fn step_next(&self) {
-        let _ = self.tx.send(VideoCmd::StepNext);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(VideoCmd::StepNext);
+        }
     }
 
     pub fn step_prev(&self) {
-        let _ = self.tx.send(VideoCmd::StepPrev);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(VideoCmd::StepPrev);
+        }
     }
 
     pub fn seek_hns(&self, hns: i64) {
-        let _ = self.tx.send(VideoCmd::SeekToHns(hns));
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(VideoCmd::SeekToHns(hns));
+        }
     }
 
     pub fn set_muted(&self, muted: bool) {
-        let _ = self.tx.send(VideoCmd::SetMuted(muted));
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(VideoCmd::SetMuted(muted));
+        }
     }
 
     pub fn set_speed(&self, speed: f32) {
-        let _ = self.tx.send(VideoCmd::SetSpeed(speed));
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(VideoCmd::SetSpeed(speed));
+        }
     }
 
     pub fn close(&self) {
-        let _ = self.tx.send(VideoCmd::Close);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(VideoCmd::Close);
+        }
     }
 
-    pub fn shutdown(&self) {
-        let _ = self.tx.send(VideoCmd::Shutdown);
+    pub fn shutdown(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(VideoCmd::Shutdown);
+        }
     }
 }
 
@@ -1109,6 +1140,21 @@ struct ActiveVideoSession {
     play_anchor: Option<(Instant, i64)>,
 }
 
+fn enforce_history_budget(
+    history: &mut VecDeque<Arc<DecodedVideoFrame>>,
+    max_frames: usize,
+    max_bytes: usize,
+) {
+    let mut total_bytes: usize = history.iter().map(|f| f.image.bgra.len()).sum();
+    while history.len() > 2 && (history.len() > max_frames || total_bytes > max_bytes) {
+        if let Some(front) = history.pop_front() {
+            total_bytes = total_bytes.saturating_sub(front.image.bgra.len());
+        } else {
+            break;
+        }
+    }
+}
+
 impl ActiveVideoSession {
     fn cur_frame(&self) -> Option<Arc<DecodedVideoFrame>> {
         self.history.get(self.hist_pos).cloned()
@@ -1119,9 +1165,7 @@ impl ActiveVideoSession {
             self.history.truncate(self.hist_pos + 1);
         }
         self.history.push_back(frame);
-        while self.history.len() > MAX_HISTORY_FRAMES {
-            self.history.pop_front();
-        }
+        enforce_history_budget(&mut self.history, MAX_HISTORY_FRAMES, MAX_HISTORY_BYTES);
         self.hist_pos = self.history.len() - 1;
     }
 
@@ -1238,14 +1282,22 @@ impl ActiveVideoSession {
                 continue;
             }
             let mut collected: VecDeque<(i64, DecodedImage)> = VecDeque::with_capacity(MAX_HISTORY_FRAMES);
+            let mut collected_bytes: usize = 0;
             let mut at_or_after: Option<(i64, DecodedImage)> = None;
             for _ in 0..360 {
                 match self.decoder.read_next_sample(false) {
                     ReadSampleOutcome::Video(pts, img) => {
                         if pts < threshold {
-                            if collected.len() >= MAX_HISTORY_FRAMES - 1 {
-                                collected.pop_front();
+                            let img_bytes = img.bgra.len();
+                            while !collected.is_empty()
+                                && (collected.len() >= MAX_HISTORY_FRAMES - 1
+                                    || collected_bytes.saturating_add(img_bytes) > MAX_HISTORY_BYTES)
+                            {
+                                if let Some((_, front)) = collected.pop_front() {
+                                    collected_bytes = collected_bytes.saturating_sub(front.bgra.len());
+                                }
                             }
+                            collected_bytes = collected_bytes.saturating_add(img_bytes);
                             collected.push_back((pts, img));
                         } else {
                             at_or_after = Some((pts, img));
@@ -1492,6 +1544,7 @@ fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>) {
                 VideoCmd::Shutdown => break 'outer,
                 VideoCmd::Close => {
                     session = None;
+                    lighthing_core::trim_process_heap();
                 }
                 VideoCmd::Open {
                     gen,
@@ -1806,5 +1859,47 @@ mod tests {
             let _ = (mf.mf_shutdown)();
             CoUninitialize();
         }
+    }
+
+    #[test]
+    fn video_controller_lazy_and_history_byte_budget() {
+        let mut ctrl = VideoController::new(null_mut());
+        assert!(!ctrl.is_spawned());
+        ctrl.close();
+        ctrl.set_playing(false);
+        ctrl.shutdown();
+        assert!(!ctrl.is_spawned());
+
+        let mk_frame = |idx: u64, bytes: usize| {
+            Arc::new(DecodedVideoFrame {
+                pts_hns: (idx as i64) * 333_333,
+                frame_index: idx,
+                image: DecodedImage {
+                    width: 64,
+                    height: 64,
+                    orig_width: 64,
+                    orig_height: 64,
+                    has_alpha: false,
+                    bgra: vec![0u8; bytes],
+                    source_label: String::from("test"),
+                },
+            })
+        };
+
+        let mut hist = VecDeque::new();
+        for i in 0..8u64 {
+            hist.push_back(mk_frame(i, 1024));
+        }
+        enforce_history_budget(&mut hist, 10, 3500);
+        let total: usize = hist.iter().map(|f| f.image.bgra.len()).sum();
+        assert!(total <= 3500 && hist.len() == 3, "got len={} bytes={total}", hist.len());
+        assert_eq!(hist.front().unwrap().frame_index, 5);
+
+        // Even if 2 frames exceed budget, at least 2 frames are preserved for StepPrev.
+        let mut big = VecDeque::new();
+        big.push_back(mk_frame(0, 5000));
+        big.push_back(mk_frame(1, 5000));
+        enforce_history_budget(&mut big, 10, 1000);
+        assert_eq!(big.len(), 2);
     }
 }

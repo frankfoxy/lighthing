@@ -105,8 +105,8 @@ impl LayeredCanvas {
     unsafe fn new(ref_dc: HDC, w: i32, h: i32) -> Option<Self> {
         let (mem_dc, hbmp, old_bmp, pixels) = Self::alloc_dib(ref_dc, w, h)?;
         std::ptr::write_bytes(pixels, 0, (w as usize) * (h as usize) * 4);
-        let sw = w.clamp(64, 512);
-        let sh = 48;
+        let sw = w.clamp(64, 960);
+        let sh = 64;
         let (scratch_dc, scratch_bmp, scratch_old, scratch_px) =
             match Self::alloc_dib(ref_dc, sw, sh) {
                 Some(t) => t,
@@ -244,18 +244,22 @@ impl LayeredCanvas {
         }
     }
 
-    /// Rasterize anti-aliased GDI text onto black scratch DIB and composite with crisp premultiplied alpha.
+    /// Rasterize anti-aliased GDI text onto black scratch DIB with a subtle 1px outline/halo
+    /// and composite with crisp premultiplied alpha so text remains legible over ultra-clear glass.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_text_premul(
         &mut self,
         text: &str,
         rc: &RECT,
         font: HFONT,
         color: u32,
+        outline_color: u32,
+        outline_alpha: f32,
         center: bool,
     ) {
         let bw = (rc.right - rc.left).min(self.scratch_w).max(0);
         let bh = (rc.bottom - rc.top).min(self.scratch_h).max(0);
-        if bw <= 0 || bh <= 0 || text.is_empty() {
+        if bw <= 2 || bh <= 2 || text.is_empty() {
             return;
         }
         for py in 0..bh {
@@ -270,7 +274,8 @@ impl LayeredCanvas {
         } else {
             null_mut()
         };
-        let mut r_loc = RECT { left: 0, top: 0, right: bw, bottom: bh };
+        // 1px inner pad ensures the 1px halo never gets clipped at scratch borders
+        let mut r_loc = RECT { left: 1, top: 1, right: bw - 1, bottom: bh - 1 };
         let flags = if center {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
         } else {
@@ -282,21 +287,57 @@ impl LayeredCanvas {
             SelectObject(self.scratch_dc, old_f);
         }
 
+        let stride = self.scratch_w as usize;
+        let scratch_ptr: *const u8 = self.scratch_px;
+        let sample_cov = |px: i32, py: i32| -> u8 {
+            if px < 0 || py < 0 || px >= bw || py >= bh {
+                return 0;
+            }
+            let p = scratch_ptr.add(((py as usize) * stride + (px as usize)) * 4);
+            (*p.add(2)).max(*p.add(1)).max(*p.add(0))
+        };
+
+        // Pass 1: 1px anti-aliased stroke/halo behind glyphs
+        if outline_alpha > 0.002 {
+            let (or, og, ob) = unpack_rgb(outline_color);
+            for sy in 0..bh {
+                let dy = rc.top + sy;
+                if dy < 0 || dy >= self.h {
+                    continue;
+                }
+                for sx in 0..bw {
+                    let c0 = sample_cov(sx, sy) as f32;
+                    let orth = sample_cov(sx - 1, sy)
+                        .max(sample_cov(sx + 1, sy))
+                        .max(sample_cov(sx, sy - 1))
+                        .max(sample_cov(sx, sy + 1)) as f32;
+                    let diag = sample_cov(sx - 1, sy - 1)
+                        .max(sample_cov(sx + 1, sy - 1))
+                        .max(sample_cov(sx - 1, sy + 1))
+                        .max(sample_cov(sx + 1, sy + 1)) as f32
+                        * 0.65;
+                    let halo = c0.max(orth).max(diag);
+                    if halo > 1.0 {
+                        let a = (halo / 255.0).powf(0.85) * outline_alpha;
+                        self.src_over_premul(rc.left + sx, dy, or, og, ob, a);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: crisp foreground glyph fill
         let (tr, tg, tb) = unpack_rgb(color);
         for sy in 0..bh {
-            let row = self.scratch_px.add((sy as usize) * (self.scratch_w as usize) * 4);
             let dy = rc.top + sy;
             if dy < 0 || dy >= self.h {
                 continue;
             }
+            let row = self.scratch_px.add((sy as usize) * stride * 4);
             for sx in 0..bw {
                 let p = row.add((sx as usize) * 4);
-                let sb = *p.add(0);
-                let sg = *p.add(1);
-                let sr = *p.add(2);
-                let cov = sr.max(sg).max(sb);
+                let cov = (*p.add(2)).max(*p.add(1)).max(*p.add(0));
                 if cov > 0 {
-                    let a = (cov as f32 / 255.0).powf(0.85);
+                    let a = (cov as f32 / 255.0).powf(0.82);
                     self.src_over_premul(rc.left + sx, dy, tr, tg, tb, a);
                 }
             }
@@ -387,7 +428,13 @@ pub fn build_osd_payload(
         ),
     };
 
-    let entries: Vec<(&str, &str, String)> = match mod_kind {
+    let ctrl_sort_default = mod_kind == OsdModifier::Ctrl
+        && sc.sort_name.trim().eq_ignore_ascii_case("Ctrl+1")
+        && sc.sort_path.trim().eq_ignore_ascii_case("Ctrl+2")
+        && sc.sort_size.trim().eq_ignore_ascii_case("Ctrl+3")
+        && sc.sort_modified.trim().eq_ignore_ascii_case("Ctrl+4");
+
+    let mut entries: Vec<(&str, &str, String)> = match mod_kind {
         OsdModifier::Alt | OsdModifier::AltShift => vec![
             (sc.toggle_folder_only.as_str(), "filter", lbl("全部/文件夹/文件", "All / Folder / File")),
             (sc.toggle_media_filter.as_str(), "filter", lbl("视频 / 图片 / 音频", "Video / Image / Audio")),
@@ -419,10 +466,6 @@ pub fn build_osd_payload(
             (sc.focus_search.as_str(), "nav", lbl("聚焦并全选搜索框", "Focus Search Box")),
             (sc.focus_filter.as_str(), "nav", lbl("切至类型筛选", "Focus Filter")),
             (sc.run_history.as_str(), "nav", lbl("运行历史 (Run History)", "Run History")),
-            (sc.sort_name.as_str(), "nav", lbl("按名称排序", "Sort by Name")),
-            (sc.sort_path.as_str(), "nav", lbl("按路径排序", "Sort by Path")),
-            (sc.sort_size.as_str(), "nav", lbl("按大小排序", "Sort by Size")),
-            (sc.sort_modified.as_str(), "nav", lbl("按修改时间排序", "Sort by Modified")),
             (sc.index_info.as_str(), "app", lbl("索引统计与内存分析", "Index Stats & RAM")),
             (sc.open_options.as_str(), "app", lbl("打开设置 (Options)", "Open Options")),
             (sc.open_index.as_str(), "app", lbl("打开索引文件", "Open Index File")),
@@ -432,6 +475,15 @@ pub fn build_osd_payload(
             (sc.exit_app.as_str(), "app", lbl("彻底退出 Lighthing", "Exit Lighthing")),
         ],
     };
+
+    if matches!(mod_kind, OsdModifier::Ctrl | OsdModifier::CtrlShift) && !ctrl_sort_default {
+        entries.extend([
+            (sc.sort_name.as_str(), "nav", lbl("按名称排序", "Sort by Name")),
+            (sc.sort_path.as_str(), "nav", lbl("按路径排序", "Sort by Path")),
+            (sc.sort_size.as_str(), "nav", lbl("按大小排序", "Sort by Size")),
+            (sc.sort_modified.as_str(), "nav", lbl("按修改时间排序", "Sort by Modified")),
+        ]);
+    }
 
     let mut col1 = Vec::new();
     let mut col2 = Vec::new();
@@ -450,6 +502,13 @@ pub fn build_osd_payload(
             "search" | "nav" => col2.push(item),
             _ => col3.push(item),
         }
+    }
+
+    if ctrl_sort_default {
+        col2.push(OsdShortcutItem {
+            keycap: String::from("1..4"),
+            desc: lbl("排序: 名称 / 路径 / 大小 / 时间", "Sort: Name / Path / Size / Date"),
+        });
     }
 
     // Add well-known fixed aliases so the cheat-sheet stays complete
@@ -580,6 +639,10 @@ impl ShortcutOsd {
         self.visible
     }
 
+    pub fn invalidate_cache(&mut self) {
+        self.last_render_key.clear();
+    }
+
     pub fn hide(&mut self) {
         if self.visible && !self.hwnd.is_null() {
             unsafe {
@@ -623,25 +686,25 @@ impl ShortcutOsd {
         let owner_w = (owner_wr.right - owner_wr.left).max(320);
         let max_rows = payload.columns.iter().map(|c| c.items.len()).max().unwrap_or(1);
 
-        let pad_x = scale(16, dpi);
-        let pad_y = scale(12, dpi);
-        let hdr_h = scale(26, dpi);
-        let hdr_gap = scale(8, dpi);
-        let col_hdr_h = scale(20, dpi);
-        let row_h = scale(22, dpi);
+        let pad_x = scale(14, dpi);
+        let pad_y = scale(8, dpi);
+        let col_hdr_h = scale(18, dpi);
+        let row_h = scale(20, dpi);
         let col_gap = scale(16, dpi);
+        let ftr_gap = scale(6, dpi);
+        let ftr_h = scale(22, dpi);
         let ncols = payload.columns.len() as i32;
 
         let desired_w = match ncols {
             1 => scale(320, dpi),
-            2 => scale(520, dpi),
-            _ => scale(760, dpi),
+            2 => scale(540, dpi),
+            _ => scale(820, dpi),
         };
-        let osd_w = desired_w.min((owner_w - scale(32, dpi)).max(scale(260, dpi)));
-        let osd_h = pad_y * 2 + hdr_h + hdr_gap + col_hdr_h + (max_rows as i32) * row_h + scale(4, dpi);
+        let osd_w = desired_w.min((owner_w - scale(24, dpi)).max(scale(260, dpi)));
+        let osd_h = pad_y * 2 + col_hdr_h + scale(3, dpi) + (max_rows as i32) * row_h + ftr_gap + ftr_h;
 
-        // Anchor centered near the bottom of the main window, right above the status bar
-        let bottom_margin = status_h + scale(14, dpi);
+        // Anchor flush right above the status bar so it stays out of the middle of the results
+        let bottom_margin = status_h + scale(4, dpi);
         let mut ox = owner_wr.left + (owner_w - osd_w) / 2;
         let mut oy = owner_wr.bottom - bottom_margin - osd_h;
 
@@ -656,9 +719,28 @@ impl ShortcutOsd {
             }
         }
 
+        let mut sig = 0xCBF2_9CE4_8422_2325u64;
+        let mut hash_str = |s: &str| {
+            for &b in s.as_bytes() {
+                sig ^= b as u64;
+                sig = sig.wrapping_mul(0x0100_0000_01B3);
+            }
+            sig ^= 0xFF;
+            sig = sig.wrapping_mul(0x0100_0000_01B3);
+        };
+        hash_str(&payload.badge);
+        hash_str(&payload.hint);
+        for col in &payload.columns {
+            hash_str(&col.title);
+            for it in &col.items {
+                hash_str(&it.keycap);
+                hash_str(&it.desc);
+            }
+        }
+
         let key = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
-            mod_kind, dark, is_zh, osd_w, osd_h, ox, oy, payload.columns.len(), max_rows
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{sig:016x}",
+            mod_kind, dark, is_zh, dpi, quick_select_mode, osd_w, osd_h, ox, oy
         );
         if self.visible && self.last_render_key == key {
             return;
@@ -672,27 +754,32 @@ impl ShortcutOsd {
                 return;
             };
 
-            let (glass_bg, glass_alpha, rim_col, rim_alpha, accent, fg_main, fg_sub, key_bg, key_alpha) =
+            let (glass_bg, glass_alpha, rim_col, rim_alpha, accent, fg_main, fg_sub, key_bg, key_alpha, outline_col, outline_alpha) =
                 match (dark, mod_kind) {
                     (true, OsdModifier::Alt) => (
-                        rgb(14, 19, 28), 0.56f32, rgb(255, 255, 255), 0.24f32,
-                        rgb(56, 189, 248), rgb(248, 250, 252), rgb(203, 213, 225), rgb(18, 28, 44), 0.78f32,
+                        rgb(10, 14, 22), 0.22f32, rgb(255, 255, 255), 0.28f32,
+                        rgb(56, 189, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 24, 38), 0.34f32,
+                        rgb(4, 7, 12), 0.88f32,
                     ),
                     (true, OsdModifier::AltShift) => (
-                        rgb(16, 18, 30), 0.58f32, rgb(255, 255, 255), 0.24f32,
-                        rgb(129, 140, 248), rgb(248, 250, 252), rgb(203, 213, 225), rgb(24, 24, 52), 0.78f32,
+                        rgb(12, 14, 24), 0.22f32, rgb(255, 255, 255), 0.28f32,
+                        rgb(129, 140, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(20, 22, 44), 0.34f32,
+                        rgb(4, 7, 12), 0.88f32,
                     ),
                     (true, OsdModifier::Ctrl) => (
-                        rgb(14, 22, 24), 0.56f32, rgb(255, 255, 255), 0.24f32,
-                        rgb(52, 211, 153), rgb(248, 250, 252), rgb(203, 213, 225), rgb(16, 36, 32), 0.78f32,
+                        rgb(10, 18, 20), 0.22f32, rgb(255, 255, 255), 0.28f32,
+                        rgb(52, 211, 153), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 32, 28), 0.34f32,
+                        rgb(4, 7, 12), 0.88f32,
                     ),
                     (true, OsdModifier::CtrlShift) => (
-                        rgb(24, 20, 14), 0.58f32, rgb(255, 255, 255), 0.24f32,
-                        rgb(251, 191, 36), rgb(248, 250, 252), rgb(203, 213, 225), rgb(40, 30, 16), 0.78f32,
+                        rgb(20, 16, 10), 0.22f32, rgb(255, 255, 255), 0.28f32,
+                        rgb(251, 191, 36), rgb(248, 250, 252), rgb(226, 232, 240), rgb(34, 26, 12), 0.34f32,
+                        rgb(4, 7, 12), 0.88f32,
                     ),
                     (false, _) => (
-                        rgb(244, 247, 252), 0.70f32, rgb(15, 23, 42), 0.20f32,
-                        rgb(37, 99, 235), rgb(15, 23, 42), rgb(71, 85, 105), rgb(255, 255, 255), 0.88f32,
+                        rgb(245, 248, 253), 0.28f32, rgb(15, 23, 42), 0.24f32,
+                        rgb(37, 99, 235), rgb(15, 23, 42), rgb(51, 65, 85), rgb(255, 255, 255), 0.46f32,
+                        rgb(255, 255, 255), 0.92f32,
                     ),
                 };
 
@@ -700,42 +787,8 @@ impl ShortcutOsd {
             cv.fill_round_rect_premul(0.5, 0.5, osd_w as f32 - 1.0, osd_h as f32 - 1.0, rad, glass_bg, glass_alpha);
             cv.stroke_round_rect_premul(0.5, 0.5, osd_w as f32 - 1.0, osd_h as f32 - 1.0, rad, 1.0, rim_col, rim_alpha);
 
-            // Header badge + hint
-            let badge_w = scale(172, dpi).min(osd_w / 2);
-            let badge_rc = RECT { left: pad_x, top: pad_y, right: pad_x + badge_w, bottom: pad_y + hdr_h };
-            cv.fill_round_rect_premul(
-                badge_rc.left as f32,
-                badge_rc.top as f32 + 1.0,
-                badge_rc.right as f32,
-                badge_rc.bottom as f32 - 1.0,
-                scale(5, dpi) as f32,
-                accent,
-                0.24,
-            );
-            cv.stroke_round_rect_premul(
-                badge_rc.left as f32,
-                badge_rc.top as f32 + 1.0,
-                badge_rc.right as f32,
-                badge_rc.bottom as f32 - 1.0,
-                scale(5, dpi) as f32,
-                1.0,
-                accent,
-                0.65,
-            );
-            cv.draw_text_premul(&payload.badge, &badge_rc, font_bold, if dark { rgb(240, 249, 255) } else { accent }, true);
-
-            let hint_rc = RECT {
-                left: badge_rc.right + scale(10, dpi),
-                top: pad_y,
-                right: osd_w - pad_x,
-                bottom: pad_y + hdr_h,
-            };
-            cv.draw_text_premul(&payload.hint, &hint_rc, font_body, fg_sub, false);
-
-            let sep_y = pad_y + hdr_h + scale(4, dpi);
-            cv.fill_rect_premul(pad_x, sep_y, osd_w - pad_x, sep_y + 1, rim_col, 0.16);
-
-            let content_top = pad_y + hdr_h + hdr_gap;
+            // Draw shortcut columns first from top so navigation bar sits cleanly at the bottom
+            let content_top = pad_y;
             let total_col_w = osd_w - pad_x * 2 - col_gap * (ncols - 1);
             let col_w = (total_col_w / ncols).max(80);
             let mut key_buf_dc = CreateCompatibleDC(screen_dc);
@@ -747,17 +800,17 @@ impl ShortcutOsd {
                 let cx0 = pad_x + (ci as i32) * (col_w + col_gap);
                 let cx1 = cx0 + col_w;
                 let r_ch = RECT { left: cx0, top: content_top, right: cx1, bottom: content_top + col_hdr_h };
-                cv.draw_text_premul(&col.title, &r_ch, font_bold, fg_sub, false);
-                cv.fill_rect_premul(cx0, content_top + col_hdr_h - 1, cx1, content_top + col_hdr_h, rim_col, 0.14);
+                cv.draw_text_premul(&col.title, &r_ch, font_bold, fg_sub, outline_col, outline_alpha, false);
+                cv.fill_rect_premul(cx0, content_top + col_hdr_h - 1, cx1, content_top + col_hdr_h, rim_col, 0.18);
 
                 let mut ry = content_top + col_hdr_h + scale(3, dpi);
                 for it in &col.items {
                     let cap_w = measure_keycap_w(key_buf_dc, &it.keycap, font_bold, dpi).min(col_w / 2);
                     let r_key = RECT {
                         left: cx0,
-                        top: ry + scale(2, dpi),
+                        top: ry + scale(1, dpi),
                         right: cx0 + cap_w,
-                        bottom: ry + row_h - scale(2, dpi),
+                        bottom: ry + row_h - scale(1, dpi),
                     };
                     cv.fill_round_rect_premul(
                         r_key.left as f32,
@@ -776,9 +829,17 @@ impl ShortcutOsd {
                         scale(4, dpi) as f32,
                         1.0,
                         accent,
-                        0.55,
+                        0.62,
                     );
-                    cv.draw_text_premul(&it.keycap, &r_key, font_bold, if dark { rgb(248, 250, 252) } else { fg_main }, true);
+                    cv.draw_text_premul(
+                        &it.keycap,
+                        &r_key,
+                        font_bold,
+                        if dark { rgb(248, 250, 252) } else { fg_main },
+                        outline_col,
+                        outline_alpha,
+                        true,
+                    );
 
                     let r_desc = RECT {
                         left: r_key.right + scale(7, dpi),
@@ -786,7 +847,7 @@ impl ShortcutOsd {
                         right: cx1,
                         bottom: ry + row_h,
                     };
-                    cv.draw_text_premul(&it.desc, &r_desc, font_body, fg_main, false);
+                    cv.draw_text_premul(&it.desc, &r_desc, font_body, fg_main, outline_col, outline_alpha, false);
                     ry += row_h;
                 }
             }
@@ -794,6 +855,50 @@ impl ShortcutOsd {
             if !key_buf_dc.is_null() {
                 DeleteDC(key_buf_dc);
             }
+
+            // Bottom shortcut navigation strip (keeps center of file list unobstructed)
+            let ftr_y = osd_h - pad_y - ftr_h;
+            let sep_y = ftr_y - scale(4, dpi);
+            cv.fill_rect_premul(pad_x, sep_y, osd_w - pad_x, sep_y + 1, rim_col, 0.20);
+
+            let badge_w = scale(168, dpi).min(osd_w / 2);
+            let badge_rc = RECT { left: pad_x, top: ftr_y, right: pad_x + badge_w, bottom: ftr_y + ftr_h };
+            cv.fill_round_rect_premul(
+                badge_rc.left as f32,
+                badge_rc.top as f32 + 1.0,
+                badge_rc.right as f32,
+                badge_rc.bottom as f32 - 1.0,
+                scale(5, dpi) as f32,
+                accent,
+                0.20,
+            );
+            cv.stroke_round_rect_premul(
+                badge_rc.left as f32,
+                badge_rc.top as f32 + 1.0,
+                badge_rc.right as f32,
+                badge_rc.bottom as f32 - 1.0,
+                scale(5, dpi) as f32,
+                1.0,
+                accent,
+                0.60,
+            );
+            cv.draw_text_premul(
+                &payload.badge,
+                &badge_rc,
+                font_bold,
+                if dark { rgb(240, 249, 255) } else { accent },
+                outline_col,
+                outline_alpha,
+                true,
+            );
+
+            let hint_rc = RECT {
+                left: badge_rc.right + scale(10, dpi),
+                top: ftr_y,
+                right: osd_w - pad_x,
+                bottom: ftr_y + ftr_h,
+            };
+            cv.draw_text_premul(&payload.hint, &hint_rc, font_body, fg_sub, outline_col, outline_alpha, false);
 
             let dst_pt = POINT { x: ox, y: oy };
             let win_sz = SIZE { cx: osd_w, cy: osd_h };
@@ -881,6 +986,16 @@ mod tests {
         let c_caps: Vec<&str> = ctrl_en.columns.iter().flat_map(|c| c.items.iter().map(|i| i.keycap.as_str())).collect();
         assert!(c_caps.contains(&"F"));
         assert!(c_caps.contains(&"P"));
+        assert!(c_caps.contains(&"1..4"), "default Ctrl sort keys should fold into 1..4");
+        let max_ctrl_rows = ctrl_en.columns.iter().map(|c| c.items.len()).max().unwrap_or(0);
+        assert!(max_ctrl_rows <= 6, "folded Ctrl OSD should have <= 6 rows per col, got {max_ctrl_rows}");
+
+        let mut custom_sort = sc.clone();
+        custom_sort.sort_name = String::from("Ctrl+9");
+        let ctrl_custom = build_osd_payload(OsdModifier::Ctrl, &custom_sort, false, 10);
+        let custom_caps: Vec<&str> = ctrl_custom.columns.iter().flat_map(|c| c.items.iter().map(|i| i.keycap.as_str())).collect();
+        assert!(custom_caps.contains(&"9"));
+        assert!(!custom_caps.contains(&"1..4"));
 
         let cs_zh = build_osd_payload(OsdModifier::CtrlShift, &sc, true, 10);
         let cs_caps: Vec<&str> = cs_zh.columns.iter().flat_map(|c| c.items.iter().map(|i| i.keycap.as_str())).collect();
@@ -892,11 +1007,24 @@ mod tests {
     fn layered_canvas_premul_glass_keeps_alpha_translucent() {
         unsafe {
             let dc = windows_sys::Win32::Graphics::Gdi::GetDC(null_mut());
-            let mut cv = LayeredCanvas::new(dc, 32, 32).unwrap();
-            cv.fill_round_rect_premul(0.0, 0.0, 32.0, 32.0, 4.0, rgb(14, 19, 28), 0.56);
-            let center_idx = (16 * 32 + 16) * 4;
+            let mut cv = LayeredCanvas::new(dc, 64, 32).unwrap();
+            cv.fill_round_rect_premul(0.0, 0.0, 64.0, 32.0, 4.0, rgb(10, 14, 22), 0.22);
+            let center_idx = (16 * 64 + 32) * 4;
             let a = *cv.pixels.add(center_idx + 3);
-            assert!((135..=150).contains(&a), "expected ~143 (56% of 255), got {a}");
+            assert!((45..=70).contains(&a), "expected ultra-clear ~22% glass alpha (~56), got {a}");
+
+            let mut cv_txt = LayeredCanvas::new(dc, 80, 28).unwrap();
+            let rc = RECT { left: 4, top: 2, right: 76, bottom: 26 };
+            cv_txt.draw_text_premul("Alt+F", &rc, null_mut(), rgb(248, 250, 252), rgb(4, 7, 12), 0.88, true);
+            let mut halo_pixels = 0usize;
+            for i in 0..(80 * 28) {
+                let pa = *cv_txt.pixels.add(i * 4 + 3);
+                let pr = *cv_txt.pixels.add(i * 4 + 2);
+                if pa > 20 && pr < 120 {
+                    halo_pixels += 1;
+                }
+            }
+            assert!(halo_pixels > 0, "expected dark stroke/halo pixels around text");
             windows_sys::Win32::Graphics::Gdi::ReleaseDC(null_mut(), dc);
         }
     }

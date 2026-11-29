@@ -2371,6 +2371,7 @@ pub enum SearchTagKind {
     MatchPath,
     Regex,
     Pinyin,
+    Overflow(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -2419,12 +2420,15 @@ pub fn measure_search_tag_rects(
                 scale(item.label.chars().count() as i32 * 7 + 8, dpi)
             };
             let has_icon = matches!(item.kind, SearchTagKind::Filter(_));
+            let has_close = !matches!(item.kind, SearchTagKind::Overflow(_));
             let pill_w = inner_pad
                 + if has_icon { icon_w + scale(3, dpi) } else { 0 }
                 + text_w
-                + scale(3, dpi)
-                + x_glyph_w
-                + scale(3, dpi);
+                + if has_close {
+                    scale(3, dpi) + x_glyph_w + scale(3, dpi)
+                } else {
+                    inner_pad
+                };
             let y0 = scale(1, dpi);
             let y1 = (total_h - scale(1, dpi)).max(y0 + 8);
             rects.push(RECT { left: x, top: y0, right: x + pill_w, bottom: y1 });
@@ -2443,6 +2447,35 @@ pub fn measure_search_tag_rects(
     }
 
     (x + pad_r, rects)
+}
+
+pub fn fit_search_tags_to_width(
+    items: &[SearchTagItem],
+    max_w: i32,
+    total_h: i32,
+    dpi: u32,
+    font: HFONT,
+) -> (Vec<SearchTagItem>, Vec<RECT>, i32) {
+    if items.is_empty() || max_w <= 0 || total_h <= 0 {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let (raw_w, raw_rects) = measure_search_tag_rects(items, total_h, dpi, font);
+    if raw_w <= max_w {
+        return (items.to_vec(), raw_rects, raw_w);
+    }
+    for keep in (0..items.len()).rev() {
+        let hidden = items.len() - keep;
+        let mut cand = items[..keep].to_vec();
+        cand.push(SearchTagItem {
+            kind: SearchTagKind::Overflow(hidden),
+            label: format!("+{hidden}"),
+        });
+        let (cw, crects) = measure_search_tag_rects(&cand, total_h, dpi, font);
+        if cw <= max_w {
+            return (cand, crects, cw);
+        }
+    }
+    (Vec::new(), Vec::new(), 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2491,6 +2524,9 @@ pub fn paint_search_tag_strip(
             SearchTagKind::Pinyin => {
                 if dark { rgb(52, 211, 153) } else { rgb(5, 150, 105) }
             }
+            SearchTagKind::Overflow(_) => {
+                if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) }
+            }
         };
         let fill_alpha = if hot {
             if dark { 0.28 } else { 0.20 }
@@ -2530,17 +2566,20 @@ pub fn paint_search_tag_strip(
             text_x += scale(14, dpi);
         }
 
-        // Subtle '×' dismiss cross on right edge of pill
-        let x_cx = (rc.right - scale(8, dpi)) as f32;
-        let x_cy = (rc.top + rc.bottom) as f32 * 0.5;
-        let xr = (2.6 * sc).max(2.3);
-        let x_col = if hot {
-            if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) }
-        } else {
-            accent
-        };
-        cv.stroke_line_aa(x_cx - xr, x_cy - xr, x_cx + xr, x_cy + xr, 1.3 * sc, x_col, 0.92);
-        cv.stroke_line_aa(x_cx + xr, x_cy - xr, x_cx - xr, x_cy + xr, 1.3 * sc, x_col, 0.92);
+        let is_overflow = matches!(item.kind, SearchTagKind::Overflow(_));
+        if !is_overflow {
+            // Subtle '×' dismiss cross on right edge of pill
+            let x_cx = (rc.right - scale(8, dpi)) as f32;
+            let x_cy = (rc.top + rc.bottom) as f32 * 0.5;
+            let xr = (2.6 * sc).max(2.3);
+            let x_col = if hot {
+                if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) }
+            } else {
+                accent
+            };
+            cv.stroke_line_aa(x_cx - xr, x_cy - xr, x_cx + xr, x_cy + xr, 1.3 * sc, x_col, 0.92);
+            cv.stroke_line_aa(x_cx + xr, x_cy - xr, x_cx - xr, x_cy + xr, 1.3 * sc, x_col, 0.92);
+        }
 
         unsafe {
             SetBkMode(cv.mem_dc, TRANSPARENT as i32);
@@ -2558,10 +2597,15 @@ pub fn paint_search_tag_strip(
                 null_mut()
             };
             let wt = wide(&item.label);
+            let right_lim = if is_overflow {
+                (rc.right - scale(6, dpi)).max(text_x)
+            } else {
+                (rc.right - scale(14, dpi)).max(text_x)
+            };
             let mut tr = RECT {
                 left: text_x,
                 top: rc.top,
-                right: (rc.right - scale(14, dpi)).max(text_x),
+                right: right_lim,
                 bottom: rc.bottom,
             };
             DrawTextW(
@@ -2569,7 +2613,11 @@ pub fn paint_search_tag_strip(
                 wt.as_ptr(),
                 -1,
                 &mut tr,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                if is_overflow { DT_CENTER } else { DT_LEFT }
+                    | DT_VCENTER
+                    | DT_SINGLELINE
+                    | DT_NOPREFIX
+                    | DT_END_ELLIPSIS,
             );
             if !old_f.is_null() {
                 SelectObject(cv.mem_dc, old_f);
