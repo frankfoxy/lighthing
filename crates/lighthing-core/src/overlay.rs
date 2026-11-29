@@ -71,6 +71,16 @@ impl DeltaSnapshot {
     }
 
     #[inline]
+    pub fn is_entry_id_deleted(&self, eid: u32) -> bool {
+        if (eid & crate::engine::DELTA_BIT) != 0 {
+            let idx = (eid & !crate::engine::DELTA_BIT) as usize;
+            self.added.get(idx).is_none_or(|e| e.deleted)
+        } else {
+            self.is_deleted(eid as usize)
+        }
+    }
+
+    #[inline]
     pub fn has_live_added(&self) -> bool {
         self.live_added_count > 0
     }

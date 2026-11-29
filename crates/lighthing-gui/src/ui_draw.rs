@@ -7,8 +7,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
     DeleteObject, DrawTextW, FillRect, GetWindowDC, ReleaseDC, SelectObject, SetBkMode,
     SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
-    DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, HGDIOBJ,
-    SRCCOPY, TRANSPARENT,
+    DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    HBITMAP, HDC, HFONT, HGDIOBJ, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1642,4 +1642,619 @@ pub unsafe fn fix_dark_menu_bar_bottom_line(hwnd: HWND, dark: bool) {
         DeleteObject(br as _);
         ReleaseDC(hwnd, hdc);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StyledButtonKind {
+    Danger,
+    Warning,
+    Secondary,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_styled_button(
+    dis: &DRAWITEMSTRUCT,
+    label: &str,
+    kind: StyledButtonKind,
+    dark: bool,
+    dpi: u32,
+    font: HFONT,
+    is_hot: bool,
+) {
+    const ODS_DISABLED: u32 = 0x0004;
+    const ODS_FOCUS: u32 = 0x0010;
+
+    let rc = dis.rcItem;
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+    let pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let disabled = (dis.itemState & ODS_DISABLED) != 0;
+    let focused = (dis.itemState & ODS_FOCUS) != 0;
+
+    let parent_bg = if dark {
+        rgb(22, 22, 26)
+    } else {
+        rgb(236, 238, 242)
+    };
+
+    let (fill_col, border_col, fg_col) = match kind {
+        StyledButtonKind::Danger => {
+            if disabled {
+                if dark {
+                    (rgb(68, 40, 42), rgb(90, 52, 54), rgb(138, 120, 122))
+                } else {
+                    (rgb(228, 198, 200), rgb(210, 178, 180), rgb(156, 130, 132))
+                }
+            } else if pressed {
+                (rgb(164, 28, 34), rgb(225, 86, 92), rgb(255, 255, 255))
+            } else if is_hot {
+                (rgb(220, 52, 60), rgb(248, 113, 113), rgb(255, 255, 255))
+            } else {
+                (rgb(196, 38, 46), rgb(232, 74, 82), rgb(255, 255, 255))
+            }
+        }
+        StyledButtonKind::Warning => {
+            if disabled {
+                if dark {
+                    (rgb(64, 52, 34), rgb(86, 70, 44), rgb(136, 124, 108))
+                } else {
+                    (rgb(232, 218, 196), rgb(212, 196, 172), rgb(150, 138, 120))
+                }
+            } else if pressed {
+                (rgb(160, 88, 10), rgb(235, 148, 36), rgb(255, 255, 255))
+            } else if is_hot {
+                (rgb(218, 124, 18), rgb(251, 182, 56), rgb(255, 255, 255))
+            } else {
+                (rgb(194, 104, 14), rgb(236, 146, 38), rgb(255, 255, 255))
+            }
+        }
+        StyledButtonKind::Secondary => {
+            if dark {
+                if disabled {
+                    (rgb(36, 36, 42), rgb(56, 56, 64), rgb(115, 115, 124))
+                } else if pressed {
+                    (rgb(34, 34, 40), rgb(108, 112, 128), rgb(235, 235, 240))
+                } else if is_hot {
+                    (rgb(56, 56, 65), rgb(120, 126, 142), rgb(252, 252, 255))
+                } else {
+                    (rgb(45, 45, 53), rgb(82, 84, 96), rgb(234, 234, 240))
+                }
+            } else if disabled {
+                (rgb(235, 236, 240), rgb(210, 212, 218), rgb(150, 152, 158))
+            } else if pressed {
+                (rgb(214, 217, 224), rgb(148, 154, 166), rgb(24, 24, 28))
+            } else if is_hot {
+                (rgb(230, 233, 240), rgb(140, 148, 162), rgb(16, 16, 20))
+            } else {
+                (rgb(252, 252, 254), rgb(186, 190, 198), rgb(28, 28, 34))
+            }
+        }
+    };
+
+    unsafe {
+        if let Some(mut canvas) = Canvas::new(dis.hDC, w, h) {
+            canvas.fill_solid(parent_bg);
+            let rad = (scale(6, dpi) as f32).max(3.0);
+            canvas.fill_round_rect_aa(1.0, 1.0, w as f32 - 1.0, h as f32 - 1.0, rad, fill_col, 1.0);
+            let bcol = if focused && !disabled {
+                if dark {
+                    rgb(236, 236, 244)
+                } else {
+                    rgb(52, 58, 70)
+                }
+            } else {
+                border_col
+            };
+            let sw = if focused && !disabled { 1.4 } else { 1.0 };
+            canvas.stroke_round_rect_aa(1.0, 1.0, w as f32 - 1.0, h as f32 - 1.0, rad, sw, bcol, 1.0);
+
+            let old_mode = SetBkMode(canvas.mem_dc, TRANSPARENT as i32);
+            let old_col = SetTextColor(canvas.mem_dc, fg_col);
+            let old_f = if !font.is_null() {
+                SelectObject(canvas.mem_dc, font as _)
+            } else {
+                null_mut()
+            };
+            let wtxt = wide(label);
+            let mut text_rc = RECT {
+                left: 6,
+                top: if pressed { 1 } else { 0 },
+                right: w - 6,
+                bottom: h,
+            };
+            DrawTextW(
+                canvas.mem_dc,
+                wtxt.as_ptr(),
+                -1,
+                &mut text_rc,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            if !old_f.is_null() {
+                SelectObject(canvas.mem_dc, old_f);
+            }
+            SetTextColor(canvas.mem_dc, old_col);
+            SetBkMode(canvas.mem_dc, old_mode);
+            canvas.blit_to(dis.hDC, rc.left, rc.top);
+        }
+    }
+}
+
+pub struct ConfirmChromeSpec<'a> {
+    pub dark: bool,
+    pub is_danger: bool,
+    pub header_title: &'a str,
+    pub header_subtitle: &'a str,
+    pub impact_text: &'a str,
+    pub sec_targets: &'a str,
+    pub sec_commands: &'a str,
+    pub header_bottom: i32,
+    pub pill_rect: RECT,
+    pub targets_label_y: i32,
+    pub rc_targets_card: RECT,
+    pub show_commands_card: bool,
+    pub cmd_label_y: i32,
+    pub rc_cmd_card: RECT,
+    pub footer_top: i32,
+    pub font_title: HFONT,
+    pub font_body: HFONT,
+    pub font_bold: HFONT,
+    pub font_micro_bold: HFONT,
+}
+
+pub unsafe fn draw_confirm_dialog_chrome(
+    hdc: HDC,
+    client_rc: &RECT,
+    dpi: u32,
+    spec: &ConfirmChromeSpec<'_>,
+) {
+    let w = (client_rc.right - client_rc.left).max(1);
+    let h = (client_rc.bottom - client_rc.top).max(1);
+    let Some(mut canvas) = Canvas::new(hdc, w, h) else {
+        return;
+    };
+
+    let (win_bg, banner_bg, banner_line, accent, pill_bg, pill_border, fg_main, fg_sub, footer_bg, card_border) =
+        if spec.dark {
+            if spec.is_danger {
+                (
+                    rgb(27, 27, 31),
+                    rgb(52, 23, 27),
+                    rgb(122, 42, 48),
+                    rgb(239, 68, 68),
+                    rgb(64, 24, 28),
+                    rgb(154, 48, 56),
+                    rgb(248, 248, 250),
+                    rgb(212, 184, 186),
+                    rgb(22, 22, 26),
+                    rgb(66, 68, 78),
+                )
+            } else {
+                (
+                    rgb(27, 27, 31),
+                    rgb(44, 34, 20),
+                    rgb(112, 78, 28),
+                    rgb(245, 158, 11),
+                    rgb(52, 39, 20),
+                    rgb(138, 94, 28),
+                    rgb(248, 248, 250),
+                    rgb(214, 198, 174),
+                    rgb(22, 22, 26),
+                    rgb(66, 68, 78),
+                )
+            }
+        } else if spec.is_danger {
+            (
+                rgb(245, 246, 249),
+                rgb(254, 238, 239),
+                rgb(236, 178, 182),
+                rgb(208, 42, 50),
+                rgb(254, 232, 234),
+                rgb(232, 152, 158),
+                rgb(24, 24, 28),
+                rgb(112, 48, 54),
+                rgb(236, 238, 242),
+                rgb(206, 210, 218),
+            )
+        } else {
+            (
+                rgb(245, 246, 249),
+                rgb(255, 247, 230),
+                rgb(238, 206, 152),
+                rgb(202, 112, 12),
+                rgb(254, 243, 218),
+                rgb(232, 186, 112),
+                rgb(24, 24, 28),
+                rgb(118, 76, 24),
+                rgb(236, 238, 242),
+                rgb(206, 210, 218),
+            )
+        };
+
+    canvas.fill_solid(win_bg);
+
+    // Top tinted warning / danger banner
+    canvas.fill_rect_alpha(0, 0, w, spec.header_bottom, banner_bg, 1.0);
+    canvas.fill_rect_alpha(0, spec.header_bottom - 1, w, spec.header_bottom, banner_line, 1.0);
+
+    // Anti-aliased Warning / Danger triangle + exclamation icon on the left
+    let pad = scale(16, dpi);
+    let icon_cx = (pad + scale(20, dpi)) as f32;
+    let icon_cy = (spec.header_bottom as f32) * 0.5;
+    let halo_r = scale(18, dpi) as f32;
+    canvas.fill_circle_aa(icon_cx, icon_cy, halo_r, accent, if spec.dark { 0.18 } else { 0.14 });
+
+    let tri_r = scale(13, dpi) as f32;
+    let tri = [
+        (icon_cx, icon_cy - tri_r * 0.96),
+        (icon_cx + tri_r * 0.96, icon_cy + tri_r * 0.78),
+        (icon_cx - tri_r * 0.96, icon_cy + tri_r * 0.78),
+    ];
+    canvas.fill_poly_aa(&tri, accent, 1.0);
+    canvas.stroke_polyline_aa(&tri, true, scale(2, dpi).max(2) as f32, accent, 1.0);
+
+    let mark_col = rgb(255, 255, 255);
+    let bar_hw = (scale(2, dpi) as f32 * 0.65).max(1.2);
+    canvas.fill_round_rect_aa(
+        icon_cx - bar_hw,
+        icon_cy - tri_r * 0.42,
+        icon_cx + bar_hw,
+        icon_cy + tri_r * 0.20,
+        bar_hw,
+        mark_col,
+        1.0,
+    );
+    canvas.fill_circle_aa(
+        icon_cx,
+        icon_cy + tri_r * 0.46,
+        bar_hw * 1.15,
+        mark_col,
+        1.0,
+    );
+
+    // Impact pill badge (when non-empty)
+    if !spec.impact_text.is_empty() {
+        let pr = &spec.pill_rect;
+        let prad = (scale(6, dpi) as f32).max(4.0);
+        canvas.fill_round_rect_aa(
+            pr.left as f32,
+            pr.top as f32,
+            pr.right as f32,
+            pr.bottom as f32,
+            prad,
+            pill_bg,
+            1.0,
+        );
+        canvas.stroke_round_rect_aa(
+            pr.left as f32,
+            pr.top as f32,
+            pr.right as f32,
+            pr.bottom as f32,
+            prad,
+            1.0,
+            pill_border,
+            1.0,
+        );
+        let dot_x = (pr.left + scale(12, dpi)) as f32;
+        let dot_y = ((pr.top + pr.bottom) as f32) * 0.5;
+        canvas.fill_circle_aa(dot_x, dot_y, (scale(4, dpi) as f32).max(3.0), accent, 1.0);
+    }
+
+    // Target card border & fill
+    let target_card_bg = if spec.dark {
+        rgb(20, 20, 24)
+    } else {
+        rgb(255, 255, 255)
+    };
+    let crad = (scale(6, dpi) as f32).max(4.0);
+    let tr = &spec.rc_targets_card;
+    canvas.fill_round_rect_aa(
+        tr.left as f32,
+        tr.top as f32,
+        tr.right as f32,
+        tr.bottom as f32,
+        crad,
+        target_card_bg,
+        1.0,
+    );
+    canvas.stroke_round_rect_aa(
+        tr.left as f32,
+        tr.top as f32,
+        tr.right as f32,
+        tr.bottom as f32,
+        crad,
+        1.0,
+        card_border,
+        1.0,
+    );
+
+    // Command preview card (terminal-styled with left accent stripe)
+    if spec.show_commands_card {
+        let cmd_bg = if spec.dark {
+            rgb(14, 16, 20)
+        } else {
+            rgb(240, 242, 246)
+        };
+        let cr = &spec.rc_cmd_card;
+        canvas.fill_round_rect_aa(
+            cr.left as f32,
+            cr.top as f32,
+            cr.right as f32,
+            cr.bottom as f32,
+            crad,
+            cmd_bg,
+            1.0,
+        );
+        canvas.fill_round_rect_aa(
+            (cr.left + 1) as f32,
+            (cr.top + 3) as f32,
+            (cr.left + scale(4, dpi).max(3)) as f32,
+            (cr.bottom - 3) as f32,
+            1.5,
+            accent,
+            0.95,
+        );
+        canvas.stroke_round_rect_aa(
+            cr.left as f32,
+            cr.top as f32,
+            cr.right as f32,
+            cr.bottom as f32,
+            crad,
+            1.0,
+            pill_border,
+            0.85,
+        );
+    }
+
+    // Bottom footer bar
+    canvas.fill_rect_alpha(0, spec.footer_top, w, h, footer_bg, 1.0);
+    canvas.fill_rect_alpha(0, spec.footer_top, w, spec.footer_top + 1, card_border, 0.85);
+
+    // ClearType text rendering onto memory DC
+    let old_mode = SetBkMode(canvas.mem_dc, TRANSPARENT as i32);
+    let tx_left = pad + scale(46, dpi);
+    let tx_right = w - pad;
+
+    let mut rc_title = RECT {
+        left: tx_left,
+        top: scale(10, dpi),
+        right: tx_right,
+        bottom: scale(34, dpi),
+    };
+    let old_f = if !spec.font_title.is_null() {
+        SelectObject(canvas.mem_dc, spec.font_title as _)
+    } else {
+        null_mut()
+    };
+    SetTextColor(canvas.mem_dc, fg_main);
+    DrawTextW(
+        canvas.mem_dc,
+        wide(spec.header_title).as_ptr(),
+        -1,
+        &mut rc_title,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    if !spec.font_body.is_null() {
+        SelectObject(canvas.mem_dc, spec.font_body as _);
+    }
+    SetTextColor(canvas.mem_dc, fg_sub);
+    let mut rc_sub = RECT {
+        left: tx_left,
+        top: scale(32, dpi),
+        right: tx_right,
+        bottom: spec.header_bottom - scale(6, dpi),
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wide(spec.header_subtitle).as_ptr(),
+        -1,
+        &mut rc_sub,
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    if !spec.impact_text.is_empty() {
+        if !spec.font_bold.is_null() {
+            SelectObject(canvas.mem_dc, spec.font_bold as _);
+        }
+        SetTextColor(canvas.mem_dc, fg_main);
+        let mut rc_pill_txt = RECT {
+            left: spec.pill_rect.left + scale(22, dpi),
+            top: spec.pill_rect.top,
+            right: spec.pill_rect.right - scale(10, dpi),
+            bottom: spec.pill_rect.bottom,
+        };
+        DrawTextW(
+            canvas.mem_dc,
+            wide(spec.impact_text).as_ptr(),
+            -1,
+            &mut rc_pill_txt,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
+
+    let sec_fg = if spec.dark {
+        rgb(156, 162, 174)
+    } else {
+        rgb(92, 98, 110)
+    };
+    if !spec.font_micro_bold.is_null() {
+        SelectObject(canvas.mem_dc, spec.font_micro_bold as _);
+    }
+    SetTextColor(canvas.mem_dc, sec_fg);
+    let mut rc_tlabel = RECT {
+        left: pad,
+        top: spec.targets_label_y,
+        right: tx_right,
+        bottom: spec.targets_label_y + scale(16, dpi),
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wide(spec.sec_targets).as_ptr(),
+        -1,
+        &mut rc_tlabel,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    if spec.show_commands_card {
+        let mut rc_clabel = RECT {
+            left: pad,
+            top: spec.cmd_label_y,
+            right: tx_right,
+            bottom: spec.cmd_label_y + scale(16, dpi),
+        };
+        DrawTextW(
+            canvas.mem_dc,
+            wide(spec.sec_commands).as_ptr(),
+            -1,
+            &mut rc_clabel,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+
+    if !old_f.is_null() {
+        SelectObject(canvas.mem_dc, old_f);
+    }
+    SetBkMode(canvas.mem_dc, old_mode);
+    canvas.blit_to(hdc, 0, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_progress_dialog_chrome(
+    hdc: HDC,
+    client_rc: &RECT,
+    dark: bool,
+    title: &str,
+    detail: &str,
+    subtext: &str,
+    pct: Option<f32>,
+    marquee_phase: f32,
+    dpi: u32,
+    font_title: HFONT,
+    font_body: HFONT,
+) {
+    let w = (client_rc.right - client_rc.left).max(1);
+    let h = (client_rc.bottom - client_rc.top).max(1);
+    let Some(mut canvas) = Canvas::new(hdc, w, h) else {
+        return;
+    };
+
+    let (bg, track_bg, track_border, accent, fg_main, fg_sub) = if dark {
+        (
+            rgb(27, 27, 31),
+            rgb(42, 44, 52),
+            rgb(68, 70, 82),
+            rgb(245, 158, 11),
+            rgb(245, 245, 248),
+            rgb(168, 174, 186),
+        )
+    } else {
+        (
+            rgb(246, 247, 250),
+            rgb(224, 228, 236),
+            rgb(196, 202, 212),
+            rgb(217, 119, 6),
+            rgb(24, 24, 28),
+            rgb(96, 102, 114),
+        )
+    };
+
+    canvas.fill_solid(bg);
+
+    let pad = scale(18, dpi);
+    let bar_y0 = scale(74, dpi) as f32;
+    let bar_h = scale(10, dpi).max(8) as f32;
+    let bar_x0 = pad as f32;
+    let bar_x1 = (w - pad).max(pad + 60) as f32;
+    let rad = bar_h * 0.5;
+
+    canvas.fill_round_rect_aa(bar_x0, bar_y0, bar_x1, bar_y0 + bar_h, rad, track_bg, 1.0);
+    canvas.stroke_round_rect_aa(bar_x0, bar_y0, bar_x1, bar_y0 + bar_h, rad, 1.0, track_border, 1.0);
+
+    let span = (bar_x1 - bar_x0 - 2.0).max(10.0);
+    if let Some(p) = pct {
+        let fill_w = (span * p.clamp(0.0, 1.0)).max(bar_h);
+        canvas.fill_round_rect_aa(
+            bar_x0 + 1.0,
+            bar_y0 + 1.0,
+            (bar_x0 + 1.0 + fill_w).min(bar_x1 - 1.0),
+            bar_y0 + bar_h - 1.0,
+            (bar_h - 2.0) * 0.5,
+            accent,
+            1.0,
+        );
+    } else {
+        let pill_w = (span * 0.28).max(32.0);
+        let travel = span - pill_w;
+        let phase = marquee_phase.rem_euclid(1.0);
+        let t = if phase <= 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 };
+        let sx = bar_x0 + 1.0 + travel * t;
+        canvas.fill_round_rect_aa(
+            sx,
+            bar_y0 + 1.0,
+            sx + pill_w,
+            bar_y0 + bar_h - 1.0,
+            (bar_h - 2.0) * 0.5,
+            accent,
+            1.0,
+        );
+    }
+
+    let old_mode = SetBkMode(canvas.mem_dc, TRANSPARENT as i32);
+    let old_f = if !font_title.is_null() {
+        SelectObject(canvas.mem_dc, font_title as _)
+    } else {
+        null_mut()
+    };
+    SetTextColor(canvas.mem_dc, fg_main);
+    let mut rc_title = RECT {
+        left: pad,
+        top: scale(14, dpi),
+        right: w - pad,
+        bottom: scale(38, dpi),
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wide(title).as_ptr(),
+        -1,
+        &mut rc_title,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    if !font_body.is_null() {
+        SelectObject(canvas.mem_dc, font_body as _);
+    }
+    SetTextColor(canvas.mem_dc, fg_sub);
+    let mut rc_detail = RECT {
+        left: pad,
+        top: scale(42, dpi),
+        right: w - pad,
+        bottom: scale(64, dpi),
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wide(detail).as_ptr(),
+        -1,
+        &mut rc_detail,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+    );
+
+    let mut rc_sub = RECT {
+        left: pad,
+        top: scale(96, dpi),
+        right: w - pad - scale(110, dpi),
+        bottom: h - scale(14, dpi),
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wide(subtext).as_ptr(),
+        -1,
+        &mut rc_sub,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    if !old_f.is_null() {
+        SelectObject(canvas.mem_dc, old_f);
+    }
+    SetBkMode(canvas.mem_dc, old_mode);
+    canvas.blit_to(hdc, 0, 0);
 }

@@ -5,6 +5,7 @@ mod dialogs;
 mod highlight;
 mod history;
 mod i18n;
+mod perf_log;
 mod shell;
 mod shell_menu;
 mod theme;
@@ -109,9 +110,11 @@ use highlight::HighlightMatcher;
 use history::{RunHistory, RunRecord};
 use i18n::I18n;
 use shell::{
-    copy_files_to_clipboard, copy_text_to_clipboard, delete_paths_by_wsl, format_copy_paths,
-    open_folder, open_in_explorer, open_in_terminal, open_item, path_exists_exact,
-    rename_item_exact, show_properties, to_wsl_path, IconCache, WslDeleteReport,
+    copy_files_to_clipboard, copy_text_to_clipboard, delete_files_on_sta_thread_sync,
+    delete_paths_by_wsl_with_progress, format_copy_paths, open_folder, open_in_explorer,
+    open_in_terminal, open_item, path_exists_exact, rename_item_with_wsl_fallback,
+    scan_wsl_delete_impact, show_properties, to_wsl_path, DeleteImpactScan, IconCache,
+    RenameResult, WslDeleteProgress, WslDeleteReport,
 };
 use shell_menu::{
     forward_menu_message, release_shell_cache, show_explorer_context_menu, spawn_shell_warmup,
@@ -156,6 +159,7 @@ const CMD_EDIT_COPY_NAME: usize = 2103;
 const CMD_EDIT_COPY_WSL: usize = 2104;
 const CMD_EDIT_FIND: usize = 2105;
 const CMD_EDIT_RENAME: usize = 2106;
+const CMD_EDIT_DELETE_WSL: usize = 2107;
 
 const CMD_VIEW_MENU_BAR: usize = 2201;
 const CMD_VIEW_FILTER_BAR: usize = 2202;
@@ -217,6 +221,7 @@ const CMD_TOOLS_CTX_FULL: usize = 2510;
 const CMD_TOOLS_CTX_FAST: usize = 2511;
 const CMD_TOOLS_CTX_WARMUP: usize = 2512;
 const CMD_TOOLS_GLOBAL_HOTKEY: usize = 2513;
+const CMD_TOOLS_OPEN_PERF_LOG: usize = 2515;
 
 const CMD_HELP_SHORTCUTS: usize = 2601;
 const CMD_HELP_ABOUT: usize = 2602;
@@ -233,10 +238,13 @@ const CTX_DELETE: u32 = 9;
 const CTX_EXPLORER_MORE: u32 = 10;
 const CTX_RENAME: u32 = 11;
 const CTX_DELETE_WSL: u32 = 12;
+const CTX_DELETE_PERMANENT: u32 = 13;
 
 const CDIS_SELECTED: u32 = 0x0001;
 const VK_F2: u16 = 0x71;
+const WM_ACTIVATE: u32 = 0x0006;
 const WM_KILLFOCUS: u32 = 0x0008;
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
 
 const CBS_OWNERDRAWFIXED: u32 = 0x0010;
 const CBS_HASSTRINGS: u32 = 0x0200;
@@ -252,12 +260,17 @@ const TIMER_WARMUP: usize = 2;
 const TIMER_SYNC_REFRESH: usize = 3;
 const TIMER_SYNC_PROGRESS: usize = 4;
 const TIMER_SHELL_RECONCILE: usize = 5;
+const TIMER_WSL_PROGRESS: usize = 6;
 const WM_QUERY_DONE: u32 = WM_APP + 1;
 const WM_INDEX_UPDATED: u32 = WM_APP + 3;
 const WM_REBUILD_DONE: u32 = WM_APP + 4;
 const WM_EXPORT_DONE: u32 = WM_APP + 9;
 const WM_RESCAN_DONE: u32 = WM_APP + 11;
 const WM_WSL_DELETE_DONE: u32 = WM_APP + 12;
+const WM_MUTATION_DONE: u32 = WM_APP + 13;
+const WM_RENAME_DONE: u32 = WM_APP + 14;
+const WM_WSL_SCAN_READY: u32 = WM_APP + 15;
+const WM_WSL_DELETE_PROGRESS: u32 = WM_APP + 16;
 const FAST_PREVIEW_CAP: usize = 128;
 const VIRTUAL_ID_CAP: usize = 250_000;
 
@@ -327,8 +340,29 @@ struct RescanOutcome {
     result: std::io::Result<usize>,
 }
 
+struct WslScanOutcome {
+    targets: Vec<(String, bool)>,
+    scan: DeleteImpactScan,
+}
+
+struct WslDeleteProgressOutcome(WslDeleteProgress);
+
 struct WslDeleteOutcome {
     report: WslDeleteReport,
+    new_overlay: Arc<DeltaSnapshot>,
+    changed: bool,
+}
+
+struct MutationOutcome {
+    new_overlay: Arc<DeltaSnapshot>,
+    changed: bool,
+    from_delete_op: bool,
+}
+
+struct RenameOutcome {
+    new_overlay: Arc<DeltaSnapshot>,
+    new_path: Option<String>,
+    error: Option<String>,
 }
 
 struct VirtualSnapshot {
@@ -392,12 +426,29 @@ impl VirtualSnapshot {
             *slot = None;
         }
     }
+
+    fn prune_deleted_rows(&mut self) -> usize {
+        let removed = match &mut self.result.backing {
+            VirtualBacking::HitIds(ids) => {
+                let before = ids.len();
+                ids.retain(|eid| !self.overlay_snap.is_entry_id_deleted(*eid));
+                before - ids.len()
+            }
+            VirtualBacking::AllById { .. } => 0,
+        };
+        if removed > 0 {
+            self.result.total_hits = self.result.total_hits.saturating_sub(removed);
+            self.clear_cache();
+        }
+        removed
+    }
 }
 
 struct RebuildOutcome {
     kind: String,
     ok: Result<usize, String>,
     target_path: PathBuf,
+    silent: bool,
 }
 
 struct GuiState {
@@ -468,6 +519,18 @@ struct GuiState {
     status_tracking_mouse: bool,
     context_menu_open: bool,
     sync_refresh_deferred: bool,
+    window_active: bool,
+    inactive_since: Option<std::time::Instant>,
+    last_auto_compact: Option<std::time::Instant>,
+    perf: Arc<perf_log::PerfLogger>,
+    active_bg_deletes: usize,
+    wsl_progress_hwnd: HWND,
+    wsl_progress_cancel: Option<Arc<AtomicBool>>,
+    wsl_progress_started: Option<std::time::Instant>,
+    wsl_progress_detail: String,
+    wsl_progress_done: usize,
+    wsl_progress_total: usize,
+    last_sync_perf_sample: std::time::Instant,
     preserved_sel_paths: Vec<String>,
     preserved_top_index: usize,
     preserved_visible_eids: Vec<u32>,
@@ -747,6 +810,7 @@ fn post_rebuild_outcome(
     kind: &str,
     ok: Result<usize, String>,
     target_path: PathBuf,
+    silent: bool,
 ) {
     let hv = *hwnd_slot.lock().unwrap();
     if hv != 0 {
@@ -754,6 +818,7 @@ fn post_rebuild_outcome(
             kind: kind.to_string(),
             ok,
             target_path,
+            silent,
         });
         unsafe {
             PostMessageW(
@@ -778,13 +843,19 @@ fn show_modeless_notice(st: &GuiState, key: &str, title: &str, msg: &str) {
 }
 
 fn start_compact_job(st: &mut GuiState) {
+    start_compact_job_ex(st, false);
+}
+
+fn start_compact_job_ex(st: &mut GuiState, silent: bool) {
     if st.rebuild_busy.swap(true, Ordering::SeqCst) {
-        show_modeless_notice(
-            st,
-            "rebuild_busy",
-            st.i18n.t("dlg.rebuild.confirm_title"),
-            st.i18n.t("dlg.rebuild.busy"),
-        );
+        if !silent {
+            show_modeless_notice(
+                st,
+                "rebuild_busy",
+                st.i18n.t("dlg.rebuild.confirm_title"),
+                st.i18n.t("dlg.rebuild.busy"),
+            );
+        }
         return;
     }
     if let Some(live) = &st.live_sync {
@@ -798,11 +869,22 @@ fn start_compact_job(st: &mut GuiState) {
     let target_path = st.index_path.clone();
     let busy = Arc::clone(&st.rebuild_busy);
     let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    let perf = Arc::clone(&st.perf);
+    let trigger = if silent { "idle_auto" } else { "manual" };
     let kind = st.i18n.t("menu.index.compact").replace('&', "");
 
     thread::spawn(move || {
+        if silent {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let ov_snap = overlay.snapshot();
+        let d_add = ov_snap.live_added_count();
+        let d_del = ov_snap.deleted_count();
+        let wal_bytes = wal.lock().map(|w| w.file_bytes()).unwrap_or(0);
         let res = (|| -> Result<usize, String> {
-            let ov_snap = overlay.snapshot();
             let entries = {
                 let eng = engine.read().unwrap();
                 eng.export_merged_entries(Some(&*ov_snap))
@@ -811,9 +893,65 @@ fn start_compact_job(st: &mut GuiState) {
             IndexBuilder::build(entries, &tmp).map_err(|e| e.to_string())?;
             finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
         })();
+        perf.log_compact(
+            trigger,
+            d_add,
+            d_del,
+            wal_bytes,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            res.as_ref().copied().unwrap_or(0),
+            res.is_ok(),
+        );
         busy.store(false, Ordering::SeqCst);
-        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, silent);
     });
+}
+
+fn maybe_start_idle_compaction(st: &mut GuiState) {
+    if st.smoke_test || st.rebuild_busy.load(Ordering::SeqCst) {
+        return;
+    }
+    let hidden_or_min = unsafe { IsWindowVisible(st.hwnd_main) == 0 || IsIconic(st.hwnd_main) != 0 };
+    if st.window_active && !hidden_or_min {
+        st.inactive_since = None;
+        return;
+    }
+    let since = *st.inactive_since.get_or_insert_with(std::time::Instant::now);
+    let idle_secs = st.cfg.sync_throttle.idle_compact_secs.max(15) as u64;
+    if since.elapsed().as_secs() < idle_secs {
+        return;
+    }
+    if st
+        .last_auto_compact
+        .is_some_and(|t| t.elapsed().as_secs() < 600)
+    {
+        return;
+    }
+    if st.priority_gate.is_search_prioritized(10_000) {
+        return;
+    }
+    if let Some(live) = &st.live_sync {
+        let s = live.snapshot();
+        if s.phase != SyncPhase::Live || s.pending_struct > 0 || s.pending_modify > 0 || s.ops_per_sec > 20 {
+            return;
+        }
+    }
+    let ov_snap = st.overlay.snapshot();
+    let delta_ops = ov_snap.live_added_count() + ov_snap.deleted_count();
+    let wal_bytes = st.wal.lock().map(|w| w.file_bytes()).unwrap_or(0);
+    let base_total = st.engine.read().map(|e| e.total_entries()).unwrap_or(0);
+    let ratio_pct = if base_total > 0 {
+        (delta_ops * 100) / base_total
+    } else {
+        0
+    };
+    let should_compact =
+        delta_ops >= 4096 || wal_bytes >= 2 * 1024 * 1024 || (delta_ops >= 512 && ratio_pct >= 5);
+    if !should_compact {
+        return;
+    }
+    st.last_auto_compact = Some(std::time::Instant::now());
+    start_compact_job_ex(st, true);
 }
 
 fn start_scan_rebuild_job(st: &GuiState) {
@@ -862,7 +1000,7 @@ fn launch_confirmed_scan_rebuild_job(st: &mut GuiState) {
             finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
         })();
         busy.store(false, Ordering::SeqCst);
-        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, false);
     });
 }
 
@@ -999,7 +1137,7 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
             }
         })();
         busy.store(false, Ordering::SeqCst);
-        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, false);
     });
 }
 
@@ -1359,7 +1497,13 @@ fn update_status_bar(st: &mut GuiState) {
         };
         let mib = format!("{:.1}", mem.private_mib());
         let ram = st.i18n.tf("status.ram", &[("mib", &mib)]);
-        (format!("{timing}{sel_info}"), ram, mib)
+        let del_info = if st.active_bg_deletes > 0 {
+            st.i18n
+                .tf("status.deleting", &[("count", &st.active_bg_deletes.to_string())])
+        } else {
+            String::new()
+        };
+        (format!("{timing}{sel_info}{del_info}"), ram, mib)
     };
 
     let (sync_phase, sync_ops, sync_pending, ov_added, ov_deleted) = {
@@ -1591,6 +1735,7 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         AppendMenuW(m_edit, MF_STRING, CMD_FILE_TERMINAL, wide(&menu_label(t("menu.edit.open_terminal"), &sc.open_terminal)).as_ptr());
         AppendMenuW(m_edit, MF_STRING, CMD_FILE_PROPS, wide(&menu_label(t("menu.edit.properties"), &sc.properties)).as_ptr());
         AppendMenuW(m_edit, MF_STRING, CMD_EDIT_RENAME, wide(t("menu.edit.rename")).as_ptr());
+        AppendMenuW(m_edit, MF_STRING, CMD_EDIT_DELETE_WSL, wide(t("ctx.delete_wsl")).as_ptr());
         AppendMenuW(m_edit, MF_SEPARATOR, 0, null());
         AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_FILE, wide(&menu_label(t("menu.edit.copy_file"), &sc.copy_file)).as_ptr());
         AppendMenuW(m_edit, MF_STRING, CMD_EDIT_COPY_PATH, wide(&menu_label(t("menu.edit.copy_path"), &sc.copy_path)).as_ptr());
@@ -1723,6 +1868,7 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         );
         AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_EDIT_CONFIG, wide(t("menu.tools.edit_config")).as_ptr());
         AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_OPEN_CFG_DIR, wide(t("menu.tools.open_cfg_dir")).as_ptr());
+        AppendMenuW(m_tools, MF_STRING, CMD_TOOLS_OPEN_PERF_LOG, wide(t("menu.tools.open_perf_log")).as_ptr());
         AppendMenuW(menu, MF_POPUP, m_tools as usize, wide(t("menu.tools")).as_ptr());
 
         let m_help = CreatePopupMenu();
@@ -1906,17 +2052,22 @@ fn sync_menu_checks(st: &GuiState) {
     }
 }
 
-fn reconcile_paths_now(st: &mut GuiState, candidates: &[(String, bool)]) {
+fn apply_background_delete_reconcile(
+    candidates: &[(String, bool)],
+    engine: &Arc<RwLock<HybridEngine>>,
+    overlay: &Arc<SharedOverlay>,
+    wal: &Arc<Mutex<IndexWal>>,
+) -> (Arc<DeltaSnapshot>, bool) {
     let missing: Vec<(String, bool)> = candidates
         .iter()
         .filter(|(p, _)| !p.trim_matches(['\r', '\n', '\0']).is_empty() && !path_exists_exact(p))
         .cloned()
         .collect();
     if missing.is_empty() {
-        return;
+        return (overlay.snapshot(), false);
     }
     let resolved: Vec<(String, Vec<u32>)> = {
-        let eng = st.engine.read().unwrap();
+        let eng = engine.read().unwrap();
         missing
             .into_iter()
             .map(|(p, hint)| {
@@ -1926,7 +2077,7 @@ fn reconcile_paths_now(st: &mut GuiState, candidates: &[(String, bool)]) {
             .collect()
     };
     let mut wal_deletes = Vec::new();
-    st.overlay.mutate(|ov| {
+    overlay.mutate(|ov| {
         for (p, base_ids) in &resolved {
             if ov.apply_remove_prepared(p, base_ids) {
                 wal_deletes.push(p.clone());
@@ -1934,22 +2085,276 @@ fn reconcile_paths_now(st: &mut GuiState, candidates: &[(String, bool)]) {
         }
     });
     if !wal_deletes.is_empty() {
-        if let Ok(mut w) = st.wal.lock() {
+        if let Ok(mut w) = wal.lock() {
             for p in &wal_deletes {
                 let _ = w.append_delete(p);
             }
             let _ = w.flush();
         }
     }
-    st.snap.overlay_snap = st.overlay.snapshot();
-    st.snap.clear_cache();
-    trigger_live_refresh(st);
+    (overlay.snapshot(), !wal_deletes.is_empty())
+}
+
+fn apply_instant_visual_prune(
+    st: &mut GuiState,
+    new_overlay: Arc<DeltaSnapshot>,
+    changed: bool,
+) {
+    st.snap.overlay_snap = new_overlay;
+    let removed = st.snap.prune_deleted_rows();
+    if removed > 0 {
+        unsafe {
+            SendMessageW(
+                st.hwnd_list,
+                LVM_SETITEMCOUNT,
+                st.snap.result.visible_count(),
+                (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM,
+            );
+            InvalidateRect(st.hwnd_list, null(), 0);
+        }
+    }
+    if changed || removed > 0 {
+        st.snap.clear_cache();
+        trigger_live_refresh(st);
+        update_status_bar(st);
+    }
+}
+
+fn spawn_reconcile_paths(st: &GuiState, candidates: Vec<(String, bool)>) {
+    if candidates.is_empty() {
+        return;
+    }
+    let engine = Arc::clone(&st.engine);
+    let overlay = Arc::clone(&st.overlay);
+    let wal = Arc::clone(&st.wal);
+    let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    thread::spawn(move || {
+        let (new_overlay, changed) =
+            apply_background_delete_reconcile(&candidates, &engine, &overlay, &wal);
+        let hv = *hwnd_slot.lock().unwrap();
+        if hv != 0 {
+            let boxed = Box::into_raw(Box::new(MutationOutcome {
+                new_overlay,
+                changed,
+                from_delete_op: false,
+            })) as LPARAM;
+            unsafe {
+                PostMessageW(hv as HWND, WM_MUTATION_DONE, 0, boxed);
+            }
+        }
+    });
+}
+
+fn spawn_delete_and_reconcile(
+    st: &mut GuiState,
+    paths: Vec<String>,
+    candidates: Vec<(String, bool)>,
+    permanent: bool,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    st.active_bg_deletes += 1;
     update_status_bar(st);
+    let engine = Arc::clone(&st.engine);
+    let overlay = Arc::clone(&st.overlay);
+    let wal = Arc::clone(&st.wal);
+    let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    let perf = Arc::clone(&st.perf);
+    let target_cnt = paths.len();
+    thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        delete_files_on_sta_thread_sync(&paths, permanent);
+        let op_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_rec = std::time::Instant::now();
+        let (new_overlay, changed) =
+            apply_background_delete_reconcile(&candidates, &engine, &overlay, &wal);
+        let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
+        let del_cnt = candidates
+            .iter()
+            .filter(|(p, _)| !path_exists_exact(p))
+            .count();
+        perf.log_mutation(
+            if permanent {
+                "explorer_delete_perm"
+            } else {
+                "explorer_recycle"
+            },
+            target_cnt,
+            del_cnt,
+            0,
+            false,
+            op_ms,
+            rec_ms,
+        );
+        let hv = *hwnd_slot.lock().unwrap();
+        if hv != 0 {
+            let boxed = Box::into_raw(Box::new(MutationOutcome {
+                new_overlay,
+                changed,
+                from_delete_op: true,
+            })) as LPARAM;
+            unsafe {
+                PostMessageW(hv as HWND, WM_MUTATION_DONE, 0, boxed);
+            }
+        }
+    });
+}
+
+fn spawn_rename_and_sync(st: &GuiState, p: dialogs::RenameApplyPayload) {
+    let engine = Arc::clone(&st.engine);
+    let overlay = Arc::clone(&st.overlay);
+    let wal = Arc::clone(&st.wal);
+    let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    let perf = Arc::clone(&st.perf);
+    thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let outcome = match rename_item_with_wsl_fallback(&p.old_path, &p.new_name) {
+            Ok(RenameResult { new_path, used_wsl }) => {
+                let ren_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let t_rec = std::time::Instant::now();
+                let new_ext = shell::extended_win_path(&new_path);
+                let meta = std::fs::symlink_metadata(&new_ext).ok();
+                let is_dir = meta.as_ref().map_or(p.is_dir, |m| m.is_dir());
+                let size = if is_dir {
+                    None
+                } else {
+                    meta.as_ref().map(|m| m.len())
+                };
+                let mtime_sec = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+                let ((old_base_ids, _), ext_id, new_base_ids) = {
+                    let eng = engine.read().unwrap();
+                    (
+                        eng.resolve_remove_base_ids(&p.old_path, p.is_dir),
+                        if is_dir {
+                            0
+                        } else {
+                            eng.find_ext_id(&p.new_name)
+                        },
+                        eng.find_all_entry_ids_by_path(&new_path),
+                    )
+                };
+                let (mut did_del, mut did_add) = (false, false);
+                overlay.mutate(|ov| {
+                    did_del = ov.apply_remove_prepared(&p.old_path, &old_base_ids);
+                    did_add = ov.apply_upsert_prepared(
+                        &new_path,
+                        is_dir,
+                        size,
+                        mtime_sec,
+                        ext_id,
+                        &new_base_ids,
+                    );
+                });
+                if did_del || did_add {
+                    if let Ok(mut w) = wal.lock() {
+                        if did_del {
+                            let _ = w.append_delete(&p.old_path);
+                        }
+                        if did_add {
+                            let _ = w.append_upsert(&new_path, is_dir, size, mtime_sec);
+                        }
+                        let _ = w.flush();
+                    }
+                }
+                let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
+                perf.log_mutation(
+                    if used_wsl { "rename_wsl" } else { "rename_win32" },
+                    1,
+                    1,
+                    0,
+                    false,
+                    ren_ms,
+                    rec_ms,
+                );
+                RenameOutcome {
+                    new_overlay: overlay.snapshot(),
+                    new_path: Some(new_path),
+                    error: None,
+                }
+            }
+            Err(err) => {
+                perf.log_mutation(
+                    "rename_fail",
+                    1,
+                    0,
+                    1,
+                    false,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    0.0,
+                );
+                RenameOutcome {
+                    new_overlay: overlay.snapshot(),
+                    new_path: None,
+                    error: Some(err),
+                }
+            }
+        };
+        let hv = *hwnd_slot.lock().unwrap();
+        if hv != 0 {
+            let boxed = Box::into_raw(Box::new(outcome)) as LPARAM;
+            unsafe {
+                PostMessageW(hv as HWND, WM_RENAME_DONE, 0, boxed);
+            }
+        }
+    });
 }
 
 fn trigger_wsl_delete(st: &GuiState, items: Vec<(String, String, bool)>) {
     let targets: Vec<(String, bool)> = items.into_iter().map(|(_, p, d)| (p, d)).collect();
-    dialogs::open_wsl_delete_confirm(st.hwnd_main, targets, st.dark, &st.i18n);
+    if targets.is_empty() {
+        return;
+    }
+    let engine = Arc::clone(&st.engine);
+    let overlay = Arc::clone(&st.overlay);
+    let wal = Arc::clone(&st.wal);
+    let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    let perf = Arc::clone(&st.perf);
+    thread::spawn(move || {
+        let t_scan = std::time::Instant::now();
+        let scan = scan_wsl_delete_impact(&targets, 10_000);
+        if scan.all_verified_empty_safe_dirs {
+            let t0 = std::time::Instant::now();
+            let report = delete_paths_by_wsl_with_progress(&targets, false, None, |_| {});
+            let op_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t_rec = std::time::Instant::now();
+            let (new_overlay, changed) =
+                apply_background_delete_reconcile(&report.deleted, &engine, &overlay, &wal);
+            let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
+            perf.log_mutation(
+                "wsl_rmdir_silent",
+                targets.len(),
+                report.deleted.len(),
+                report.failed.len(),
+                report.cancelled,
+                op_ms + t_scan.elapsed().as_secs_f64() * 1000.0,
+                rec_ms,
+            );
+            let hv = *hwnd_slot.lock().unwrap();
+            if hv != 0 {
+                let boxed = Box::into_raw(Box::new(WslDeleteOutcome {
+                    report,
+                    new_overlay,
+                    changed,
+                })) as LPARAM;
+                unsafe {
+                    PostMessageW(hv as HWND, WM_WSL_DELETE_DONE, 0, boxed);
+                }
+            }
+        } else {
+            let hv = *hwnd_slot.lock().unwrap();
+            if hv != 0 {
+                let boxed = Box::into_raw(Box::new(WslScanOutcome { targets, scan })) as LPARAM;
+                unsafe {
+                    PostMessageW(hv as HWND, WM_WSL_SCAN_READY, 0, boxed);
+                }
+            }
+        }
+    });
 }
 
 fn trigger_f2_rename(st: &mut GuiState) {
@@ -1957,12 +2362,6 @@ fn trigger_f2_rename(st: &mut GuiState) {
     if let Some((name, full_path, is_dir)) = items.into_iter().next() {
         dialogs::open_rename_window(st.hwnd_main, &full_path, &name, is_dir, st.dark, &st.i18n);
     }
-}
-
-fn recycle_and_reconcile(st: &mut GuiState, paths: &[String], candidates: &[(String, bool)]) {
-    let permanent = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
-    shell::delete_files(st.hwnd_main, paths, permanent);
-    reconcile_paths_now(st, candidates);
 }
 
 fn show_list_context_menu(st: &mut GuiState) {
@@ -2007,7 +2406,7 @@ fn show_list_context_menu(st: &mut GuiState) {
         ShellMenuOutcome::ShellInvoked => {
             // Dual-path reconciliation for deletes/renames executed via native Explorer verbs
             st.pending_shell_reconcile_paths = candidates.clone();
-            reconcile_paths_now(st, &candidates);
+            spawn_reconcile_paths(st, candidates);
             unsafe {
                 SetTimer(st.hwnd_main, TIMER_SHELL_RECONCILE, 250, None);
             }
@@ -2079,6 +2478,7 @@ fn show_quick_context_menu(
         AppendMenuW(menu, MF_STRING, CTX_RENAME as usize, wide(t("ctx.rename")).as_ptr());
         AppendMenuW(menu, MF_STRING, CTX_PROPS as usize, wide(&menu_label(t("ctx.properties"), &sc.properties)).as_ptr());
         AppendMenuW(menu, MF_STRING, CTX_DELETE as usize, wide(&menu_label(t("ctx.delete"), "Del")).as_ptr());
+        AppendMenuW(menu, MF_STRING, CTX_DELETE_PERMANENT as usize, wide(&menu_label(t("ctx.delete_permanent"), "Shift+Del")).as_ptr());
         AppendMenuW(menu, MF_STRING, CTX_DELETE_WSL as usize, wide(t("ctx.delete_wsl")).as_ptr());
         if include_explorer_more {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -2143,9 +2543,15 @@ fn show_quick_context_menu(
                 }
             }
             CTX_DELETE => {
+                let permanent = GetKeyState(VK_SHIFT as i32) < 0;
                 let candidates: Vec<(String, bool)> =
                     items.iter().map(|(_, p, d)| (p.clone(), *d)).collect();
-                recycle_and_reconcile(st, paths, &candidates);
+                spawn_delete_and_reconcile(st, paths.to_vec(), candidates, permanent);
+            }
+            CTX_DELETE_PERMANENT => {
+                let candidates: Vec<(String, bool)> =
+                    items.iter().map(|(_, p, d)| (p.clone(), *d)).collect();
+                spawn_delete_and_reconcile(st, paths.to_vec(), candidates, true);
             }
             CTX_DELETE_WSL => {
                 trigger_wsl_delete(st, items.to_vec());
@@ -2730,6 +3136,12 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         }
         CMD_EDIT_FIND => focus_search_select_all(st),
         CMD_EDIT_RENAME => trigger_f2_rename(st),
+        CMD_EDIT_DELETE_WSL => {
+            let items = action_targets(st, false);
+            if !items.is_empty() {
+                trigger_wsl_delete(st, items);
+            }
+        }
         CMD_VIEW_MENU_BAR => {
             st.cfg.show_menu_bar = !st.cfg.show_menu_bar;
             unsafe {
@@ -3089,6 +3501,9 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             open_item(st.hwnd_main, &ini.to_string_lossy());
         }
         CMD_TOOLS_OPEN_CFG_DIR => open_folder(st.hwnd_main, &AppConfig::config_dir()),
+        CMD_TOOLS_OPEN_PERF_LOG => {
+            open_item(st.hwnd_main, &st.perf.log_path().to_string_lossy());
+        }
         CMD_HELP_SHORTCUTS => {
             dialogs::show_shortcuts_window(st.hwnd_main, &st.cfg, st.dark, &st.i18n);
         }
@@ -3227,9 +3642,18 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
             return true;
         }
     }
-    // 4. Plain navigation & Two-step Enter & F2 Rename
+    // 4. Plain navigation & Two-step Enter & F2 Rename & Delete/Shift+Delete
     if !ctrl && !alt && !shift && vk == VK_F2 {
         trigger_f2_rename(st);
+        return true;
+    }
+    if !ctrl && !alt && vk == VK_DELETE && GetFocus() != st.hwnd_edit {
+        let items = action_targets(st, false);
+        if !items.is_empty() {
+            let paths: Vec<String> = items.iter().map(|(_, p, _)| p.clone()).collect();
+            let cands: Vec<(String, bool)> = items.iter().map(|(_, p, d)| (p.clone(), *d)).collect();
+            spawn_delete_and_reconcile(st, paths, cands, shift);
+        }
         return true;
     }
     if !ctrl && !alt {
@@ -3612,6 +4036,23 @@ unsafe extern "system" fn wnd_proc(
             }
             res
         }
+        WM_ACTIVATE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let active = (wparam & 0xFFFF) != 0;
+                st.window_active = active;
+                if active {
+                    st.inactive_since = None;
+                    if st.sync_refresh_deferred {
+                        st.sync_refresh_deferred = false;
+                        trigger_live_refresh(st);
+                    }
+                } else {
+                    st.inactive_since.get_or_insert_with(std::time::Instant::now);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CREATE => {
             let cs = &*(lparam as *const CREATESTRUCTW);
             let st_ptr = cs.lpCreateParams as *mut GuiState;
@@ -3957,12 +4398,25 @@ unsafe extern "system" fn wnd_proc(
                 let id = wparam & 0xFFFF;
                 let code = ((wparam >> 16) & 0xFFFF) as u32;
                 if id == ID_EDIT && code == EN_CHANGE {
+                    let t_en = std::time::Instant::now();
                     st.priority_gate.note_user_input();
                     st.req_gen.fetch_add(1, Ordering::SeqCst);
                     st.manual_selection = false;
                     st.debounce_pending = true;
                     st.pending_select_on_done = false;
-                    SetTimer(hwnd, TIMER_DEBOUNCE, 30, None);
+                    let q_len = GetWindowTextLengthW(st.hwnd_edit);
+                    let debounce_ms = if q_len == 0 {
+                        20
+                    } else if q_len == 1 && st.snap.total_items >= 1_000_000 {
+                        80
+                    } else {
+                        50
+                    };
+                    SetTimer(hwnd, TIMER_DEBOUNCE, debounce_ms, None);
+                    let ms = t_en.elapsed().as_secs_f64() * 1000.0;
+                    if ms >= 20.0 {
+                        st.perf.log_ui_slow("en_change", ms);
+                    }
                 } else if id == ID_FILTER && code == CBN_SELCHANGE {
                     let sel = SendMessageW(st.hwnd_filter, CB_GETCURSEL, 0, 0).max(0) as usize;
                     set_filter_index(st, sel);
@@ -3996,12 +4450,68 @@ unsafe extern "system" fn wnd_proc(
                         trigger_live_refresh(st);
                         update_status_bar(st);
                     }
-                } else if wparam == TIMER_SYNC_PROGRESS && IsWindowVisible(hwnd) != 0 {
-                    update_status_bar(st);
+                } else if wparam == TIMER_SYNC_PROGRESS {
+                    if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                        update_status_bar(st);
+                    }
+                    maybe_start_idle_compaction(st);
+                    if st.last_sync_perf_sample.elapsed().as_secs() >= 60 {
+                        st.last_sync_perf_sample = std::time::Instant::now();
+                        if let Some(live) = &st.live_sync {
+                            let s = live.snapshot();
+                            let ov_snap = st.overlay.snapshot();
+                            let wal_bytes = st.wal.lock().map(|w| w.file_bytes()).unwrap_or(0);
+                            let priv_mib = ProcessMem::current().private_mib();
+                            st.perf.log_sync_sample(
+                                st.i18n.t(sync_phase_label_key(s.phase)),
+                                s.ops_per_sec,
+                                s.coalesced_saved,
+                                s.overflow_count,
+                                ov_snap.live_added_count(),
+                                ov_snap.deleted_count(),
+                                wal_bytes,
+                                priv_mib,
+                            );
+                        }
+                    }
                 } else if wparam == TIMER_SHELL_RECONCILE {
                     KillTimer(hwnd, TIMER_SHELL_RECONCILE);
                     let candidates = std::mem::take(&mut st.pending_shell_reconcile_paths);
-                    reconcile_paths_now(st, &candidates);
+                    spawn_reconcile_paths(st, candidates);
+                } else if wparam == TIMER_WSL_PROGRESS {
+                    KillTimer(hwnd, TIMER_WSL_PROGRESS);
+                    if let Some(ref cancel) = st.wsl_progress_cancel {
+                        if st.wsl_progress_hwnd.is_null() {
+                            let detail = if st.wsl_progress_detail.is_empty() {
+                                st.i18n.t("dlg.progress.title").to_string()
+                            } else {
+                                st.i18n.tf(
+                                    "dlg.progress.item",
+                                    &[
+                                        ("done", &(st.wsl_progress_done + 1).to_string()),
+                                        ("total", &st.wsl_progress_total.max(1).to_string()),
+                                        ("path", &st.wsl_progress_detail),
+                                    ],
+                                )
+                            };
+                            st.wsl_progress_hwnd = dialogs::open_progress_window(
+                                st.hwnd_main,
+                                st.i18n.t("dlg.progress.title"),
+                                &detail,
+                                "",
+                                Arc::clone(cancel),
+                                st.dark,
+                                st.i18n.t("dlg.wsl_delete.btn_cancel"),
+                                st.i18n.t("dlg.progress.cancelling"),
+                            );
+                            let pct = if st.wsl_progress_total > 1 {
+                                Some(st.wsl_progress_done as f32 / st.wsl_progress_total as f32)
+                            } else {
+                                None
+                            };
+                            dialogs::update_progress_window(st.wsl_progress_hwnd, &detail, "", pct);
+                        }
+                    }
                 }
             }
             0
@@ -4047,7 +4557,7 @@ unsafe extern "system" fn wnd_proc(
                     rebuild_and_apply_menu(st);
                     trigger_live_refresh(st);
                     update_status_bar(st);
-                    if !st.smoke_test {
+                    if !st.smoke_test && !outcome.silent {
                         match outcome.ok {
                             Ok(entries) => {
                                 let msg = st.i18n.tf(
@@ -4139,6 +4649,22 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_WSL_SCAN_READY => {
+            if lparam != 0 {
+                let out = Box::from_raw(lparam as *mut WslScanOutcome);
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    dialogs::open_wsl_delete_confirm(
+                        st.hwnd_main,
+                        out.targets,
+                        &out.scan,
+                        st.dark,
+                        &st.i18n,
+                    );
+                }
+            }
+            0
+        }
         dialogs::WM_CONFIRM_WSL_DELETE => {
             let pending = if lparam != 0 {
                 Some(*Box::from_raw(lparam as *mut dialogs::PendingWslDelete))
@@ -4147,15 +4673,113 @@ unsafe extern "system" fn wnd_proc(
             };
             if wparam != 0 && !ptr.is_null() {
                 if let Some(p) = pending {
-                    let st = &*ptr;
+                    let st = &mut *ptr;
                     let targets = p.targets;
+                    let allow_recursive = p.allow_recursive;
+                    let total = targets.len();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    st.wsl_progress_cancel = Some(Arc::clone(&cancel));
+                    st.wsl_progress_started = Some(std::time::Instant::now());
+                    st.wsl_progress_done = 0;
+                    st.wsl_progress_total = total;
+                    st.wsl_progress_detail =
+                        targets.first().map(|(s, _)| s.clone()).unwrap_or_default();
+
+                    if allow_recursive || total > 2 {
+                        let detail = st.i18n.tf(
+                            "dlg.progress.item",
+                            &[
+                                ("done", "1"),
+                                ("total", &total.max(1).to_string()),
+                                ("path", &st.wsl_progress_detail),
+                            ],
+                        );
+                        st.wsl_progress_hwnd = dialogs::open_progress_window(
+                            st.hwnd_main,
+                            st.i18n.t("dlg.progress.title"),
+                            &detail,
+                            "",
+                            Arc::clone(&cancel),
+                            st.dark,
+                            st.i18n.t("dlg.wsl_delete.btn_cancel"),
+                            st.i18n.t("dlg.progress.cancelling"),
+                        );
+                        if total > 1 {
+                            dialogs::update_progress_window(
+                                st.wsl_progress_hwnd,
+                                &detail,
+                                "",
+                                Some(0.0),
+                            );
+                        }
+                    } else {
+                        SetTimer(hwnd, TIMER_WSL_PROGRESS, 250, None);
+                    }
+
+                    let engine = Arc::clone(&st.engine);
+                    let overlay = Arc::clone(&st.overlay);
+                    let wal = Arc::clone(&st.wal);
                     let hwnd_slot = Arc::clone(&st.hwnd_slot);
+                    let perf = Arc::clone(&st.perf);
                     thread::spawn(move || {
-                        let report = delete_paths_by_wsl(&targets);
+                        let t0 = std::time::Instant::now();
+                        let target_cnt = targets.len();
+                        let hwnd_slot_prog = Arc::clone(&hwnd_slot);
+                        let report = delete_paths_by_wsl_with_progress(
+                            &targets,
+                            allow_recursive,
+                            Some(&cancel),
+                            move |prog| {
+                                let hv = *hwnd_slot_prog.lock().unwrap();
+                                if hv != 0 {
+                                    let boxed =
+                                        Box::into_raw(Box::new(WslDeleteProgressOutcome(prog)))
+                                            as LPARAM;
+                                    unsafe {
+                                        if PostMessageW(
+                                            hv as HWND,
+                                            WM_WSL_DELETE_PROGRESS,
+                                            0,
+                                            boxed,
+                                        ) == 0
+                                        {
+                                            let _ = Box::from_raw(
+                                                boxed as *mut WslDeleteProgressOutcome,
+                                            );
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        let op_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let t_rec = std::time::Instant::now();
+                        let (new_overlay, changed) = apply_background_delete_reconcile(
+                            &report.deleted,
+                            &engine,
+                            &overlay,
+                            &wal,
+                        );
+                        let rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
+                        perf.log_mutation(
+                            if allow_recursive {
+                                "wsl_rm_rf"
+                            } else {
+                                "wsl_delete_safe"
+                            },
+                            target_cnt,
+                            report.deleted.len(),
+                            report.failed.len(),
+                            report.cancelled,
+                            op_ms,
+                            rec_ms,
+                        );
                         let hv = *hwnd_slot.lock().unwrap();
                         if hv != 0 {
-                            let boxed =
-                                Box::into_raw(Box::new(WslDeleteOutcome { report })) as LPARAM;
+                            let boxed = Box::into_raw(Box::new(WslDeleteOutcome {
+                                report,
+                                new_overlay,
+                                changed,
+                            })) as LPARAM;
                             unsafe {
                                 PostMessageW(hv as HWND, WM_WSL_DELETE_DONE, 0, boxed);
                             }
@@ -4165,14 +4789,53 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_WSL_DELETE_PROGRESS => {
+            if lparam != 0 {
+                let prog = Box::from_raw(lparam as *mut WslDeleteProgressOutcome).0;
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.wsl_progress_done = prog.done;
+                    st.wsl_progress_total = prog.total;
+                    if !prog.current_path.is_empty() {
+                        st.wsl_progress_detail = prog.current_path;
+                    }
+                    if !st.wsl_progress_hwnd.is_null() {
+                        let shown_done = (prog.done + 1).min(prog.total.max(1));
+                        let detail = if st.wsl_progress_detail.is_empty() {
+                            st.i18n.t("dlg.progress.title").to_string()
+                        } else {
+                            st.i18n.tf(
+                                "dlg.progress.item",
+                                &[
+                                    ("done", &shown_done.to_string()),
+                                    ("total", &prog.total.max(1).to_string()),
+                                    ("path", &st.wsl_progress_detail),
+                                ],
+                            )
+                        };
+                        let pct = if prog.total > 1 {
+                            Some(prog.done as f32 / prog.total as f32)
+                        } else {
+                            None
+                        };
+                        dialogs::update_progress_window(st.wsl_progress_hwnd, &detail, "", pct);
+                    }
+                }
+            }
+            0
+        }
         WM_WSL_DELETE_DONE => {
             if lparam != 0 {
                 let outcome = Box::from_raw(lparam as *mut WslDeleteOutcome);
                 if !ptr.is_null() {
                     let st = &mut *ptr;
-                    if !outcome.report.deleted.is_empty() {
-                        reconcile_paths_now(st, &outcome.report.deleted);
-                    }
+                    let _ = KillTimer(hwnd, TIMER_WSL_PROGRESS);
+                    dialogs::close_progress_window(st.wsl_progress_hwnd);
+                    st.wsl_progress_hwnd = null_mut();
+                    st.wsl_progress_cancel = None;
+                    st.wsl_progress_started = None;
+                    st.wsl_progress_detail.clear();
+                    apply_instant_visual_prune(st, outcome.new_overlay, outcome.changed);
                     if !outcome.report.failed.is_empty() {
                         let errors = outcome
                             .report
@@ -4181,13 +4844,17 @@ unsafe extern "system" fn wnd_proc(
                             .map(|(p, e)| format!("{p}\n  -> {e}"))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        let msg = st.i18n.tf(
+                        let mut msg = st.i18n.tf(
                             "dlg.wsl_delete.fail_msg",
                             &[
                                 ("count", &outcome.report.failed.len().to_string()),
                                 ("errors", &errors),
                             ],
                         );
+                        if outcome.report.has_non_empty_dir_error {
+                            msg.push_str("\n\n");
+                            msg.push_str(st.i18n.t("dlg.wsl_delete.non_empty_hint"));
+                        }
                         show_modeless_notice(
                             st,
                             "wsl_delete_err",
@@ -4207,68 +4874,57 @@ unsafe extern "system" fn wnd_proc(
             };
             if wparam != 0 && !ptr.is_null() {
                 if let Some(p) = payload {
+                    let st = &*ptr;
+                    spawn_rename_and_sync(st, p);
+                }
+            }
+            0
+        }
+        WM_MUTATION_DONE => {
+            if lparam != 0 {
+                let outcome = Box::from_raw(lparam as *mut MutationOutcome);
+                if !ptr.is_null() {
                     let st = &mut *ptr;
-                    match rename_item_exact(&p.old_path, &p.new_name) {
-                        Ok(new_path) => {
-                            let new_ext = shell::extended_win_path(&new_path);
-                            let meta = std::fs::symlink_metadata(&new_ext).ok();
-                            let is_dir = meta.as_ref().map_or(p.is_dir, |m| m.is_dir());
-                            let size = if is_dir {
-                                None
-                            } else {
-                                meta.as_ref().map(|m| m.len())
-                            };
-                            let mtime_sec = meta
-                                .as_ref()
-                                .and_then(|m| m.modified().ok())
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
-                            let ((old_base_ids, _), ext_id, new_base_ids) = {
-                                let eng = st.engine.read().unwrap();
-                                (
-                                    eng.resolve_remove_base_ids(&p.old_path, p.is_dir),
-                                    if is_dir { 0 } else { eng.find_ext_id(&p.new_name) },
-                                    eng.find_all_entry_ids_by_path(&new_path),
-                                )
-                            };
-                            let (mut did_del, mut did_add) = (false, false);
-                            st.overlay.mutate(|ov| {
-                                did_del = ov.apply_remove_prepared(&p.old_path, &old_base_ids);
-                                did_add = ov.apply_upsert_prepared(
-                                    &new_path,
-                                    is_dir,
-                                    size,
-                                    mtime_sec,
-                                    ext_id,
-                                    &new_base_ids,
-                                );
-                            });
-                            if did_del || did_add {
-                                if let Ok(mut w) = st.wal.lock() {
-                                    if did_del {
-                                        let _ = w.append_delete(&p.old_path);
-                                    }
-                                    if did_add {
-                                        let _ = w.append_upsert(&new_path, is_dir, size, mtime_sec);
-                                    }
-                                    let _ = w.flush();
-                                }
-                            }
-                            st.snap.overlay_snap = st.overlay.snapshot();
-                            st.snap.clear_cache();
-                            st.preserved_sel_paths = vec![new_path];
-                            trigger_live_refresh(st);
-                            update_status_bar(st);
-                        }
-                        Err(err) => {
-                            let msg = st.i18n.tf("dlg.rename.fail_msg", &[("err", &err)]);
-                            show_modeless_notice(
-                                st,
-                                "rename_err",
-                                st.i18n.t("dlg.rename.title"),
-                                &msg,
+                    if outcome.from_delete_op {
+                        st.active_bg_deletes = st.active_bg_deletes.saturating_sub(1);
+                    }
+                    apply_instant_visual_prune(st, outcome.new_overlay, outcome.changed);
+                    if outcome.from_delete_op {
+                        update_status_bar(st);
+                    }
+                }
+            }
+            0
+        }
+        WM_RENAME_DONE => {
+            if lparam != 0 {
+                let outcome = Box::from_raw(lparam as *mut RenameOutcome);
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if let Some(new_path) = outcome.new_path {
+                        st.snap.overlay_snap = outcome.new_overlay;
+                        let removed = st.snap.prune_deleted_rows();
+                        if removed > 0 {
+                            SendMessageW(
+                                st.hwnd_list,
+                                LVM_SETITEMCOUNT,
+                                st.snap.result.visible_count(),
+                                (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM,
                             );
+                            InvalidateRect(st.hwnd_list, null(), 0);
                         }
+                        st.snap.clear_cache();
+                        st.preserved_sel_paths = vec![new_path];
+                        trigger_live_refresh(st);
+                        update_status_bar(st);
+                    } else if let Some(err) = outcome.error {
+                        let msg = st.i18n.tf("dlg.rename.fail_msg", &[("err", &err)]);
+                        show_modeless_notice(
+                            st,
+                            "rename_err",
+                            st.i18n.t("dlg.rename.title"),
+                            &msg,
+                        );
                     }
                 }
             }
@@ -4605,12 +5261,13 @@ unsafe extern "system" fn wnd_proc(
                         LVN_KEYDOWN => {
                             let kd = &*(lparam as *const NMLVKEYDOWN);
                             if kd.wVKey == VK_DELETE {
+                                let permanent = GetKeyState(VK_SHIFT as i32) < 0;
                                 let items = action_targets(st, false);
                                 let paths: Vec<String> =
                                     items.iter().map(|(_, p, _)| p.clone()).collect();
                                 let cands: Vec<(String, bool)> =
                                     items.iter().map(|(_, p, d)| (p.clone(), *d)).collect();
-                                recycle_and_reconcile(st, &paths, &cands);
+                                spawn_delete_and_reconcile(st, paths, cands, permanent);
                             } else if kd.wVKey == VK_F2 {
                                 trigger_f2_rename(st);
                             } else if kd.wVKey == VK_TAB {
@@ -4624,6 +5281,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_QUERY_DONE => {
+            let t_qd = std::time::Instant::now();
             let payload = if lparam != 0 {
                 Some(Box::from_raw(lparam as *mut QueryResultPayload))
             } else {
@@ -4793,6 +5451,28 @@ unsafe extern "system" fn wnd_proc(
                     } else {
                         update_status_bar(st);
                     }
+                    if !st.smoke_test && !is_refining {
+                        let mem = ProcessMem::current();
+                        st.perf.log_query(
+                            st.active_opts.query.chars().count(),
+                            st.active_opts.query.trim().is_empty(),
+                            stage == STAGE_LIVE_UPDATE,
+                            &format!("{:?}", st.sort),
+                            st.pinyin,
+                            st.snap.first_paint_ms,
+                            st.snap.result.elapsed_ms,
+                            st.snap.result.total_hits,
+                            show_n,
+                            st.snap.result.blocks_scanned,
+                            st.snap.result.blocks_total,
+                            st.snap.result.ssd_bytes_read,
+                            mem.private_mib(),
+                        );
+                        let ui_ms = t_qd.elapsed().as_secs_f64() * 1000.0;
+                        if ui_ms >= 20.0 {
+                            st.perf.log_ui_slow("query_done", ui_ms);
+                        }
+                    }
                     if st.smoke_test && !is_refining {
                         let mem = ProcessMem::current();
                         let eng = st.engine.read().unwrap();
@@ -4843,6 +5523,7 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_SYNC_REFRESH);
                 let _ = KillTimer(hwnd, TIMER_SYNC_PROGRESS);
                 let _ = KillTimer(hwnd, TIMER_SHELL_RECONCILE);
+                let _ = KillTimer(hwnd, TIMER_WSL_PROGRESS);
                 st.live_sync = None;
                 st.tray = None;
                 if !st.status_icon.is_null() {
@@ -5105,6 +5786,8 @@ fn main() {
         }
     };
 
+    let t_boot = std::time::Instant::now();
+    let t_open = std::time::Instant::now();
     let (engine, recovered_from_bak) =
         HybridEngine::open_with_fallback(&index_path, mode).unwrap_or_else(|e| {
             if smoke_test {
@@ -5123,14 +5806,17 @@ fn main() {
             }
             process::exit(1);
         });
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
     let has_bak = index_path.with_extension("lthg.bak").is_file();
     if !smoke_test {
         cfg.push_recent_index(&index_path);
         cfg.save();
     }
-    let mut overlay = DeltaOverlay::new(engine.total_entries());
+    let total_entries = engine.total_entries();
+    let mut overlay = DeltaOverlay::new(total_entries);
     let wal_path = IndexWal::default_wal_path_for(&index_path);
     let init_filter = CompiledExclude::from_config(&cfg.exclude);
+    let t_wal = std::time::Instant::now();
     let (wal, _) = IndexWal::open_and_replay(&wal_path, &engine, &mut overlay, &init_filter)
         .or_else(|_| {
             let fb = std::env::temp_dir().join("lighthing_fallback.wal");
@@ -5140,6 +5826,12 @@ fn main() {
             eprintln!("WAL init failed: {e}");
             process::exit(1);
         });
+    let wal_replay_ms = t_wal.elapsed().as_secs_f64() * 1000.0;
+    let init_wal_bytes = wal.file_bytes();
+    let perf = Arc::new(perf_log::PerfLogger::new(
+        perf_log::PerfLogger::default_path(),
+        !smoke_test,
+    ));
 
     let shared_engine = Arc::new(RwLock::new(engine));
     let shared_overlay = Arc::new(SharedOverlay::new(overlay));
@@ -5463,6 +6155,18 @@ fn main() {
         status_tracking_mouse: false,
         context_menu_open: false,
         sync_refresh_deferred: false,
+        window_active: true,
+        inactive_since: None,
+        last_auto_compact: None,
+        perf: Arc::clone(&perf),
+        active_bg_deletes: 0,
+        wsl_progress_hwnd: null_mut(),
+        wsl_progress_cancel: None,
+        wsl_progress_started: None,
+        wsl_progress_detail: String::new(),
+        wsl_progress_done: 0,
+        wsl_progress_total: 0,
+        last_sync_perf_sample: std::time::Instant::now(),
         preserved_sel_paths: Vec::new(),
         preserved_top_index: 0,
         preserved_visible_eids: Vec::new(),
@@ -5543,6 +6247,15 @@ fn main() {
         if !smoke_test {
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
+            perf.log_startup(
+                state.snap.mode_label,
+                total_entries,
+                open_ms,
+                init_wal_bytes,
+                wal_replay_ms,
+                t_boot.elapsed().as_secs_f64() * 1000.0,
+                ProcessMem::current().private_mib(),
+            );
         }
         trigger_query(&mut state);
 

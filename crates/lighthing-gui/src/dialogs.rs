@@ -1,52 +1,59 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::Instant;
 
 use lighthing_core::{DeltaSnapshot, HybridEngine, ProcessMem};
 use lighthing_ntfs::{SyncPhase, SyncSnapshot};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, DrawTextW, FillRect, InvalidateRect, RestoreDC, SaveDC,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+    RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    HDF_CENTER, HDF_RIGHT, HDI_FORMAT, HDI_TEXT, HDITEMW, HDM_GETITEMW, LVCF_FMT, LVCF_TEXT,
-    LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NMCUSTOMDRAW, NMHDR,
-    NMLVCUSTOMDRAW, WC_LISTVIEWW,
+    DRAWITEMSTRUCT, HDF_CENTER, HDF_RIGHT, HDI_FORMAT, HDI_TEXT, HDITEMW, HDM_GETITEMW, LVCF_FMT,
+    LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVITEMW,
+    LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMTEXTW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
+    NMCUSTOMDRAW, NMHDR, NMLVCUSTOMDRAW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
-    VK_SHIFT,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClientRect,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
-    IsWindow, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_CENTER, ES_MULTILINE, ES_READONLY, GA_ROOT,
-    GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW, MSG, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_NOTIFY,
-    WM_SETFONT, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW, WNDPROC, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
-    WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    IsWindow, KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_CENTER, ES_MULTILINE, ES_READONLY, GA_ROOT, GWLP_USERDATA,
+    GWLP_WNDPROC, IDC_ARROW, MSG, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_MOUSEMOVE,
+    WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::config::{AppConfig, HighlightStyle, KeyChord};
 use crate::history::{RunHistory, RunRecord};
 use crate::i18n::I18n;
-use crate::shell::{open_in_explorer, open_item};
+use crate::shell::{build_wsl_delete_command_preview, open_in_explorer, open_item, DeleteImpactScan};
 use crate::theme::{
-    apply_control_theme, apply_listview_theme, apply_window_dark_mode, create_ui_font,
-    create_ui_font_bold, load_app_icon, scale, wide, window_dpi, ThemePalette,
+    apply_control_theme, apply_listview_theme, apply_window_dark_mode, create_dialog_title_font,
+    create_micro_font_bold, create_mono_font, create_ui_font, create_ui_font_bold, load_app_icon,
+    rgb, scale, wide, window_dpi, ThemePalette,
+};
+use crate::ui_draw::{
+    draw_confirm_dialog_chrome, draw_progress_dialog_chrome, draw_styled_button, ConfirmChromeSpec,
+    StyledButtonKind,
 };
 
 pub const WM_RUN_HISTORY_CHANGED: u32 = WM_APP + 5;
@@ -57,6 +64,7 @@ pub const WM_RENAME_APPLY: u32 = WM_APP + 10;
 
 pub struct PendingWslDelete {
     pub targets: Vec<(String, bool)>,
+    pub allow_recursive: bool,
 }
 
 pub struct RenameApplyPayload {
@@ -65,6 +73,7 @@ pub struct RenameApplyPayload {
     pub is_dir: bool,
 }
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORBTN: u32 = 0x0135;
@@ -124,13 +133,21 @@ const ID_HK_CANCEL: usize = 309;
 
 const ID_CONF_YES: usize = 401;
 const ID_CONF_NO: usize = 402;
+const ID_CONF_RECURSIVE: usize = 403;
+const ID_CONF_TARGETS_EDIT: usize = 404;
+const ID_CONF_CMD_EDIT: usize = 405;
 
 const ID_REN_EDIT: usize = 501;
 const ID_REN_OK: usize = 502;
 const ID_REN_CANCEL: usize = 503;
 
+const ID_PROG_CANCEL: usize = 601;
+const TIMER_PROG_ANIM: usize = 1;
+const WM_PROG_UPDATE: u32 = WM_APP + 61;
+
 static REG_INFO_CLS: Once = Once::new();
 static REG_CONFIRM_CLS: Once = Once::new();
+static REG_PROGRESS_CLS: Once = Once::new();
 static REG_HISTORY_CLS: Once = Once::new();
 static REG_HOTKEY_CLS: Once = Once::new();
 static REG_RENAME_CLS: Once = Once::new();
@@ -138,6 +155,7 @@ static REG_RENAME_CLS: Once = Once::new();
 static ORIG_HK_EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ORIG_HIST_LIST_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ORIG_REN_EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static ORIG_HOVER_BTN_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 static OPEN_DIALOGS: Mutex<Option<HashMap<String, isize>>> = Mutex::new(None);
 static HOTKEY_CAPTURE_EDITS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -621,21 +639,88 @@ pub fn show_about_window(parent: HWND, dark: bool, i18n: &I18n) {
 }
 
 // =========================================================================
-// 2. Modeless Confirmation Window (Scan Rebuild, Delete by WSL)
+// 2. Modeless Warning Confirmation & Progress Windows
 // =========================================================================
+
+unsafe extern "system" fn hover_btn_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MOUSEMOVE {
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut tme);
+            InvalidateRect(hwnd, null(), 0);
+        }
+    } else if msg == WM_MOUSELEAVE {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        InvalidateRect(hwnd, null(), 0);
+    }
+    let orig = ORIG_HOVER_BTN_PROC.load(Ordering::Relaxed);
+    if orig != 0 {
+        let f: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(f, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe fn attach_hover_btn_subclass(hwnd: HWND) {
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hover_btn_subclass_proc as *const () as isize);
+    let _ = ORIG_HOVER_BTN_PROC.compare_exchange(0, prev, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+#[derive(Clone)]
+struct WslUiStrings {
+    hdr_safe: String,
+    hdr_danger: String,
+    sub_safe: String,
+    sub_danger: String,
+    btn_delete: String,
+    btn_delete_rec: String,
+}
 
 struct ConfirmWndState {
     hwnd: HWND,
     owner: HWND,
-    hwnd_edit: HWND,
+    hwnd_targets_edit: HWND,
+    hwnd_cmd_edit: HWND,
+    hwnd_recursive: HWND,
     hwnd_yes: HWND,
     hwnd_no: HWND,
     font: HFONT,
+    font_bold: HFONT,
+    font_title: HFONT,
+    font_mono: HFONT,
+    font_micro_bold: HFONT,
     pal: ThemePalette,
     brush_bg: HBRUSH,
-    body_text: String,
+    brush_card: HBRUSH,
+    brush_cmd: HBRUSH,
+    header_title: String,
+    header_subtitle: String,
+    impact_text: String,
+    sec_targets: String,
+    sec_commands: String,
+    targets_text: String,
+    cmd_text: String,
+    show_commands_card: bool,
+    is_danger: bool,
+    has_root_files: bool,
+    wsl_strings: Option<WslUiStrings>,
+    recursive_label: Option<String>,
     yes_label: String,
     no_label: String,
+    disable_yes_initial: bool,
     confirm_msg: u32,
     payload_raw: isize,
     payload_drop: Option<unsafe fn(isize)>,
@@ -648,33 +733,245 @@ unsafe fn drop_pending_wsl_delete(raw: isize) {
     }
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1048576.0)
+    } else {
+        format!("{:.2} GB", bytes as f64 / 1073741824.0)
+    }
+}
+
+fn format_wsl_sections(targets: &[(String, bool)], allow_recursive: bool) -> (String, String, bool, bool) {
+    let has_dirs = targets.iter().any(|(_, d)| *d);
+    let mut path_lines = Vec::new();
+    let mut cmd_lines = Vec::new();
+    let mut any_safe = false;
+
+    for (i, (p, is_dir)) in targets.iter().enumerate() {
+        let kind = if *is_dir { "[DIR]" } else { "[FILE]" };
+        if i < 6 {
+            path_lines.push(format!("{kind} «{p}»"));
+        }
+        match build_wsl_delete_command_preview(p, *is_dir, allow_recursive) {
+            Ok(cmd) => {
+                any_safe = true;
+                if i < 6 {
+                    cmd_lines.push(format!("$ {cmd}"));
+                }
+            }
+            Err(err) => {
+                if i < 6 {
+                    cmd_lines.push(format!("[BLOCKED] «{p}» ({err})"));
+                }
+            }
+        }
+    }
+    if targets.len() > 6 {
+        let more = targets.len() - 6;
+        path_lines.push(format!("... (+{more} more paths)"));
+        cmd_lines.push(format!("... (+{more} more commands)"));
+    }
+    (path_lines.join("\n"), cmd_lines.join("\n"), any_safe, has_dirs)
+}
+
+struct ConfirmLayout {
+    header_bottom: i32,
+    pill_rect: RECT,
+    targets_label_y: i32,
+    rc_targets_card: RECT,
+    cmd_label_y: i32,
+    rc_cmd_card: RECT,
+    chk_rect: RECT,
+    footer_top: i32,
+    rc_yes: RECT,
+    rc_no: RECT,
+}
+
+fn compute_confirm_layout(st: &ConfirmWndState, w: i32, h: i32, dpi: u32) -> ConfirmLayout {
+    let pad = scale(16, dpi);
+    let header_bottom = scale(68, dpi);
+    let pill_h = if !st.impact_text.is_empty() {
+        scale(28, dpi)
+    } else {
+        0
+    };
+    let pill_top = header_bottom + scale(10, dpi);
+    let pill_rect = RECT {
+        left: pad,
+        top: pill_top,
+        right: w - pad,
+        bottom: pill_top + pill_h,
+    };
+
+    let footer_h = scale(52, dpi);
+    let footer_top = (h - footer_h).max(header_bottom + scale(120, dpi));
+    let chk_h = if !st.hwnd_recursive.is_null() {
+        scale(24, dpi)
+    } else {
+        0
+    };
+    let chk_gap = if chk_h > 0 { scale(8, dpi) } else { 0 };
+    let chk_rect = RECT {
+        left: pad,
+        top: footer_top - chk_h - scale(8, dpi),
+        right: w - pad,
+        bottom: footer_top - scale(8, dpi),
+    };
+
+    let content_top = if pill_h > 0 {
+        pill_rect.bottom + scale(10, dpi)
+    } else {
+        header_bottom + scale(12, dpi)
+    };
+    let content_bottom = if chk_h > 0 {
+        chk_rect.top - chk_gap
+    } else {
+        footer_top - scale(12, dpi)
+    };
+
+    let sec_lbl_h = scale(18, dpi);
+    let targets_label_y = content_top;
+    if st.show_commands_card {
+        let card_gap = scale(10, dpi);
+        let avail = (content_bottom - content_top - sec_lbl_h * 2 - card_gap).max(scale(110, dpi));
+        let targets_h = (avail * 48 / 100).max(scale(56, dpi));
+        let cmd_h = (avail - targets_h).max(scale(54, dpi));
+        let rc_targets_card = RECT {
+            left: pad,
+            top: targets_label_y + sec_lbl_h + scale(2, dpi),
+            right: w - pad,
+            bottom: targets_label_y + sec_lbl_h + scale(2, dpi) + targets_h,
+        };
+        let cmd_label_y = rc_targets_card.bottom + card_gap;
+        let rc_cmd_card = RECT {
+            left: pad,
+            top: cmd_label_y + sec_lbl_h + scale(2, dpi),
+            right: w - pad,
+            bottom: cmd_label_y + sec_lbl_h + scale(2, dpi) + cmd_h,
+        };
+        let btn_w = scale(136, dpi);
+        let btn_no_w = scale(96, dpi);
+        let btn_h = scale(30, dpi);
+        let btn_y = footer_top + (footer_h - btn_h) / 2;
+        let rc_no = RECT {
+            left: w - pad - btn_no_w,
+            top: btn_y,
+            right: w - pad,
+            bottom: btn_y + btn_h,
+        };
+        let rc_yes = RECT {
+            left: rc_no.left - scale(10, dpi) - btn_w,
+            top: btn_y,
+            right: rc_no.left - scale(10, dpi),
+            bottom: btn_y + btn_h,
+        };
+        ConfirmLayout {
+            header_bottom,
+            pill_rect,
+            targets_label_y,
+            rc_targets_card,
+            cmd_label_y,
+            rc_cmd_card,
+            chk_rect,
+            footer_top,
+            rc_yes,
+            rc_no,
+        }
+    } else {
+        let rc_targets_card = RECT {
+            left: pad,
+            top: targets_label_y + sec_lbl_h + scale(2, dpi),
+            right: w - pad,
+            bottom: content_bottom.max(targets_label_y + sec_lbl_h + scale(70, dpi)),
+        };
+        let btn_w = scale(104, dpi);
+        let btn_h = scale(30, dpi);
+        let btn_y = footer_top + (footer_h - btn_h) / 2;
+        let rc_no = RECT {
+            left: w - pad - btn_w,
+            top: btn_y,
+            right: w - pad,
+            bottom: btn_y + btn_h,
+        };
+        let rc_yes = RECT {
+            left: rc_no.left - scale(10, dpi) - btn_w,
+            top: btn_y,
+            right: rc_no.left - scale(10, dpi),
+            bottom: btn_y + btn_h,
+        };
+        ConfirmLayout {
+            header_bottom,
+            pill_rect,
+            targets_label_y,
+            rc_targets_card,
+            cmd_label_y: 0,
+            rc_cmd_card: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            chk_rect,
+            footer_top,
+            rc_yes,
+            rc_no,
+        }
+    }
+}
+
 fn layout_confirm_wnd(st: &ConfirmWndState) {
     unsafe {
         let dpi = window_dpi(st.hwnd);
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(st.hwnd, &mut rc);
-        let w = (rc.right - rc.left).max(scale(320, dpi));
-        let h = (rc.bottom - rc.top).max(scale(140, dpi));
-        let pad = scale(14, dpi);
-        let btn_w = scale(92, dpi);
-        let btn_h = scale(28, dpi);
+        let w = (rc.right - rc.left).max(scale(420, dpi));
+        let h = (rc.bottom - rc.top).max(scale(260, dpi));
+        let lay = compute_confirm_layout(st, w, h, dpi);
 
-        let edit_h = (h - pad * 3 - btn_h).max(scale(60, dpi));
-        MoveWindow(st.hwnd_edit, pad, pad, w - pad * 2, edit_h, 1);
+        let inset_x = scale(10, dpi);
+        let inset_y = scale(7, dpi);
+        MoveWindow(
+            st.hwnd_targets_edit,
+            lay.rc_targets_card.left + inset_x,
+            lay.rc_targets_card.top + inset_y,
+            (lay.rc_targets_card.right - lay.rc_targets_card.left - inset_x * 2).max(40),
+            (lay.rc_targets_card.bottom - lay.rc_targets_card.top - inset_y * 2).max(24),
+            1,
+        );
+        if !st.hwnd_cmd_edit.is_null() {
+            let cmd_left = lay.rc_cmd_card.left + scale(12, dpi);
+            MoveWindow(
+                st.hwnd_cmd_edit,
+                cmd_left,
+                lay.rc_cmd_card.top + inset_y,
+                (lay.rc_cmd_card.right - cmd_left - inset_x).max(40),
+                (lay.rc_cmd_card.bottom - lay.rc_cmd_card.top - inset_y * 2).max(24),
+                1,
+            );
+        }
+        if !st.hwnd_recursive.is_null() {
+            MoveWindow(
+                st.hwnd_recursive,
+                lay.chk_rect.left,
+                lay.chk_rect.top,
+                lay.chk_rect.right - lay.chk_rect.left,
+                lay.chk_rect.bottom - lay.chk_rect.top,
+                1,
+            );
+        }
         MoveWindow(
             st.hwnd_yes,
-            w - pad - btn_w * 2 - scale(10, dpi),
-            h - pad - btn_h,
-            btn_w,
-            btn_h,
+            lay.rc_yes.left,
+            lay.rc_yes.top,
+            lay.rc_yes.right - lay.rc_yes.left,
+            lay.rc_yes.bottom - lay.rc_yes.top,
             1,
         );
         MoveWindow(
             st.hwnd_no,
-            w - pad - btn_w,
-            h - pad - btn_h,
-            btn_w,
-            btn_h,
+            lay.rc_no.left,
+            lay.rc_no.top,
+            lay.rc_no.right - lay.rc_no.left,
+            lay.rc_no.bottom - lay.rc_no.top,
             1,
         );
     }
@@ -696,63 +993,121 @@ unsafe extern "system" fn confirm_wnd_proc(
         let dpi = window_dpi(hwnd);
         let hinst = cs.hInstance;
         st.font = create_ui_font(dpi);
+        st.font_bold = create_ui_font_bold(dpi);
+        st.font_title = create_dialog_title_font(dpi);
+        st.font_mono = create_mono_font(dpi);
+        st.font_micro_bold = create_micro_font_bold(dpi);
         apply_window_dark_mode(hwnd, st.dark);
 
-        st.hwnd_edit = CreateWindowExW(
+        let target_vscroll = if st.targets_text.lines().count() > 4 {
+            WS_VSCROLL
+        } else {
+            0
+        };
+        st.hwnd_targets_edit = CreateWindowExW(
             0,
             wide("EDIT").as_ptr(),
-            wide(&normalize_crlf(&st.body_text)).as_ptr(),
+            wide(&normalize_crlf(&st.targets_text)).as_ptr(),
             WS_CHILD
                 | WS_VISIBLE
-                | WS_VSCROLL
+                | target_vscroll
                 | ES_MULTILINE as u32
                 | ES_READONLY as u32
                 | ES_AUTOVSCROLL as u32,
             0,
             0,
             100,
-            80,
+            60,
             hwnd,
-            0 as _,
+            ID_CONF_TARGETS_EDIT as _,
             hinst,
             null(),
         );
-        SendMessageW(st.hwnd_edit, WM_SETFONT, st.font as WPARAM, 1);
-        apply_control_theme(st.hwnd_edit, st.dark);
+        SendMessageW(st.hwnd_targets_edit, WM_SETFONT, st.font as WPARAM, 1);
+        apply_control_theme(st.hwnd_targets_edit, st.dark);
+
+        if st.show_commands_card {
+            let cmd_vscroll = if st.cmd_text.lines().count() > 4 {
+                WS_VSCROLL
+            } else {
+                0
+            };
+            st.hwnd_cmd_edit = CreateWindowExW(
+                0,
+                wide("EDIT").as_ptr(),
+                wide(&normalize_crlf(&st.cmd_text)).as_ptr(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | cmd_vscroll
+                    | ES_MULTILINE as u32
+                    | ES_READONLY as u32
+                    | ES_AUTOVSCROLL as u32,
+                0,
+                0,
+                100,
+                60,
+                hwnd,
+                ID_CONF_CMD_EDIT as _,
+                hinst,
+                null(),
+            );
+            SendMessageW(st.hwnd_cmd_edit, WM_SETFONT, st.font_mono as WPARAM, 1);
+            apply_control_theme(st.hwnd_cmd_edit, st.dark);
+        }
+
+        if let Some(ref chk_label) = st.recursive_label {
+            st.hwnd_recursive = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(chk_label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                0,
+                0,
+                100,
+                24,
+                hwnd,
+                ID_CONF_RECURSIVE as _,
+                hinst,
+                null(),
+            );
+            SendMessageW(st.hwnd_recursive, WM_SETFONT, st.font as WPARAM, 1);
+            apply_control_theme(st.hwnd_recursive, st.dark);
+        }
 
         st.hwnd_yes = CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
             wide(&st.yes_label).as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
             0,
             0,
-            90,
-            28,
+            120,
+            30,
             hwnd,
             ID_CONF_YES as _,
             hinst,
             null(),
         );
-        SendMessageW(st.hwnd_yes, WM_SETFONT, st.font as WPARAM, 1);
-        apply_control_theme(st.hwnd_yes, st.dark);
+        attach_hover_btn_subclass(st.hwnd_yes);
+        if st.disable_yes_initial {
+            EnableWindow(st.hwnd_yes, 0);
+        }
 
         st.hwnd_no = CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
             wide(&st.no_label).as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
             0,
             0,
-            90,
-            28,
+            96,
+            30,
             hwnd,
             ID_CONF_NO as _,
             hinst,
             null(),
         );
-        SendMessageW(st.hwnd_no, WM_SETFONT, st.font as WPARAM, 1);
-        apply_control_theme(st.hwnd_no, st.dark);
+        attach_hover_btn_subclass(st.hwnd_no);
 
         layout_confirm_wnd(st);
         SetFocus(st.hwnd_no);
@@ -768,24 +1123,138 @@ unsafe extern "system" fn confirm_wnd_proc(
     match msg {
         WM_SIZE => {
             layout_confirm_wnd(st);
+            InvalidateRect(hwnd, null(), 0);
             0
         }
-        WM_ERASEBKGND => {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let dpi = window_dpi(hwnd);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
-            FillRect(wparam as HDC, &rc, st.brush_bg);
-            1
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+            let lay = compute_confirm_layout(st, w, h, dpi);
+            let spec = ConfirmChromeSpec {
+                dark: st.dark,
+                is_danger: st.is_danger,
+                header_title: &st.header_title,
+                header_subtitle: &st.header_subtitle,
+                impact_text: &st.impact_text,
+                sec_targets: &st.sec_targets,
+                sec_commands: &st.sec_commands,
+                header_bottom: lay.header_bottom,
+                pill_rect: lay.pill_rect,
+                targets_label_y: lay.targets_label_y,
+                rc_targets_card: lay.rc_targets_card,
+                show_commands_card: st.show_commands_card,
+                cmd_label_y: lay.cmd_label_y,
+                rc_cmd_card: lay.rc_cmd_card,
+                footer_top: lay.footer_top,
+                font_title: st.font_title,
+                font_body: st.font,
+                font_bold: st.font_bold,
+                font_micro_bold: st.font_micro_bold,
+            };
+            draw_confirm_dialog_chrome(hdc, &rc, dpi, &spec);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam as *const DRAWITEMSTRUCT);
+            let dpi = window_dpi(hwnd);
+            if dis.CtlID == ID_CONF_YES as u32 {
+                let kind = if st.is_danger {
+                    StyledButtonKind::Danger
+                } else {
+                    StyledButtonKind::Warning
+                };
+                let hot = GetWindowLongPtrW(st.hwnd_yes, GWLP_USERDATA) != 0;
+                draw_styled_button(dis, &st.yes_label, kind, st.dark, dpi, st.font_bold, hot);
+                return 1;
+            }
+            if dis.CtlID == ID_CONF_NO as u32 {
+                let hot = GetWindowLongPtrW(st.hwnd_no, GWLP_USERDATA) != 0;
+                draw_styled_button(
+                    dis,
+                    &st.no_label,
+                    StyledButtonKind::Secondary,
+                    st.dark,
+                    dpi,
+                    st.font,
+                    hot,
+                );
+                return 1;
+            }
+            0
         }
         WM_CTLCOLORDLG => st.brush_bg as LRESULT,
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
+            let ctl = lparam as HWND;
+            if ctl == st.hwnd_cmd_edit && !st.hwnd_cmd_edit.is_null() {
+                let bg = if st.dark { rgb(14, 16, 20) } else { rgb(240, 242, 246) };
+                let fg = if st.disable_yes_initial {
+                    if st.dark { rgb(248, 113, 113) } else { rgb(185, 28, 28) }
+                } else if st.is_danger {
+                    if st.dark { rgb(252, 165, 165) } else { rgb(153, 27, 27) }
+                } else if st.dark {
+                    rgb(253, 224, 148)
+                } else {
+                    rgb(120, 53, 15)
+                };
+                SetTextColor(hdc, fg);
+                SetBkColor(hdc, bg);
+                return st.brush_cmd as LRESULT;
+            }
+            if ctl == st.hwnd_targets_edit {
+                let bg = if st.dark { rgb(20, 20, 24) } else { rgb(255, 255, 255) };
+                let fg = if st.dark { rgb(236, 238, 242) } else { rgb(28, 30, 34) };
+                SetTextColor(hdc, fg);
+                SetBkColor(hdc, bg);
+                return st.brush_card as LRESULT;
+            }
             SetTextColor(hdc, st.pal.edit_fg);
-            SetBkColor(hdc, st.pal.win_bg);
+            SetBkColor(hdc, if st.dark { rgb(27, 27, 31) } else { rgb(245, 246, 249) });
             st.brush_bg as LRESULT
         }
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
-            if id == ID_CONF_YES {
+            if id == ID_CONF_RECURSIVE && !st.hwnd_recursive.is_null() && st.payload_raw != 0 {
+                let checked =
+                    SendMessageW(st.hwnd_recursive, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                let pending = &mut *(st.payload_raw as *mut PendingWslDelete);
+                pending.allow_recursive = checked;
+                let (t_txt, c_txt, any_safe, _) = format_wsl_sections(&pending.targets, checked);
+                st.targets_text = t_txt;
+                st.cmd_text = c_txt;
+                st.is_danger = checked || st.has_root_files;
+                st.disable_yes_initial = !any_safe;
+                if let Some(ref ws) = st.wsl_strings {
+                    st.header_title = if st.is_danger {
+                        ws.hdr_danger.clone()
+                    } else {
+                        ws.hdr_safe.clone()
+                    };
+                    st.header_subtitle = if st.is_danger {
+                        ws.sub_danger.clone()
+                    } else {
+                        ws.sub_safe.clone()
+                    };
+                    st.yes_label = if checked {
+                        ws.btn_delete_rec.clone()
+                    } else {
+                        ws.btn_delete.clone()
+                    };
+                }
+                if !st.hwnd_cmd_edit.is_null() {
+                    SetWindowTextW(st.hwnd_cmd_edit, wide(&normalize_crlf(&st.cmd_text)).as_ptr());
+                }
+                EnableWindow(st.hwnd_yes, if any_safe { 1 } else { 0 });
+                InvalidateRect(hwnd, null(), 0);
+                InvalidateRect(st.hwnd_yes, null(), 0);
+            } else if id == ID_CONF_YES {
                 let p = st.payload_raw;
                 st.payload_raw = 0;
                 PostMessageW(st.owner, st.confirm_msg, 1, p);
@@ -807,11 +1276,15 @@ unsafe extern "system" fn confirm_wnd_proc(
                 }
                 st.payload_raw = 0;
             }
-            if !st.font.is_null() {
-                DeleteObject(st.font);
+            for f in [st.font, st.font_bold, st.font_title, st.font_mono, st.font_micro_bold] {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
             }
-            if !st.brush_bg.is_null() {
-                DeleteObject(st.brush_bg);
+            for b in [st.brush_bg, st.brush_card, st.brush_cmd] {
+                if !b.is_null() {
+                    DeleteObject(b);
+                }
             }
             let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -825,8 +1298,20 @@ unsafe extern "system" fn confirm_wnd_proc(
 fn open_confirm_window_internal(
     owner: HWND,
     singleton_key: &str,
-    title: &str,
-    body: &str,
+    win_title: &str,
+    header_title: &str,
+    header_subtitle: &str,
+    impact_text: String,
+    sec_targets: &str,
+    sec_commands: &str,
+    targets_text: String,
+    cmd_text: String,
+    show_commands_card: bool,
+    is_danger: bool,
+    has_root_files: bool,
+    wsl_strings: Option<WslUiStrings>,
+    recursive_label: Option<String>,
+    disable_yes_initial: bool,
     dark: bool,
     yes_label: &str,
     no_label: &str,
@@ -852,7 +1337,7 @@ fn open_confirm_window_internal(
                 hInstance: hinst,
                 hIcon: load_app_icon(hinst, 32),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hbrBackground: (COLOR_WINDOW + 1) as _,
+                hbrBackground: null_mut(),
                 lpszMenuName: null(),
                 lpszClassName: cls_name.as_ptr(),
                 hIconSm: load_app_icon(hinst, 16),
@@ -862,22 +1347,61 @@ fn open_confirm_window_internal(
 
         let pal = ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle);
         let dpi = window_dpi(owner);
-        let lines = body.lines().count().clamp(5, 16) as i32;
-        let w = scale(520, dpi);
-        let h = scale((lines * 20 + 116).clamp(210, 440), dpi);
+        let w = scale(if show_commands_card { 720 } else { 540 }, dpi);
+        let t_vis = targets_text
+            .lines()
+            .map(|l| l.chars().count().div_ceil(86).max(1))
+            .sum::<usize>()
+            .clamp(2, 6) as i32;
+        let c_vis = if show_commands_card {
+            cmd_text
+                .lines()
+                .map(|l| l.chars().count().div_ceil(80).max(1))
+                .sum::<usize>()
+                .clamp(2, 6) as i32
+        } else {
+            0
+        };
+        let extra_chk = if recursive_label.is_some() { 32 } else { 0 };
+        let extra_cmd = if show_commands_card { 56 + c_vis * 20 } else { 20 };
+        let h = scale((226 + t_vis * 20 + extra_cmd + extra_chk).clamp(290, 560), dpi);
+
+        let win_bg = if dark { rgb(27, 27, 31) } else { rgb(245, 246, 249) };
+        let card_bg = if dark { rgb(20, 20, 24) } else { rgb(255, 255, 255) };
+        let cmd_bg = if dark { rgb(14, 16, 20) } else { rgb(240, 242, 246) };
 
         let state = Box::new(ConfirmWndState {
             hwnd: null_mut(),
             owner,
-            hwnd_edit: null_mut(),
+            hwnd_targets_edit: null_mut(),
+            hwnd_cmd_edit: null_mut(),
+            hwnd_recursive: null_mut(),
             hwnd_yes: null_mut(),
             hwnd_no: null_mut(),
             font: null_mut(),
+            font_bold: null_mut(),
+            font_title: null_mut(),
+            font_mono: null_mut(),
+            font_micro_bold: null_mut(),
             pal,
-            brush_bg: CreateSolidBrush(pal.win_bg),
-            body_text: body.to_string(),
+            brush_bg: CreateSolidBrush(win_bg),
+            brush_card: CreateSolidBrush(card_bg),
+            brush_cmd: CreateSolidBrush(cmd_bg),
+            header_title: header_title.to_string(),
+            header_subtitle: header_subtitle.to_string(),
+            impact_text,
+            sec_targets: sec_targets.to_string(),
+            sec_commands: sec_commands.to_string(),
+            targets_text,
+            cmd_text,
+            show_commands_card,
+            is_danger,
+            has_root_files,
+            wsl_strings,
+            recursive_label,
             yes_label: yes_label.to_string(),
             no_label: no_label.to_string(),
+            disable_yes_initial,
             confirm_msg,
             payload_raw,
             payload_drop,
@@ -887,7 +1411,7 @@ fn open_confirm_window_internal(
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
-            wide(title).as_ptr(),
+            wide(win_title).as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             120,
             120,
@@ -906,8 +1430,10 @@ fn open_confirm_window_internal(
                 }
                 boxed.payload_raw = 0;
             }
-            if !boxed.brush_bg.is_null() {
-                DeleteObject(boxed.brush_bg);
+            for b in [boxed.brush_bg, boxed.brush_card, boxed.brush_cmd] {
+                if !b.is_null() {
+                    DeleteObject(b);
+                }
             }
             return;
         }
@@ -920,11 +1446,24 @@ fn open_confirm_window_internal(
 }
 
 pub fn open_scan_rebuild_confirm(owner: HWND, dark: bool, i18n: &I18n) {
+    let body = i18n.t("dlg.rebuild.confirm_scan");
     open_confirm_window_internal(
         owner,
         "scan_confirm",
         i18n.t("dlg.rebuild.confirm_title"),
-        i18n.t("dlg.rebuild.confirm_scan"),
+        i18n.t("dlg.rebuild.confirm_title"),
+        i18n.t("dlg.rebuild.confirm_title"),
+        String::new(),
+        i18n.t("dlg.rebuild.confirm_title"),
+        "",
+        body.to_string(),
+        String::new(),
+        false,
+        false,
+        false,
+        None,
+        None,
+        false,
         dark,
         i18n.t("dlg.btn.yes"),
         i18n.t("dlg.btn.no"),
@@ -937,44 +1476,406 @@ pub fn open_scan_rebuild_confirm(owner: HWND, dark: bool, i18n: &I18n) {
 pub fn open_wsl_delete_confirm(
     owner: HWND,
     targets: Vec<(String, bool)>,
+    scan: &DeleteImpactScan,
     dark: bool,
     i18n: &I18n,
 ) {
     if targets.is_empty() {
         return;
     }
-    let preview_lines: Vec<String> = targets
-        .iter()
-        .take(8)
-        .map(|(p, is_dir)| {
-            if *is_dir {
-                format!("• [DIR] {p}")
-            } else {
-                format!("• {p}")
-            }
-        })
-        .collect();
-    let mut preview = preview_lines.join("\n");
-    if targets.len() > 8 {
-        preview.push_str(&format!("\n... (+{} more)", targets.len() - 8));
+    let (targets_text, cmd_text, any_safe, has_dirs) = format_wsl_sections(&targets, false);
+    let rec_label = if has_dirs {
+        Some(i18n.t("dlg.wsl_delete.chk_recursive").to_string())
+    } else {
+        None
+    };
+
+    let total_dirs = scan.root_dirs + scan.nested_dirs;
+    let total_files = scan.root_files + scan.nested_files;
+    let size_str = format_bytes_human(scan.total_bytes);
+    let mut impact_text = if scan.blocked_count > 0 && !any_safe {
+        i18n.tf(
+            "dlg.wsl_delete.impact_blocked",
+            &[("blocked", &scan.blocked_count.to_string())],
+        )
+    } else if scan.capped {
+        i18n.tf(
+            "dlg.wsl_delete.impact_capped",
+            &[
+                ("dirs", &total_dirs.to_string()),
+                ("files", &total_files.to_string()),
+                ("size", &size_str),
+            ],
+        )
+    } else {
+        i18n.tf(
+            "dlg.wsl_delete.impact_files",
+            &[
+                ("dirs", &total_dirs.to_string()),
+                ("files", &total_files.to_string()),
+                ("size", &size_str),
+            ],
+        )
+    };
+    if scan.blocked_count > 0 && any_safe {
+        impact_text.push_str("  |  ");
+        impact_text.push_str(&i18n.tf(
+            "dlg.wsl_delete.impact_blocked",
+            &[("blocked", &scan.blocked_count.to_string())],
+        ));
     }
-    let body = i18n.tf(
-        "dlg.wsl_delete.confirm",
-        &[("count", &targets.len().to_string()), ("preview", &preview)],
-    );
-    let payload = Box::into_raw(Box::new(PendingWslDelete { targets })) as isize;
+
+    let wsl_strings = WslUiStrings {
+        hdr_safe: i18n.t("dlg.wsl_delete.hdr_safe").to_string(),
+        hdr_danger: i18n.t("dlg.wsl_delete.hdr_danger").to_string(),
+        sub_safe: i18n.t("dlg.wsl_delete.sub_safe").to_string(),
+        sub_danger: i18n.t("dlg.wsl_delete.sub_danger").to_string(),
+        btn_delete: i18n.t("dlg.wsl_delete.btn_delete").to_string(),
+        btn_delete_rec: i18n.t("dlg.wsl_delete.btn_delete_rec").to_string(),
+    };
+    let has_root_files = scan.root_files > 0;
+    let header_title = if has_root_files {
+        &wsl_strings.hdr_danger
+    } else {
+        &wsl_strings.hdr_safe
+    };
+    let header_sub = if has_root_files {
+        &wsl_strings.sub_danger
+    } else {
+        &wsl_strings.sub_safe
+    };
+
+    let payload = Box::into_raw(Box::new(PendingWslDelete {
+        targets,
+        allow_recursive: false,
+    })) as isize;
     open_confirm_window_internal(
         owner,
         "wsl_delete_confirm",
         i18n.t("dlg.wsl_delete.title"),
-        &body,
+        header_title,
+        header_sub,
+        impact_text,
+        i18n.t("dlg.wsl_delete.sec_targets"),
+        i18n.t("dlg.wsl_delete.sec_commands"),
+        targets_text,
+        cmd_text,
+        true,
+        has_root_files,
+        has_root_files,
+        Some(wsl_strings.clone()),
+        rec_label,
+        !any_safe,
         dark,
-        i18n.t("dlg.btn.yes"),
-        i18n.t("dlg.btn.no"),
+        &wsl_strings.btn_delete,
+        i18n.t("dlg.wsl_delete.btn_cancel"),
         WM_CONFIRM_WSL_DELETE,
         payload,
         Some(drop_pending_wsl_delete),
     );
+}
+
+// --- Modeless Async Progress Window ---
+
+struct ProgressUpdatePayload {
+    detail: String,
+    subtext: String,
+    pct: Option<f32>,
+}
+
+struct ProgressWndState {
+    hwnd: HWND,
+    hwnd_cancel: HWND,
+    font_title: HFONT,
+    font_body: HFONT,
+    title: String,
+    detail: String,
+    subtext: String,
+    pct: Option<f32>,
+    marquee_phase: f32,
+    started_at: Instant,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_label: String,
+    cancelling_label: String,
+    dark: bool,
+}
+
+unsafe extern "system" fn progress_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        let st_ptr = cs.lpCreateParams as *mut ProgressWndState;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+        let st = &mut *st_ptr;
+        st.hwnd = hwnd;
+
+        let dpi = window_dpi(hwnd);
+        let hinst = cs.hInstance;
+        st.font_title = create_dialog_title_font(dpi);
+        st.font_body = create_ui_font(dpi);
+        apply_window_dark_mode(hwnd, st.dark);
+
+        st.hwnd_cancel = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(&st.cancel_label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+            0,
+            0,
+            96,
+            28,
+            hwnd,
+            ID_PROG_CANCEL as _,
+            hinst,
+            null(),
+        );
+        attach_hover_btn_subclass(st.hwnd_cancel);
+        SetTimer(hwnd, TIMER_PROG_ANIM, 50, None);
+
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let pad = scale(18, dpi);
+        let bw = scale(96, dpi);
+        let bh = scale(28, dpi);
+        MoveWindow(
+            st.hwnd_cancel,
+            rc.right - pad - bw,
+            rc.bottom - scale(14, dpi) - bh,
+            bw,
+            bh,
+            1,
+        );
+        return 0;
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ProgressWndState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_SIZE => {
+            let dpi = window_dpi(hwnd);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let pad = scale(18, dpi);
+            let bw = scale(96, dpi);
+            let bh = scale(28, dpi);
+            MoveWindow(
+                st.hwnd_cancel,
+                rc.right - pad - bw,
+                rc.bottom - scale(14, dpi) - bh,
+                bw,
+                bh,
+                1,
+            );
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_PROG_ANIM {
+                st.marquee_phase = (st.marquee_phase + 0.03) % 1.0;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_PROG_UPDATE => {
+            if lparam != 0 {
+                let p = Box::from_raw(lparam as *mut ProgressUpdatePayload);
+                st.detail = p.detail;
+                st.subtext = p.subtext;
+                st.pct = p.pct;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let dpi = window_dpi(hwnd);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let elapsed_s = st.started_at.elapsed().as_secs_f32();
+            let sub = if st.subtext.is_empty() {
+                format!("{elapsed_s:.1} s")
+            } else {
+                format!("{}  ({elapsed_s:.1} s)", st.subtext)
+            };
+            draw_progress_dialog_chrome(
+                hdc,
+                &rc,
+                st.dark,
+                &st.title,
+                &st.detail,
+                &sub,
+                st.pct,
+                st.marquee_phase,
+                dpi,
+                st.font_title,
+                st.font_body,
+            );
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam as *const DRAWITEMSTRUCT);
+            if dis.CtlID == ID_PROG_CANCEL as u32 {
+                let dpi = window_dpi(hwnd);
+                let hot = GetWindowLongPtrW(st.hwnd_cancel, GWLP_USERDATA) != 0;
+                let lbl = if st.cancel_flag.load(Ordering::Relaxed) {
+                    &st.cancelling_label
+                } else {
+                    &st.cancel_label
+                };
+                draw_styled_button(
+                    dis,
+                    lbl,
+                    StyledButtonKind::Secondary,
+                    st.dark,
+                    dpi,
+                    st.font_body,
+                    hot,
+                );
+                return 1;
+            }
+            0
+        }
+        WM_COMMAND => {
+            if (wparam & 0xFFFF) == ID_PROG_CANCEL {
+                st.cancel_flag.store(true, Ordering::Relaxed);
+                EnableWindow(st.hwnd_cancel, 0);
+                InvalidateRect(st.hwnd_cancel, null(), 0);
+            }
+            0
+        }
+        WM_CLOSE => {
+            st.cancel_flag.store(true, Ordering::Relaxed);
+            EnableWindow(st.hwnd_cancel, 0);
+            0
+        }
+        WM_NCDESTROY => {
+            KillTimer(hwnd, TIMER_PROG_ANIM);
+            unregister_modeless_hwnd(hwnd);
+            for f in [st.font_title, st.font_body] {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_progress_window(
+    owner: HWND,
+    title: &str,
+    detail: &str,
+    subtext: &str,
+    cancel_flag: Arc<AtomicBool>,
+    dark: bool,
+    cancel_label: &str,
+    cancelling_label: &str,
+) -> HWND {
+    if let Some(existing) = find_existing_dialog("wsl_delete_progress") {
+        unsafe {
+            DestroyWindow(existing);
+        }
+    }
+    let cls_name = wide("LighthingProgressWnd");
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        REG_PROGRESS_CLS.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(progress_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: load_app_icon(hinst, 32),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: cls_name.as_ptr(),
+                hIconSm: load_app_icon(hinst, 16),
+            };
+            RegisterClassExW(&wc);
+        });
+
+        let dpi = window_dpi(owner);
+        let w = scale(480, dpi);
+        let h = scale(172, dpi);
+        let st = Box::new(ProgressWndState {
+            hwnd: null_mut(),
+            hwnd_cancel: null_mut(),
+            font_title: null_mut(),
+            font_body: null_mut(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            subtext: subtext.to_string(),
+            pct: None,
+            marquee_phase: 0.0,
+            started_at: Instant::now(),
+            cancel_flag,
+            cancel_label: cancel_label.to_string(),
+            cancelling_label: cancelling_label.to_string(),
+            dark,
+        });
+        let hwnd = CreateWindowExW(
+            0,
+            cls_name.as_ptr(),
+            wide(title).as_ptr(),
+            WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            120,
+            120,
+            w,
+            h,
+            owner,
+            null_mut(),
+            hinst,
+            Box::into_raw(st) as *const _,
+        );
+        if hwnd.is_null() {
+            return null_mut();
+        }
+        register_modeless_hwnd("wsl_delete_progress", hwnd);
+        center_on_parent(hwnd, owner, w, h);
+        ShowWindow(hwnd, SW_SHOW);
+        InvalidateRect(hwnd, null(), 0);
+        hwnd
+    }
+}
+
+pub fn update_progress_window(hwnd: HWND, detail: &str, subtext: &str, pct: Option<f32>) {
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+    let payload = Box::new(ProgressUpdatePayload {
+        detail: detail.to_string(),
+        subtext: subtext.to_string(),
+        pct,
+    });
+    unsafe {
+        PostMessageW(hwnd, WM_PROG_UPDATE, 0, Box::into_raw(payload) as LPARAM);
+    }
+}
+
+pub fn close_progress_window(hwnd: HWND) {
+    if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
 }
 
 // =========================================================================

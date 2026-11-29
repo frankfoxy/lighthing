@@ -510,13 +510,23 @@ impl HybridEngine {
     }
 
     /// Atomically replaces `target_path` from validated `tmp_path` and hot-swaps the active
-    /// `HybridEngine` (closing Windows mmap handles briefly under the write lock).
+    /// `HybridEngine` (keeping write lock duration sub-millisecond even in `InMemory` mode by
+    /// preparing the RAM block cache unlocked ahead of acquiring the write lock).
     pub fn hot_swap_from_tmp(
         slot: &RwLock<Self>,
         tmp_path: &Path,
         target_path: &Path,
     ) -> io::Result<()> {
         Self::validate_file(tmp_path)?;
+        let target_mode = slot.read().unwrap().mode;
+        let prebuilt_ram = if target_mode == StorageMode::InMemory {
+            Self::open(tmp_path, StorageMode::SsdMmap)
+                .ok()
+                .and_then(|e| e.prepare_in_ram())
+        } else {
+            None
+        };
+
         let bak_path = target_path.with_extension("lthg.bak");
         let mut eng = slot.write().unwrap();
         let mode = eng.mode;
@@ -542,7 +552,15 @@ impl HybridEngine {
             }
             return Err(e);
         }
-        match Self::open(target_path, mode) {
+        let open_res = if mode == StorageMode::InMemory && prebuilt_ram.is_some() {
+            Self::open(target_path, StorageMode::SsdMmap).map(|mut new_eng| {
+                new_eng.apply_mode_switch(mode, prebuilt_ram);
+                new_eng
+            })
+        } else {
+            Self::open(target_path, mode)
+        };
+        match open_res {
             Ok(new_eng) => {
                 *eng = new_eng;
                 Ok(())

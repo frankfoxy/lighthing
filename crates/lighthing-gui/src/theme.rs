@@ -278,6 +278,14 @@ pub fn create_pinyin_font(dpi: u32) -> HFONT {
     create_font_custom(dpi, 10, FW_BOLD as i32, "Microsoft YaHei UI")
 }
 
+pub fn create_dialog_title_font(dpi: u32) -> HFONT {
+    create_font_custom(dpi, 15, FW_BOLD as i32, "Segoe UI")
+}
+
+pub fn create_mono_font(dpi: u32) -> HFONT {
+    create_font_custom(dpi, 12, FW_NORMAL as i32, "Consolas")
+}
+
 pub fn set_header_sort_arrow(hwnd_list: HWND, active_col: i32, ascending: bool, num_cols: i32) {
     unsafe {
         let hdr = SendMessageW(hwnd_list, LVM_GETHEADER, 0, 0) as HWND;
