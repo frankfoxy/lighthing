@@ -99,6 +99,14 @@ impl Canvas {
         })
     }
 
+    /// Create an off-screen DIB initialized with a live rectangular copy of `src_dc`
+    /// so translucent vector UI blends smoothly over existing painted pixels.
+    unsafe fn new_capturing(src_dc: HDC, sx: i32, sy: i32, w: i32, h: i32) -> Option<Self> {
+        let cv = Self::new(src_dc, w, h)?;
+        BitBlt(cv.mem_dc, 0, 0, w, h, src_dc, sx, sy, SRCCOPY);
+        Some(cv)
+    }
+
     fn fill_solid(&mut self, color: u32) {
         let (r, g, b) = unpack_rgb(color);
         let len = (self.w as usize) * (self.h as usize);
@@ -1960,9 +1968,12 @@ pub enum VideoBtnIcon {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_video_transport_button(
-    hdc: HDC,
-    rc: &RECT,
+fn draw_video_button_on_canvas(
+    cv: &mut Canvas,
+    ox: i32,
+    oy: i32,
+    w: i32,
+    h: i32,
     kind: VideoBtnIcon,
     label: Option<&str>,
     dark: bool,
@@ -1971,86 +1982,63 @@ pub fn draw_video_transport_button(
     active_accent: bool,
     disabled: bool,
     font: HFONT,
+    bg_alpha: f32,
 ) {
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
     if w <= 0 || h <= 0 {
         return;
     }
-    let Some(mut cv) = (unsafe { Canvas::new(hdc, w, h) }) else {
-        return;
-    };
-
     let (bg, border, fg) = match kind {
         VideoBtnIcon::Play | VideoBtnIcon::Pause => {
             if hot {
-                (rgb(59, 130, 246), rgb(96, 165, 250), rgb(255, 255, 255))
+                (rgb(59, 130, 246), rgb(147, 197, 253), rgb(255, 255, 255))
             } else if active_accent {
                 (
                     if dark { rgb(29, 78, 216) } else { rgb(37, 99, 235) },
-                    if dark { rgb(96, 165, 250) } else { rgb(29, 78, 216) },
+                    rgb(96, 165, 250),
                     rgb(255, 255, 255),
                 )
             } else if dark {
-                (rgb(36, 52, 82), rgb(59, 91, 148), rgb(191, 219, 254))
+                (rgb(36, 56, 92), rgb(96, 165, 250), rgb(219, 234, 254))
             } else {
-                (rgb(219, 234, 254), rgb(147, 197, 253), rgb(29, 78, 216))
+                (rgb(37, 99, 235), rgb(147, 197, 253), rgb(255, 255, 255))
             }
         }
         VideoBtnIcon::CopiedCheck => (
-            if dark { rgb(20, 83, 45) } else { rgb(187, 247, 208) },
-            if dark { rgb(74, 222, 128) } else { rgb(22, 163, 74) },
-            if dark { rgb(134, 239, 172) } else { rgb(21, 128, 61) },
+            rgb(20, 83, 45),
+            rgb(74, 222, 128),
+            rgb(134, 239, 172),
         ),
         VideoBtnIcon::Unmuted => (
-            if hot {
-                if dark { rgb(92, 62, 18) } else { rgb(253, 230, 138) }
-            } else if dark {
-                rgb(68, 46, 16)
-            } else {
-                rgb(254, 243, 199)
-            },
-            if dark { rgb(245, 158, 11) } else { rgb(217, 119, 6) },
-            if dark { rgb(251, 191, 36) } else { rgb(180, 83, 9) },
+            if hot { rgb(120, 80, 20) } else { rgb(82, 54, 16) },
+            rgb(245, 158, 11),
+            rgb(251, 191, 36),
         ),
         VideoBtnIcon::Muted if !disabled => (
-            if hot {
-                if dark { rgb(76, 40, 46) } else { rgb(254, 226, 226) }
-            } else if dark {
-                rgb(48, 32, 37)
-            } else {
-                rgb(245, 235, 236)
-            },
-            if hot {
-                if dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) }
-            } else if dark {
-                rgb(127, 57, 65)
-            } else {
-                rgb(226, 182, 186)
-            },
-            if dark { rgb(229, 231, 235) } else { rgb(55, 65, 81) },
+            if hot { rgb(92, 42, 48) } else { rgb(58, 34, 40) },
+            if hot { rgb(248, 113, 113) } else { rgb(185, 84, 92) },
+            rgb(243, 244, 246),
         ),
         _ => (
             if hot {
-                if dark { rgb(54, 62, 76) } else { rgb(216, 225, 239) }
+                if dark { rgb(66, 76, 94) } else { rgb(216, 225, 239) }
             } else if dark {
-                rgb(36, 40, 48)
+                rgb(36, 42, 52)
             } else {
                 rgb(229, 233, 240)
             },
             if hot {
-                if dark { rgb(96, 112, 136) } else { rgb(148, 163, 184) }
+                rgb(148, 163, 184)
             } else if dark {
-                rgb(56, 62, 74)
+                rgb(86, 98, 116)
             } else {
-                rgb(203, 213, 225)
+                rgb(180, 190, 204)
             },
             if disabled {
-                if dark { rgb(82, 88, 98) } else { rgb(160, 168, 180) }
+                if dark { rgb(105, 114, 128) } else { rgb(156, 163, 175) }
+            } else if dark || bg_alpha < 0.99 {
+                rgb(241, 245, 249)
             } else if hot {
-                if dark { rgb(255, 255, 255) } else { rgb(15, 23, 42) }
-            } else if dark {
-                rgb(220, 226, 235)
+                rgb(15, 23, 42)
             } else {
                 rgb(51, 65, 85)
             },
@@ -2058,11 +2046,22 @@ pub fn draw_video_transport_button(
     };
 
     let rad = scale(5, dpi).max(4) as f32;
-    cv.fill_round_rect_aa(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, rad, bg, 1.0);
-    cv.stroke_round_rect_aa(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, rad, 1.0, border, 1.0);
+    let fx0 = ox as f32 + 0.5;
+    let fy0 = oy as f32 + 0.5;
+    let fx1 = (ox + w) as f32 - 1.0;
+    let fy1 = (oy + h) as f32 - 1.0;
+    let chip_a = if matches!(kind, VideoBtnIcon::Play | VideoBtnIcon::Pause) && active_accent {
+        0.92
+    } else if hot {
+        (bg_alpha + 0.22).min(0.92)
+    } else {
+        bg_alpha
+    };
+    cv.fill_round_rect_aa(fx0, fy0, fx1, fy1, rad, bg, chip_a);
+    cv.stroke_round_rect_aa(fx0, fy0, fx1, fy1, rad, 1.0, border, if hot { 0.9 } else { 0.65 });
 
-    let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.5;
+    let cx = ox as f32 + w as f32 * 0.5;
+    let cy = oy as f32 + h as f32 * 0.5;
     let sc = (dpi as f32 / 96.0).max(1.0);
     let u = (scale(7, dpi) as f32).min(h as f32 * 0.30);
 
@@ -2152,7 +2151,6 @@ pub fn draw_video_transport_button(
             cv.fill_poly_aa(&tri, fg, 1.0);
         }
         VideoBtnIcon::Muted | VideoBtnIcon::Unmuted => {
-            // Left speaker silhouette
             let sx0 = cx - u * 1.15;
             let cone_r = cx - u * 0.05;
             let speaker = [
@@ -2165,13 +2163,7 @@ pub fn draw_video_transport_button(
             ];
             cv.fill_poly_aa(&speaker, fg, 1.0);
             if matches!(kind, VideoBtnIcon::Muted) {
-                let x_col = if disabled {
-                    fg
-                } else if dark {
-                    rgb(248, 113, 113)
-                } else {
-                    rgb(220, 38, 38)
-                };
+                let x_col = if disabled { fg } else { rgb(248, 113, 113) };
                 let sw = (2.0 * sc).max(1.8);
                 let xl = cx + u * 0.28;
                 let xr = cx + u * 1.08;
@@ -2202,7 +2194,6 @@ pub fn draw_video_transport_button(
             let by0 = cy - u * 0.56;
             let by1 = cy + u * 0.78;
             cv.stroke_round_rect_aa(bx0, by0, bx1, by1, (2.2 * sc).max(2.0), sw, fg, 1.0);
-            // Viewfinder bump centered on top
             let top_bump = [
                 (cx - u * 0.42, by0),
                 (cx - u * 0.24, cy - u * 0.88),
@@ -2210,7 +2201,7 @@ pub fn draw_video_transport_button(
                 (cx + u * 0.42, by0),
             ];
             cv.fill_poly_aa(&top_bump, fg, 0.95);
-            let lens_col = if dark { rgb(96, 165, 250) } else { rgb(37, 99, 235) };
+            let lens_col = rgb(96, 165, 250);
             cv.stroke_circle_aa(cx, cy + u * 0.12, u * 0.42, sw, lens_col, 1.0);
         }
         VideoBtnIcon::CopiedCheck => {
@@ -2233,7 +2224,12 @@ pub fn draw_video_transport_button(
                     };
                     SetTextColor(cv.mem_dc, fg);
                     let wt = wide(txt);
-                    let mut tr = RECT { left: 0, top: 0, right: w, bottom: h };
+                    let mut tr = RECT {
+                        left: ox,
+                        top: oy,
+                        right: ox + w,
+                        bottom: oy + h,
+                    };
                     DrawTextW(
                         cv.mem_dc,
                         wt.as_ptr(),
@@ -2248,9 +2244,122 @@ pub fn draw_video_transport_button(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_video_floating_hud(
+    hdc: HDC,
+    hud_rc: &RECT,
+    scrub_rc: &RECT,
+    time_rc: &RECT,
+    time_text: &str,
+    frac: f64,
+    knob_hot: bool,
+    btn_rects: &[RECT; 7],
+    btn_kinds: &[VideoBtnIcon; 7],
+    speed_label: &str,
+    hot_btn: Option<usize>,
+    playing: bool,
+    no_audio: bool,
+    dark: bool,
+    dpi: u32,
+    font_bold: HFONT,
+    font_micro: HFONT,
+) {
+    let w = hud_rc.right - hud_rc.left;
+    let h = hud_rc.bottom - hud_rc.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let Some(mut cv) = (unsafe { Canvas::new_capturing(hdc, hud_rc.left, hud_rc.top, w, h) }) else {
+        return;
+    };
+
+    // Always use dark frosted glass backing over video frames for crisp legibility regardless of video brightness
+    let _ = dark;
+    let glass_bg = rgb(14, 18, 26);
+    let rim_col = rgb(255, 255, 255);
+    let rad = scale(10, dpi).max(7) as f32;
+    cv.fill_round_rect_aa(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, rad, glass_bg, 0.58);
+    cv.stroke_round_rect_aa(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, rad, 1.0, rim_col, 0.24);
+
+    // Row 1: Translucent rounded scrub bar + bright timecode
+    let ox = hud_rc.left;
+    let oy = hud_rc.top;
+    let sl = (scrub_rc.left - ox) as f32;
+    let sr = (scrub_rc.right - ox).max(scrub_rc.left - ox + 4) as f32;
+    let scy = ((scrub_rc.top + scrub_rc.bottom) / 2 - oy) as f32;
+    let track_h = scale(4, dpi).max(3) as f32;
+    let ty0 = scy - track_h * 0.5;
+    let ty1 = ty0 + track_h;
+    cv.fill_round_rect_aa(sl, ty0, sr, ty1, track_h * 0.5, rgb(255, 255, 255), 0.24);
+
+    let span = (sr - sl).max(1.0);
+    let fill_x = sl + span * (frac.clamp(0.0, 1.0) as f32);
+    if fill_x > sl + 1.0 {
+        cv.fill_round_rect_aa(sl, ty0, fill_x, ty1, track_h * 0.5, rgb(59, 130, 246), 0.96);
+    }
+
+    let kn_r = if knob_hot { scale(6, dpi) } else { scale(5, dpi) } as f32;
+    let kn_col = if knob_hot { rgb(147, 197, 253) } else { rgb(96, 165, 250) };
+    cv.fill_circle_aa(fill_x, scy, kn_r, kn_col, 1.0);
+    cv.stroke_circle_aa(fill_x, scy, kn_r, 1.2, rgb(255, 255, 255), 0.95);
 
     unsafe {
-        cv.blit_to(hdc, rc.left, rc.top);
+        SetBkMode(cv.mem_dc, TRANSPARENT as i32);
+        let old_f = if !font_micro.is_null() {
+            SelectObject(cv.mem_dc, font_micro as _)
+        } else {
+            null_mut()
+        };
+        SetTextColor(cv.mem_dc, rgb(235, 240, 248));
+        let mut r_t = RECT {
+            left: time_rc.left - ox,
+            top: time_rc.top - oy,
+            right: time_rc.right - ox,
+            bottom: time_rc.bottom - oy,
+        };
+        let wt = wide(time_text);
+        DrawTextW(
+            cv.mem_dc,
+            wt.as_ptr(),
+            -1,
+            &mut r_t,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        if !old_f.is_null() {
+            SelectObject(cv.mem_dc, old_f);
+        }
+    }
+
+    // Row 2: 7 crisp translucent buttons blended right onto the floating HUD canvas
+    for i in 0..7 {
+        let rc = &btn_rects[i];
+        let bw = rc.right - rc.left;
+        let bh = rc.bottom - rc.top;
+        if bw <= 0 || bh <= 0 {
+            continue;
+        }
+        draw_video_button_on_canvas(
+            &mut cv,
+            rc.left - ox,
+            rc.top - oy,
+            bw,
+            bh,
+            btn_kinds[i],
+            if i == 4 { Some(speed_label) } else { None },
+            true,
+            dpi,
+            hot_btn == Some(i),
+            i == 2 && playing,
+            i == 5 && no_audio,
+            font_bold,
+            0.52,
+        );
+    }
+
+    unsafe {
+        cv.blit_to(hdc, hud_rc.left, hud_rc.top);
     }
 }
 

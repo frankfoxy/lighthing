@@ -34,6 +34,7 @@
   "menu.view.filter_pos.left": "&Left",
   "menu.view.filter_pos.right": "&Right",
   "menu.view.status_bar": "&Status Bar",
+  "menu.view.shortcut_osd": "Hold Alt/Ctrl &Shortcut OSD",
   "menu.view.quick_col": "&Quick Select Column (Key)",
   "menu.view.preview_panel": "&Preview Panel",
   "menu.view.preview_cycle_dock": "Cycle Preview Dock (&Left / Bottom / Right)",

@@ -100,6 +100,7 @@ const ID_GEN_ENTER_TOP: usize = 1109;
 const ID_GEN_QUOTE_PATH: usize = 1110;
 const ID_GEN_FOLDERS_FIRST: usize = 1111;
 const ID_GEN_FILTER_POS: usize = 1113;
+const ID_GEN_SHORTCUT_OSD: usize = 1114;
 
 // Keyboard tab
 const ID_KB_TOGGLE_EDIT: usize = 1201;
@@ -229,6 +230,7 @@ struct OptionsState {
     hwnd_enter_top: HWND,
     hwnd_quote_path: HWND,
     hwnd_folders_first: HWND,
+    hwnd_shortcut_osd: HWND,
 
     // Keyboard
     hwnd_hk_toggle: HWND,
@@ -414,6 +416,7 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
     set_chk(st.hwnd_enter_top, st.cfg.run_count_enter_top);
     set_chk(st.hwnd_quote_path, st.cfg.double_quote_copy_path);
     set_chk(st.hwnd_folders_first, st.cfg.folders_first);
+    set_chk(st.hwnd_shortcut_osd, st.cfg.show_shortcut_osd);
 
     // Preview
     set_chk(st.hwnd_prv_show, st.cfg.show_preview_panel);
@@ -500,6 +503,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
     st.cfg.run_count_enter_top = get_chk(st.hwnd_enter_top);
     st.cfg.double_quote_copy_path = get_chk(st.hwnd_quote_path);
     st.cfg.folders_first = get_chk(st.hwnd_folders_first);
+    st.cfg.show_shortcut_osd = get_chk(st.hwnd_shortcut_osd);
 
     st.cfg.show_preview_panel = get_chk(st.hwnd_prv_show);
     st.cfg.preview_side = match SendMessageW(st.hwnd_prv_dock, CB_GETCURSEL, 0, 0) {
@@ -885,6 +889,8 @@ unsafe extern "system" fn options_wnd_proc(
         st.hwnd_quote_path = make_chk(ID_GEN_QUOTE_PATH, px, gy, pw, "Wrap copied paths in double quotes", 0, &mut ctrls);
         gy += scale(24, dpi);
         st.hwnd_folders_first = make_chk(ID_GEN_FOLDERS_FIRST, px, gy, pw, "Always sort folders before files", 0, &mut ctrls);
+        gy += scale(24, dpi);
+        st.hwnd_shortcut_osd = make_chk(ID_GEN_SHORTCUT_OSD, px, gy, pw, "Show translucent shortcut OSD when holding Alt / Ctrl", 0, &mut ctrls);
 
         // --- Page 1: Keyboard (Everything-style) ---
         let mut ky = top_y;
@@ -1456,6 +1462,7 @@ pub fn open_options_window(
         hwnd_enter_top: null_mut(),
         hwnd_quote_path: null_mut(),
         hwnd_folders_first: null_mut(),
+        hwnd_shortcut_osd: null_mut(),
         hwnd_hk_toggle: null_mut(),
         hwnd_hk_show: null_mut(),
         hwnd_hk_new: null_mut(),

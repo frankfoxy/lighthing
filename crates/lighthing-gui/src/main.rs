@@ -6,6 +6,7 @@ mod highlight;
 mod history;
 mod i18n;
 mod options_dlg;
+mod osd;
 mod perf_log;
 mod preview;
 mod shell;
@@ -41,9 +42,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
     GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MapWindowPoints, MonitorFromWindow,
-    RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    UpdateWindow, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH,
-    HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+    RedrawWindow, RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{
@@ -78,9 +80,9 @@ use windows_sys::Win32::UI::Controls::{
     WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_MENU,
-    VK_RBUTTON, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON,
+    VK_LWIN, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteExW, BROWSEINFOW, SHELLEXECUTEINFOW,
@@ -99,12 +101,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE, IDYES,
     MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN,
+    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSEXW, WNDPROC,
     WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
     WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -187,6 +191,7 @@ const CMD_VIEW_PREVIEW_FLIP_SIDE: usize = 2208;
 const CMD_VIEW_FILTER_HIDE: usize = 2280;
 const CMD_VIEW_FILTER_LEFT: usize = 2281;
 const CMD_VIEW_FILTER_RIGHT: usize = 2282;
+const CMD_VIEW_SHORTCUT_OSD: usize = 2283;
 const CMD_VIEW_THEME_SYSTEM: usize = 2210;
 const CMD_VIEW_THEME_DARK: usize = 2211;
 const CMD_VIEW_THEME_LIGHT: usize = 2212;
@@ -300,6 +305,8 @@ const TIMER_SHELL_RECONCILE: usize = 5;
 const TIMER_WSL_PROGRESS: usize = 6;
 const TIMER_PREVIEW_DEBOUNCE: usize = 7;
 const TIMER_HIST_COMMIT: usize = 8;
+const TIMER_OSD_HOLD: usize = 9;
+const TIMER_OSD_POLL: usize = 10;
 const MAX_SEARCH_HISTORY: usize = 50;
 const WM_QUERY_DONE: u32 = WM_APP + 1;
 const WM_INDEX_UPDATED: u32 = WM_APP + 3;
@@ -592,6 +599,7 @@ struct GuiState {
     hwnd_splitter: HWND,
     hwnd_splitter_tip: HWND,
     preview: Option<preview::PreviewPane>,
+    osd: Option<osd::ShortcutOsd>,
     pre_preview_window_rect: Option<(i32, i32, i32, i32)>,
     splitter_hot: bool,
     splitter_tracking_mouse: bool,
@@ -1985,6 +1993,17 @@ fn layout_children(st: &mut GuiState) {
         if !st.hwnd_splitter.is_null() {
             ShowWindow(st.hwnd_splitter, SW_SHOW);
         }
+        let move_nocopy = |hwnd: HWND, x: i32, y: i32, cw: i32, ch: i32| {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                x,
+                y,
+                cw,
+                ch,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+        };
         match (st.cfg.preview_side, show_preview) {
             (PreviewDock::Left, true) => {
                 let max_preview = (w - scale(260, dpi) - strip).max(scale(200, dpi));
@@ -1996,27 +2015,27 @@ fn layout_children(st: &mut GuiState) {
                     p.resize(0, list_y, preview_w, list_h);
                 }
                 if !st.hwnd_splitter.is_null() {
-                    MoveWindow(st.hwnd_splitter, preview_w, list_y, strip, list_h, 1);
+                    move_nocopy(st.hwnd_splitter, preview_w, list_y, strip, list_h);
                 }
-                MoveWindow(st.hwnd_list, preview_w + strip, list_y, list_w, list_h, 1);
+                move_nocopy(st.hwnd_list, preview_w + strip, list_y, list_w, list_h);
             }
             (PreviewDock::Left, false) => {
                 if let Some(p) = &st.preview {
                     p.set_visible(false);
                 }
                 if !st.hwnd_splitter.is_null() {
-                    MoveWindow(st.hwnd_splitter, 0, list_y, strip, list_h, 1);
+                    move_nocopy(st.hwnd_splitter, 0, list_y, strip, list_h);
                 }
-                MoveWindow(st.hwnd_list, strip, list_y, (w - strip).max(scale(200, dpi)), list_h, 1);
+                move_nocopy(st.hwnd_list, strip, list_y, (w - strip).max(scale(200, dpi)), list_h);
             }
             (PreviewDock::Right, true) => {
                 let max_preview = (w - scale(260, dpi) - strip).max(scale(200, dpi));
                 let preview_w =
                     scale(st.cfg.preview_panel_width, dpi).clamp(scale(200, dpi), max_preview);
                 let list_w = (w - preview_w - strip).max(scale(200, dpi));
-                MoveWindow(st.hwnd_list, 0, list_y, list_w, list_h, 1);
+                move_nocopy(st.hwnd_list, 0, list_y, list_w, list_h);
                 if !st.hwnd_splitter.is_null() {
-                    MoveWindow(st.hwnd_splitter, list_w, list_y, strip, list_h, 1);
+                    move_nocopy(st.hwnd_splitter, list_w, list_y, strip, list_h);
                 }
                 if let Some(p) = &st.preview {
                     p.set_visible(true);
@@ -2028,9 +2047,9 @@ fn layout_children(st: &mut GuiState) {
                     p.set_visible(false);
                 }
                 let list_w = (w - strip).max(scale(200, dpi));
-                MoveWindow(st.hwnd_list, 0, list_y, list_w, list_h, 1);
+                move_nocopy(st.hwnd_list, 0, list_y, list_w, list_h);
                 if !st.hwnd_splitter.is_null() {
-                    MoveWindow(st.hwnd_splitter, list_w, list_y, strip, list_h, 1);
+                    move_nocopy(st.hwnd_splitter, list_w, list_y, strip, list_h);
                 }
             }
             (PreviewDock::Bottom, true) => {
@@ -2038,9 +2057,9 @@ fn layout_children(st: &mut GuiState) {
                 let preview_h =
                     scale(st.cfg.preview_panel_height, dpi).clamp(scale(140, dpi), max_prev_h);
                 let top_list_h = (list_h - preview_h - strip).max(scale(80, dpi));
-                MoveWindow(st.hwnd_list, 0, list_y, w, top_list_h, 1);
+                move_nocopy(st.hwnd_list, 0, list_y, w, top_list_h);
                 if !st.hwnd_splitter.is_null() {
-                    MoveWindow(st.hwnd_splitter, 0, list_y + top_list_h, w, strip, 1);
+                    move_nocopy(st.hwnd_splitter, 0, list_y + top_list_h, w, strip);
                 }
                 if let Some(p) = &st.preview {
                     p.set_visible(true);
@@ -2052,9 +2071,9 @@ fn layout_children(st: &mut GuiState) {
                     p.set_visible(false);
                 }
                 let top_list_h = (list_h - strip).max(scale(60, dpi));
-                MoveWindow(st.hwnd_list, 0, list_y, w, top_list_h, 1);
+                move_nocopy(st.hwnd_list, 0, list_y, w, top_list_h);
                 if !st.hwnd_splitter.is_null() {
-                    MoveWindow(st.hwnd_splitter, 0, list_y + top_list_h, w, strip, 1);
+                    move_nocopy(st.hwnd_splitter, 0, list_y + top_list_h, w, strip);
                 }
             }
         }
@@ -2114,6 +2133,7 @@ fn auto_fit_path_column(st: &GuiState) {
 }
 
 fn hide_main_window(st: &mut GuiState) {
+    dismiss_shortcut_osd(st);
     commit_current_query_to_history(st);
     save_search_history(&st.search_history);
     if let Some(p) = st.preview.as_mut() {
@@ -2278,6 +2298,14 @@ fn set_preview_panel_visible(st: &mut GuiState, show: bool) {
         }
     }
     layout_children(st);
+    unsafe {
+        RedrawWindow(
+            st.hwnd_main,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
     sync_menu_checks(st);
     if show {
         refresh_preview_now(st, true);
@@ -2342,6 +2370,7 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
         AppendMenuW(m_fpos, MF_STRING, CMD_VIEW_FILTER_RIGHT, wide(t("menu.view.filter_pos.right")).as_ptr());
         AppendMenuW(m_view, MF_POPUP, m_fpos as usize, wide(t("menu.view.filter_pos")).as_ptr());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_STATUS_BAR, wide(t("menu.view.status_bar")).as_ptr());
+        AppendMenuW(m_view, MF_STRING, CMD_VIEW_SHORTCUT_OSD, wide(t("menu.view.shortcut_osd")).as_ptr());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_QUICK_COL, wide(t("menu.view.quick_col")).as_ptr());
         AppendMenuW(m_view, MF_SEPARATOR, 0, null());
         AppendMenuW(m_view, MF_STRING, CMD_VIEW_PREVIEW_PANEL, wide(&menu_label(t("menu.view.preview_panel"), &sc.toggle_preview)).as_ptr());
@@ -2559,6 +2588,7 @@ fn sync_menu_checks(st: &GuiState) {
         };
         CheckMenuRadioItem(m, CMD_VIEW_FILTER_HIDE as u32, CMD_VIEW_FILTER_RIGHT as u32, fpos_id as u32, MF_BYCOMMAND);
         CheckMenuItem(m, CMD_VIEW_STATUS_BAR as u32, MF_BYCOMMAND | check_flag(st.cfg.show_status_bar));
+        CheckMenuItem(m, CMD_VIEW_SHORTCUT_OSD as u32, MF_BYCOMMAND | check_flag(st.cfg.show_shortcut_osd));
         CheckMenuItem(m, CMD_VIEW_QUICK_COL as u32, MF_BYCOMMAND | check_flag(st.cfg.show_quick_select_col));
         CheckMenuItem(m, CMD_VIEW_PREVIEW_PANEL as u32, MF_BYCOMMAND | check_flag(st.cfg.show_preview_panel));
         CheckMenuItem(m, CMD_VIEW_PREVIEW_SHELL as u32, MF_BYCOMMAND | check_flag(st.cfg.preview_shell_handler));
@@ -4130,18 +4160,50 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             }
             st.save_config();
             layout_children(st);
+            unsafe {
+                RedrawWindow(
+                    st.hwnd_main,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
             sync_menu_checks(st);
         }
         CMD_VIEW_FILTER_HIDE => {
             st.cfg.show_filter_bar = false;
             st.save_config();
             layout_children(st);
+            unsafe {
+                RedrawWindow(
+                    st.hwnd_main,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
             sync_menu_checks(st);
         }
         CMD_VIEW_STATUS_BAR => {
             st.cfg.show_status_bar = !st.cfg.show_status_bar;
             st.save_config();
             layout_children(st);
+            unsafe {
+                RedrawWindow(
+                    st.hwnd_main,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
+            sync_menu_checks(st);
+        }
+        CMD_VIEW_SHORTCUT_OSD => {
+            st.cfg.show_shortcut_osd = !st.cfg.show_shortcut_osd;
+            if !st.cfg.show_shortcut_osd {
+                dismiss_shortcut_osd(st);
+            }
+            st.save_config();
             sync_menu_checks(st);
         }
         CMD_VIEW_QUICK_COL => {
@@ -4200,6 +4262,14 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
                 }
             }
             layout_children(st);
+            unsafe {
+                RedrawWindow(
+                    st.hwnd_main,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
             sync_menu_checks(st);
         }
         CMD_VIEW_FILTER_LEFT => {
@@ -4207,6 +4277,14 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             st.cfg.filter_position = SidePos::Left;
             st.save_config();
             layout_children(st);
+            unsafe {
+                RedrawWindow(
+                    st.hwnd_main,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
             sync_menu_checks(st);
         }
         CMD_VIEW_FILTER_RIGHT => {
@@ -4214,6 +4292,14 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             st.cfg.filter_position = SidePos::Right;
             st.save_config();
             layout_children(st);
+            unsafe {
+                RedrawWindow(
+                    st.hwnd_main,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
             sync_menu_checks(st);
         }
         CMD_VIEW_PREVIEW_SHELL => {
@@ -4662,6 +4748,106 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             dialogs::show_shortcuts_window(st.hwnd_main, &st.cfg, st.dark, &st.i18n);
         }
         CMD_HELP_ABOUT => dialogs::show_about_window(st.hwnd_main, st.dark, &st.i18n),
+        _ => {}
+    }
+}
+
+unsafe fn current_osd_modifier(st: &GuiState) -> Option<osd::OsdModifier> {
+    if !st.cfg.show_shortcut_osd || st.smoke_test || st.hwnd_main.is_null() {
+        return None;
+    }
+    if IsWindowVisible(st.hwnd_main) == 0 || IsIconic(st.hwnd_main) != 0 {
+        return None;
+    }
+    if GetForegroundWindow() != st.hwnd_main {
+        return None;
+    }
+    let alt = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+    let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+    let shift = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+    if alt && !ctrl {
+        Some(if shift { osd::OsdModifier::AltShift } else { osd::OsdModifier::Alt })
+    } else if ctrl && !alt {
+        Some(if shift { osd::OsdModifier::CtrlShift } else { osd::OsdModifier::Ctrl })
+    } else {
+        None
+    }
+}
+
+fn dismiss_shortcut_osd(st: &mut GuiState) {
+    unsafe {
+        if !st.hwnd_main.is_null() {
+            let _ = KillTimer(st.hwnd_main, TIMER_OSD_HOLD);
+            let _ = KillTimer(st.hwnd_main, TIMER_OSD_POLL);
+        }
+    }
+    if let Some(o) = st.osd.as_mut() {
+        o.hide();
+    }
+}
+
+unsafe fn update_osd_from_live_keys(st: &mut GuiState) {
+    let Some(mod_kind) = current_osd_modifier(st) else {
+        dismiss_shortcut_osd(st);
+        return;
+    };
+    let dpi = window_dpi(st.hwnd_main);
+    let status_h = if st.cfg.show_status_bar { status_bar_height(dpi) } else { 0 };
+    let is_zh = st.i18n.lang_code().starts_with("zh");
+    if let Some(o) = st.osd.as_mut() {
+        o.show_for(
+            st.hwnd_main,
+            mod_kind,
+            &st.cfg.shortcuts,
+            st.dark,
+            is_zh,
+            st.cfg.quick_select_alt_mode,
+            dpi,
+            status_h,
+            st.font,
+            st.font_bold,
+        );
+    }
+    SetTimer(st.hwnd_main, TIMER_OSD_POLL, 60, None);
+}
+
+unsafe fn handle_osd_key_event(st: &mut GuiState, msg: &MSG) {
+    if !st.cfg.show_shortcut_osd || st.smoke_test {
+        return;
+    }
+    if msg.hwnd != st.hwnd_main && GetAncestor(msg.hwnd, GA_ROOT) != st.hwnd_main {
+        return;
+    }
+    match msg.message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = msg.wParam as u16;
+            if vk == VK_MENU || vk == VK_CONTROL {
+                if (msg.lParam & (1 << 30)) == 0 {
+                    let already = st.osd.as_ref().is_some_and(|o| o.is_visible());
+                    if already {
+                        update_osd_from_live_keys(st);
+                    } else if current_osd_modifier(st).is_some() {
+                        SetTimer(st.hwnd_main, TIMER_OSD_HOLD, 280, None);
+                    } else {
+                        dismiss_shortcut_osd(st);
+                    }
+                }
+            } else if vk == VK_SHIFT {
+                if st.osd.as_ref().is_some_and(|o| o.is_visible()) {
+                    update_osd_from_live_keys(st);
+                }
+            } else if vk != VK_LWIN && vk != VK_RWIN {
+                dismiss_shortcut_osd(st);
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let vk = msg.wParam as u16;
+            if vk == VK_MENU || vk == VK_CONTROL {
+                dismiss_shortcut_osd(st);
+            } else if vk == VK_SHIFT && st.osd.as_ref().is_some_and(|o| o.is_visible()) {
+                update_osd_from_live_keys(st);
+            }
+        }
         _ => {}
     }
 }
@@ -5584,6 +5770,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 } else {
                     st.inactive_since.get_or_insert_with(std::time::Instant::now);
+                    dismiss_shortcut_osd(st);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -5939,6 +6126,9 @@ unsafe extern "system" fn wnd_proc(
                     &st.cfg.global_hotkey_show,
                     &st.cfg.global_hotkey_new,
                 ));
+                if !st.smoke_test {
+                    st.osd = osd::ShortcutOsd::create(hwnd);
+                }
                 if st.cfg.shell_menu_warmup {
                     SetTimer(hwnd, TIMER_WARMUP, 1500, None);
                 }
@@ -6179,6 +6369,11 @@ unsafe extern "system" fn wnd_proc(
                 } else if wparam == TIMER_PREVIEW_DEBOUNCE {
                     KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
                     refresh_preview_now(st, false);
+                } else if wparam == TIMER_OSD_HOLD {
+                    KillTimer(hwnd, TIMER_OSD_HOLD);
+                    update_osd_from_live_keys(st);
+                } else if wparam == TIMER_OSD_POLL {
+                    update_osd_from_live_keys(st);
                 } else if wparam == TIMER_WSL_PROGRESS {
                     KillTimer(hwnd, TIMER_WSL_PROGRESS);
                     if let Some(ref cancel) = st.wsl_progress_cancel {
@@ -7406,6 +7601,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             if !ptr.is_null() {
                 let st = &mut *ptr;
+                dismiss_shortcut_osd(st);
                 if st.tray.is_some() && !st.smoke_test {
                     hide_main_window(st);
                     return 0;
@@ -7419,6 +7615,8 @@ unsafe extern "system" fn wnd_proc(
             release_shell_cache();
             if !ptr.is_null() {
                 let st = &mut *ptr;
+                dismiss_shortcut_osd(st);
+                st.osd = None;
                 if let Some(p) = st.preview.as_mut() {
                     p.unload_and_clear();
                 }
@@ -8187,6 +8385,7 @@ fn main() {
         hwnd_splitter: null_mut(),
         hwnd_splitter_tip: null_mut(),
         preview: None,
+        osd: None,
         pre_preview_window_rect: None,
         splitter_hot: false,
         splitter_tracking_mouse: false,
@@ -8323,6 +8522,7 @@ fn main() {
             if dialogs::handle_modeless_key(&msg) {
                 continue;
             }
+            handle_osd_key_event(&mut state, &msg);
             if handle_hover_mouse_wheel(&mut state, &msg) {
                 continue;
             }

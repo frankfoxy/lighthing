@@ -181,6 +181,7 @@ pub struct AppConfig {
     pub global_hotkey_show: String,
     pub global_hotkey_new: String,
     pub show_preview_panel: bool,
+    pub show_shortcut_osd: bool,
     pub preview_side: PreviewDock,
     pub preview_panel_width: i32,
     pub preview_panel_height: i32,
@@ -515,6 +516,7 @@ impl Default for AppConfig {
             show_filter_bar: false,
             show_status_bar: true,
             show_quick_select_col: true,
+            show_shortcut_osd: true,
             pinyin_search: true,
             match_case: false,
             whole_mode: WholeMatchMode::Off,
@@ -677,6 +679,11 @@ impl AppConfig {
             "show_filter_bar" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.show_filter_bar = b;
+                }
+            }
+            "show_shortcut_osd" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.show_shortcut_osd = b;
                 }
             }
             "show_status_bar" => {
@@ -1190,6 +1197,7 @@ filter_indicator = {filter_ind}
 filter_position = {filter_pos}
 show_menu_bar = {}
 show_filter_bar = {}
+show_shortcut_osd = {}
 show_status_bar = {}
 show_quick_select_col = {}
 pinyin_search = {}
@@ -1307,6 +1315,7 @@ include_only_files = {}
             self.language,
             self.show_menu_bar,
             self.show_filter_bar,
+            self.show_shortcut_osd,
             self.show_status_bar,
             self.show_quick_select_col,
             self.pinyin_search,

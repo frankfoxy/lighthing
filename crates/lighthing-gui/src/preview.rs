@@ -14,12 +14,12 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, W
 use windows_sys::Win32::Globalization::MultiByteToWideChar;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
     GetDC, GetDIBits, GetObjectW, GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, LineTo,
     MoveToEx, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode, SetStretchBltMode,
     SetTextColor, StretchDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HALFTONE, HBITMAP,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HALFTONE, HBITMAP,
     HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
@@ -51,10 +51,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetClientRect, GetCursorPos, GetScrollInfo, LoadCursorW, MoveWindow, PostMessageW,
-    RegisterClassExW, SendMessageW, SetCursor, ShowWindow, TrackPopupMenu, CREATESTRUCTW,
-    CS_DBLCLKS, GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, MF_GRAYED, MF_STRING, SB_BOTTOM,
-    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
-    SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
+    RegisterClassExW, SendMessageW, SetCursor, SetWindowPos, ShowWindow, TrackPopupMenu,
+    CREATESTRUCTW, CS_DBLCLKS, GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, MF_GRAYED, MF_STRING,
+    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
+    SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_COMMAND, WM_CREATE, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
     WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CHILD,
@@ -1992,6 +1993,7 @@ struct PaneState {
     vid_muted: bool,
     vid_speed: f32,
     vid_canvas_rc: RECT,
+    vid_hud_rc: RECT,
     vid_scrub_rc: RECT,
     vid_btn_rects: [RECT; 7],
     vid_hot_btn: Option<usize>,
@@ -2595,6 +2597,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
     let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     if !matches!(st.content, PreviewContent::Video(_)) {
         st.vid_canvas_rc = zero_rc;
+        st.vid_hud_rc = zero_rc;
         st.vid_scrub_rc = zero_rc;
         st.vid_btn_rects = [zero_rc; 7];
     }
@@ -2645,31 +2648,31 @@ unsafe fn paint_pane(st: &mut PaneState) {
             DrawTextW(hdc, wi.as_ptr(), (wi.len() - 1) as i32, &mut rf, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         PreviewContent::Video(v) => {
-            let ctrl_h = scale(68, dpi).min((body.bottom - body.top).max(0));
-            let ctrl_top = (body.bottom - ctrl_h).max(body.top);
+            // Maximize visual area: video occupies the entire body; controls float translucently at the bottom
             let canvas_rc = RECT {
-                left: body.left + scale(8, dpi),
-                top: body.top + scale(8, dpi),
-                right: (body.right - scale(8, dpi)).max(body.left + 1),
-                bottom: (ctrl_top - scale(6, dpi)).max(body.top + 1),
+                left: body.left + scale(4, dpi),
+                top: body.top + scale(4, dpi),
+                right: (body.right - scale(4, dpi)).max(body.left + 1),
+                bottom: (body.bottom - scale(4, dpi)).max(body.top + 1),
             };
             st.vid_canvas_rc = canvas_rc;
             paint_image_fitted(hdc, &canvas_rc, &v.frame.image, st.dark, dpi);
 
-            let ctrl_bg = if st.dark { rgb(22, 24, 28) } else { rgb(241, 243, 247) };
-            let ctrl_rc = RECT { left: 0, top: ctrl_top, right: w, bottom: body.bottom };
-            let b_ctrl = CreateSolidBrush(ctrl_bg);
-            FillRect(hdc, &ctrl_rc, b_ctrl);
-            DeleteObject(b_ctrl as _);
+            let body_h = (body.bottom - body.top).max(1);
+            let hud_h = scale(64, dpi).min(body_h);
+            let min_hud_w = scale(220, dpi).min((w - scale(8, dpi)).max(1));
+            let hud_w = (w - scale(16, dpi)).clamp(min_hud_w, scale(430, dpi));
+            let hud_left = ((w - hud_w) / 2).max(scale(4, dpi));
+            let hud_top = (body.bottom - hud_h - scale(10, dpi)).max(body.top + scale(4, dpi));
+            let hud_rc = RECT {
+                left: hud_left,
+                top: hud_top,
+                right: (hud_left + hud_w).min(w - scale(4, dpi)),
+                bottom: (hud_top + hud_h).min(body.bottom - scale(4, dpi)),
+            };
+            st.vid_hud_rc = hud_rc;
 
-            let p_top = CreatePen(PS_SOLID, 1, border_col);
-            let old_p = SelectObject(hdc, p_top as _);
-            MoveToEx(hdc, 0, ctrl_top, null_mut());
-            LineTo(hdc, w, ctrl_top);
-            SelectObject(hdc, old_p);
-            DeleteObject(p_top as _);
-
-            // Row 1: Scrub track + timecode / frame index
+            let hud_pad = scale(10, dpi);
             let disp_hns = st.vid_scrub_preview_hns.unwrap_or(v.frame.pts_hns);
             let dur_hns = v.meta.duration_hns;
             let time_str = if dur_hns > 0 {
@@ -2683,75 +2686,33 @@ unsafe fn paint_pane(st: &mut PaneState) {
                 format!("{} · F{}", format_timecode(disp_hns, true), v.frame.frame_index)
             };
 
-            let row1_y = ctrl_top + scale(6, dpi);
+            let row1_y = hud_rc.top + scale(5, dpi);
             let row1_h = scale(18, dpi);
-            let time_w = scale(146, dpi).min(((w - pad * 2) / 2).max(scale(80, dpi)));
-            let scrub_right = (w - pad - time_w - scale(8, dpi)).max(pad + scale(36, dpi));
+            let avail_w = (hud_rc.right - hud_rc.left - hud_pad * 2).max(40);
+            let time_w = scale(136, dpi).min((avail_w / 2).max(scale(74, dpi)));
+            let scrub_right = (hud_rc.right - hud_pad - time_w - scale(8, dpi))
+                .max(hud_rc.left + hud_pad + scale(32, dpi));
             let scrub_rc = RECT {
-                left: pad,
+                left: hud_rc.left + hud_pad,
                 top: row1_y,
                 right: scrub_right,
                 bottom: row1_y + row1_h,
             };
             st.vid_scrub_rc = scrub_rc;
 
-            let mut r_time = RECT {
+            let time_rc = RECT {
                 left: scrub_right + scale(6, dpi),
                 top: row1_y,
-                right: (w - pad).max(scrub_right + scale(6, dpi)),
+                right: (hud_rc.right - hud_pad).max(scrub_right + scale(6, dpi)),
                 bottom: row1_y + row1_h,
             };
-            SelectObject(hdc, st.font_micro as _);
-            SetTextColor(hdc, fg_muted);
-            let wtime = wide(&time_str);
-            DrawTextW(hdc, wtime.as_ptr(), (wtime.len() - 1) as i32, &mut r_time, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-            let track_h = scale(4, dpi).max(3);
-            let track_cy = (scrub_rc.top + scrub_rc.bottom) / 2;
-            let track_top = track_cy - track_h / 2;
-            let track_w = (scrub_rc.right - scrub_rc.left).max(1);
             let frac = if dur_hns > 0 {
                 (disp_hns as f64 / dur_hns as f64).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let fill_x = scrub_rc.left + ((track_w as f64 * frac).round() as i32).clamp(0, track_w);
 
-            let track_bg = if st.dark { rgb(48, 52, 60) } else { rgb(206, 212, 222) };
-            let b_tr = CreateSolidBrush(track_bg);
-            let tr_rc = RECT { left: scrub_rc.left, top: track_top, right: scrub_rc.right, bottom: track_top + track_h };
-            FillRect(hdc, &tr_rc, b_tr);
-            DeleteObject(b_tr as _);
-
-            let accent = if st.dark { rgb(59, 130, 246) } else { rgb(37, 99, 235) };
-            if fill_x > scrub_rc.left {
-                let b_fl = CreateSolidBrush(accent);
-                let fl_rc = RECT { left: scrub_rc.left, top: track_top, right: fill_x, bottom: track_top + track_h };
-                FillRect(hdc, &fl_rc, b_fl);
-                DeleteObject(b_fl as _);
-            }
-
-            let kn_r = if st.vid_hot_scrub || st.vid_scrubbing {
-                scale(6, dpi)
-            } else {
-                scale(5, dpi)
-            };
-            let kn_br = CreateSolidBrush(if st.vid_hot_scrub || st.vid_scrubbing {
-                rgb(96, 165, 250)
-            } else {
-                accent
-            });
-            let kn_pen = CreatePen(PS_SOLID, 1, if st.dark { rgb(243, 244, 246) } else { rgb(255, 255, 255) });
-            let ob = SelectObject(hdc, kn_br as _);
-            let op = SelectObject(hdc, kn_pen as _);
-            Ellipse(hdc, fill_x - kn_r, track_cy - kn_r, fill_x + kn_r, track_cy + kn_r);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            DeleteObject(kn_br as _);
-            DeleteObject(kn_pen as _);
-
-            // Row 2: 7 transport buttons centered with crisp enlarged AA vector icons
-            let row2_y = ctrl_top + scale(31, dpi);
+            let row2_y = hud_rc.top + scale(27, dpi);
             let btn_h = scale(30, dpi);
             let gap = scale(6, dpi);
             let widths = [
@@ -2764,65 +2725,63 @@ unsafe fn paint_pane(st: &mut PaneState) {
                 scale(36, dpi),
             ];
             let total_bw: i32 = widths.iter().sum::<i32>() + gap * 6;
-            let mut bx = ((w - total_bw) / 2).max(pad);
-            let copied_active = v
-                .copied_flash_until
-                .is_some_and(|t| Instant::now() < t);
-
+            let mut bx = (hud_rc.left + ((hud_rc.right - hud_rc.left - total_bw) / 2))
+                .max(hud_rc.left + hud_pad);
             for (i, &bw) in widths.iter().enumerate() {
                 let r_b = RECT {
                     left: bx,
                     top: row2_y,
-                    right: (bx + bw).min(w - pad),
-                    bottom: row2_y + btn_h,
+                    right: (bx + bw).min(hud_rc.right - hud_pad),
+                    bottom: (row2_y + btn_h).min(hud_rc.bottom - scale(4, dpi)),
                 };
                 st.vid_btn_rects[i] = r_b;
                 bx += bw + gap;
-                if r_b.right <= r_b.left {
-                    continue;
-                }
-                let hot = st.vid_hot_btn == Some(i);
-                let spd_txt = if i == 4 { Some(speed_label(v.speed)) } else { None };
-                let kind = match i {
-                    0 => crate::ui_draw::VideoBtnIcon::Restart,
-                    1 => crate::ui_draw::VideoBtnIcon::PrevFrame,
-                    2 => {
-                        if v.playing {
-                            crate::ui_draw::VideoBtnIcon::Pause
-                        } else {
-                            crate::ui_draw::VideoBtnIcon::Play
-                        }
-                    }
-                    3 => crate::ui_draw::VideoBtnIcon::NextFrame,
-                    4 => crate::ui_draw::VideoBtnIcon::Speed,
-                    5 => {
-                        if !v.meta.has_audio || v.muted {
-                            crate::ui_draw::VideoBtnIcon::Muted
-                        } else {
-                            crate::ui_draw::VideoBtnIcon::Unmuted
-                        }
-                    }
-                    _ => {
-                        if copied_active {
-                            crate::ui_draw::VideoBtnIcon::CopiedCheck
-                        } else {
-                            crate::ui_draw::VideoBtnIcon::CopyFrame
-                        }
-                    }
-                };
-                crate::ui_draw::draw_video_transport_button(
-                    hdc,
-                    &r_b,
-                    kind,
-                    spd_txt.as_deref(),
-                    st.dark,
-                    dpi,
-                    hot,
-                    i == 2 && v.playing,
-                    i == 5 && !v.meta.has_audio,
-                    st.font_bold,
-                );
             }
+
+            let copied_active = v
+                .copied_flash_until
+                .is_some_and(|t| Instant::now() < t);
+            let spd_txt = speed_label(v.speed);
+            let kinds = [
+                crate::ui_draw::VideoBtnIcon::Restart,
+                crate::ui_draw::VideoBtnIcon::PrevFrame,
+                if v.playing {
+                    crate::ui_draw::VideoBtnIcon::Pause
+                } else {
+                    crate::ui_draw::VideoBtnIcon::Play
+                },
+                crate::ui_draw::VideoBtnIcon::NextFrame,
+                crate::ui_draw::VideoBtnIcon::Speed,
+                if !v.meta.has_audio || v.muted {
+                    crate::ui_draw::VideoBtnIcon::Muted
+                } else {
+                    crate::ui_draw::VideoBtnIcon::Unmuted
+                },
+                if copied_active {
+                    crate::ui_draw::VideoBtnIcon::CopiedCheck
+                } else {
+                    crate::ui_draw::VideoBtnIcon::CopyFrame
+                },
+            ];
+            crate::ui_draw::draw_video_floating_hud(
+                hdc,
+                &hud_rc,
+                &scrub_rc,
+                &time_rc,
+                &time_str,
+                frac,
+                st.vid_hot_scrub || st.vid_scrubbing,
+                &st.vid_btn_rects,
+                &kinds,
+                &spd_txt,
+                st.vid_hot_btn,
+                v.playing,
+                !v.meta.has_audio,
+                st.dark,
+                dpi,
+                st.font_bold,
+                st.font_micro,
+            );
         }
         PreviewContent::Code {
             plain_lines,
@@ -3635,6 +3594,9 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                         return 0;
                     }
                 }
+                if pt_in_rect(&st.vid_hud_rc, pt) {
+                    return 0;
+                }
                 if pt_in_rect(&st.vid_canvas_rc, pt) {
                     trigger_video_btn(st, 2);
                     return 0;
@@ -4069,6 +4031,7 @@ impl PreviewPane {
                 vid_muted: true,
                 vid_speed: 1.0,
                 vid_canvas_rc: zero_rc,
+                vid_hud_rc: zero_rc,
                 vid_scrub_rc: zero_rc,
                 vid_btn_rects: [zero_rc; 7],
                 vid_hot_btn: None,
@@ -4208,7 +4171,17 @@ impl PreviewPane {
 
     pub fn resize(&self, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
-            MoveWindow((*self.state_ptr).hwnd, x, y, w, h, 1);
+            let hwnd = (*self.state_ptr).hwnd;
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            InvalidateRect(hwnd, null(), 0);
         }
     }
 

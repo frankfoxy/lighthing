@@ -34,6 +34,7 @@
   "menu.view.filter_pos.left": "左侧(&L)",
   "menu.view.filter_pos.right": "右侧(&R)",
   "menu.view.status_bar": "状态栏(&S)",
+  "menu.view.shortcut_osd": "长按 Alt/Ctrl 快捷键浮层(&O)",
   "menu.view.quick_col": "快速选择键列(&Q)",
   "menu.view.preview_panel": "预览面板(&P)",
   "menu.view.preview_cycle_dock": "切换预览停靠位置（左 / 下 / 右）(&L)",
