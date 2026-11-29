@@ -13,7 +13,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, GetClientRect, GetMenuBarInfo, GetMenuItemInfoW, GetWindowRect, DI_NORMAL, HICON,
-    HMENU, MENUBARINFO, MENUITEMINFOW, MIIM_STRING, OBJID_MENU,
+    HMENU, MENUBARINFO, MENUITEMINFOW, MIIM_ID, MIIM_STRING, OBJID_MENU,
 };
 
 use crate::config::{FilterIndicatorStyle, PreviewDock, StatusBarStyle};
@@ -1608,24 +1608,104 @@ struct UahDrawMenuItem {
     umi: UahMenuItem,
 }
 
-/// Paints the top-level Win32 menu bar natively in dark mode when Windows switches themes live.
+/// Paints an anti-aliased release update badge pill (used both on the top menu bar and fallback search row).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_update_badge_pill(
+    hdc: HDC,
+    rc: &RECT,
+    text: &str,
+    bg_backdrop: u32,
+    dark: bool,
+    hot: bool,
+    dpi: u32,
+    font: HFONT,
+) {
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+    let Some(mut cv) = Canvas::new(hdc, w, h) else {
+        return;
+    };
+
+    cv.fill_solid(bg_backdrop);
+    let pad_x = scale(3, dpi).max(2) as f32;
+    let pad_y = scale(2, dpi).max(1) as f32;
+    let x0 = pad_x;
+    let y0 = pad_y;
+    let x1 = (w as f32 - pad_x).max(x0 + 4.0);
+    let y1 = (h as f32 - pad_y).max(y0 + 4.0);
+    let rad = ((y1 - y0) * 0.48).min(scale(9, dpi) as f32).max(3.0);
+
+    let (fill_col, border_col, border_alpha, fg_col) = if dark {
+        if hot {
+            (rgb(20, 148, 102), rgb(110, 231, 183), 0.95, rgb(255, 255, 255))
+        } else {
+            (rgb(16, 118, 82), rgb(52, 211, 153), 0.85, rgb(236, 253, 245))
+        }
+    } else if hot {
+        (rgb(187, 247, 208), rgb(21, 128, 61), 0.95, rgb(20, 83, 45))
+    } else {
+        (rgb(220, 252, 231), rgb(22, 163, 74), 0.85, rgb(21, 128, 61))
+    };
+
+    cv.fill_round_rect_aa(x0, y0, x1, y1, rad, fill_col, 1.0);
+    cv.stroke_round_rect_aa(x0, y0, x1, y1, rad, 1.0, border_col, border_alpha);
+
+    let mem_dc = cv.mem_dc;
+    let old_mode = SetBkMode(mem_dc, TRANSPARENT as i32);
+    let old_col = SetTextColor(mem_dc, fg_col);
+    let old_f = if !font.is_null() {
+        SelectObject(mem_dc, font as _)
+    } else {
+        null_mut()
+    };
+    let mut tr = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    let ws = wide(text);
+    DrawTextW(
+        mem_dc,
+        ws.as_ptr(),
+        (ws.len() - 1) as i32,
+        &mut tr,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    if !old_f.is_null() {
+        SelectObject(mem_dc, old_f);
+    }
+    SetTextColor(mem_dc, old_col);
+    SetBkMode(mem_dc, old_mode);
+    cv.blit_to(hdc, rc.left, rc.top);
+}
+
+/// Paints the top-level Win32 menu bar natively in dark mode (and custom-draws the update pill tag in both themes).
 pub unsafe fn handle_dark_menu_bar(
     hwnd: HWND,
     msg: u32,
     lparam: LPARAM,
     dark: bool,
     font: HFONT,
+    dpi: u32,
+    update_badge_id: Option<u32>,
 ) -> Option<LRESULT> {
-    if !dark || lparam == 0 {
+    if lparam == 0 {
         return None;
     }
-    let menu_bg = rgb(32, 32, 32);
+    if !dark && (msg != WM_UAHDRAWMENUITEM || update_badge_id.is_none()) {
+        return None;
+    }
+    let menu_bg = if dark { rgb(32, 32, 32) } else { rgb(243, 243, 243) };
     let item_hot_bg = rgb(56, 60, 68);
     let item_fg = rgb(240, 240, 240);
     let item_inactive_fg = rgb(156, 163, 175);
 
     match msg {
         WM_UAHDRAWMENU => {
+            if !dark {
+                return None;
+            }
             let um = &*(lparam as *const UahMenu);
             let mut mbi: MENUBARINFO = std::mem::zeroed();
             mbi.cbSize = std::mem::size_of::<MENUBARINFO>() as u32;
@@ -1649,7 +1729,7 @@ pub unsafe fn handle_dark_menu_bar(
             let mut text_buf = [0u16; 128];
             let mut mii: MENUITEMINFOW = std::mem::zeroed();
             mii.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
-            mii.fMask = MIIM_STRING;
+            mii.fMask = MIIM_STRING | MIIM_ID;
             mii.dwTypeData = text_buf.as_mut_ptr();
             mii.cch = (text_buf.len() - 1) as u32;
 
@@ -1657,6 +1737,24 @@ pub unsafe fn handle_dark_menu_bar(
             let hot = (udmi.dis.itemState & (ODS_HOTLIGHT | ODS_SELECTED)) != 0;
             let inactive = (udmi.dis.itemState & ODS_INACTIVE) != 0;
             let no_accel = (udmi.dis.itemState & ODS_NOACCEL) != 0;
+
+            if update_badge_id.is_some_and(|id| mii.wID == id) && got != 0 && mii.cch > 0 {
+                let label = String::from_utf16_lossy(&text_buf[..mii.cch as usize]);
+                draw_update_badge_pill(
+                    udmi.dis.hDC,
+                    &udmi.dis.rcItem,
+                    label.trim(),
+                    menu_bg,
+                    dark,
+                    hot,
+                    dpi,
+                    font,
+                );
+                return Some(0);
+            }
+            if !dark {
+                return None;
+            }
 
             let bg_col = if hot { item_hot_bg } else { menu_bg };
             let fg_col = if inactive { item_inactive_fg } else { item_fg };

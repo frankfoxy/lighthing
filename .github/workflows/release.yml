@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test --workspace --release
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.5.0" }
+          New-Item -ItemType Directory -Force -Path dist, release-pkg | Out-Null
+          Copy-Item target\release\lighthing-gui.exe release-pkg\
+          Copy-Item target\release\lighthing-cli.exe release-pkg\
+          Copy-Item README.md, README_CN.md, LICENSE* release-pkg\ -ErrorAction SilentlyContinue
+          $zipPath = "dist/lighthing-$tag-windows-x64.zip"
+          Compress-Archive -Path release-pkg\* -DestinationPath $zipPath -Force
+          Copy-Item target\release\lighthing-gui.exe dist\lighthing-gui.exe -Force
+          Push-Location dist
+          Get-FileHash -Algorithm SHA256 lighthing-gui.exe, "lighthing-$tag-windows-x64.zip" |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content -Encoding Ascii SHA256SUMS.txt
+          Pop-Location
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Lighthing ${{ github.ref_name }}
+          body_path: docs/RELEASE_NOTES.md
+          files: |
+            dist/lighthing-gui.exe
+            dist/lighthing-*.zip
+            dist/SHA256SUMS.txt

@@ -9,6 +9,7 @@ use crate::config::AppConfig;
 const EN_US_JSON: &str = include_str!("../locales/en-US.json");
 const ZH_CN_JSON: &str = include_str!("../locales/zh-CN.json");
 
+#[derive(Clone)]
 pub struct I18n {
     #[allow(dead_code)]
     lang: String,

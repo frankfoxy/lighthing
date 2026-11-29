@@ -151,6 +151,7 @@ const ID_GEN_STARTUP: usize = 1103;
 const ID_GEN_IME: usize = 1104;
 const ID_GEN_PINYIN: usize = 1105;
 const ID_GEN_QUICK_COL: usize = 1106;
+const ID_GEN_AUTO_UPDATE: usize = 1107;
 
 // Page 1: UI
 const ID_UI_THEME: usize = 1121;
@@ -400,6 +401,7 @@ struct OptionsState {
     hwnd_ime: HWND,
     hwnd_pinyin: HWND,
     hwnd_quick_col: HWND,
+    hwnd_auto_update: HWND,
 
     // Page 1: UI
     hwnd_theme: HWND,
@@ -1089,6 +1091,7 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
     set_chk(st.hwnd_ime, st.cfg.ime_default_off);
     set_chk(st.hwnd_pinyin, st.cfg.pinyin_search);
     set_chk(st.hwnd_quick_col, st.cfg.show_quick_select_col);
+    set_chk(st.hwnd_auto_update, st.cfg.auto_check_updates);
 
     // Page 1: UI
     let th_idx = match st.cfg.theme {
@@ -1286,6 +1289,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
     st.cfg.ime_default_off = get_chk(st.hwnd_ime);
     st.cfg.pinyin_search = get_chk(st.hwnd_pinyin);
     st.cfg.show_quick_select_col = get_chk(st.hwnd_quick_col);
+    st.cfg.auto_check_updates = get_chk(st.hwnd_auto_update);
 
     // Page 1: UI
     st.cfg.theme = match SendMessageW(st.hwnd_theme, CB_GETCURSEL, 0, 0) {
@@ -1854,6 +1858,8 @@ unsafe extern "system" fn options_wnd_proc(
         st.hwnd_pinyin = make_chk(ID_GEN_PINYIN, px, gy, pw, tr(is_zh, "Enable Chinese Pinyin mixed search (Alt+Z)", "启用中文拼音与中英混搜 (Alt+Z)"), 0, &mut ctrls);
         gy += scale(26, dpi);
         st.hwnd_quick_col = make_chk(ID_GEN_QUICK_COL, px, gy, pw, tr(is_zh, "Show Quick Select key column in result list", "在结果列表中显示快速选择键列 (Key)"), 0, &mut ctrls);
+        gy += scale(26, dpi);
+        st.hwnd_auto_update = make_chk(ID_GEN_AUTO_UPDATE, px, gy, pw, tr(is_zh, "Automatically check for updates on GitHub at startup", "启动时自动检查 GitHub 新版本更新"), 0, &mut ctrls);
 
         // --- Page 1: UI ---
         let mut uy = top_y;
@@ -3687,6 +3693,7 @@ pub fn open_options_window(
         hwnd_ime: null_mut(),
         hwnd_pinyin: null_mut(),
         hwnd_quick_col: null_mut(),
+        hwnd_auto_update: null_mut(),
         hwnd_theme: null_mut(),
         hwnd_hl: null_mut(),
         hwnd_sb: null_mut(),

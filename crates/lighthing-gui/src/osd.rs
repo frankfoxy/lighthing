@@ -716,11 +716,9 @@ impl ShortcutOsd {
         let owner_w = (owner_wr.right - owner_wr.left).max(320);
         let max_rows = payload.columns.iter().map(|c| c.items.len()).max().unwrap_or(1);
 
-        let pad_x = scale(14, dpi);
         let pad_y = scale(8, dpi);
         let col_hdr_h = scale(18, dpi);
         let row_h = scale(20, dpi);
-        let col_gap = scale(16, dpi);
         let ftr_gap = scale(6, dpi);
         let ftr_h = scale(22, dpi);
         let ncols = payload.columns.len() as i32;
@@ -778,185 +776,230 @@ impl ShortcutOsd {
         }
         self.last_render_key = key;
 
-        unsafe {
-            let screen_dc = windows_sys::Win32::Graphics::Gdi::GetDC(null_mut());
-            let Some(mut cv) = LayeredCanvas::new(screen_dc, osd_w, osd_h) else {
-                windows_sys::Win32::Graphics::Gdi::ReleaseDC(null_mut(), screen_dc);
-                return;
-            };
-
-            let (glass_alpha, rim_alpha, key_alpha) = compute_osd_alphas(dark, opacity_clamped);
-            let (glass_bg, rim_col, accent, fg_main, fg_sub, key_bg, outline_col, outline_alpha) =
-                match (dark, mod_kind) {
-                    (true, OsdModifier::Alt) => (
-                        rgb(10, 14, 22), rgb(255, 255, 255),
-                        rgb(56, 189, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 24, 38),
-                        rgb(4, 7, 12), 0.78f32,
-                    ),
-                    (true, OsdModifier::AltShift) => (
-                        rgb(12, 14, 24), rgb(255, 255, 255),
-                        rgb(129, 140, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(20, 22, 44),
-                        rgb(4, 7, 12), 0.78f32,
-                    ),
-                    (true, OsdModifier::Ctrl) => (
-                        rgb(10, 18, 20), rgb(255, 255, 255),
-                        rgb(52, 211, 153), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 32, 28),
-                        rgb(4, 7, 12), 0.78f32,
-                    ),
-                    (true, OsdModifier::CtrlShift) => (
-                        rgb(20, 16, 10), rgb(255, 255, 255),
-                        rgb(251, 191, 36), rgb(248, 250, 252), rgb(226, 232, 240), rgb(34, 26, 12),
-                        rgb(4, 7, 12), 0.78f32,
-                    ),
-                    (false, _) => (
-                        rgb(245, 248, 253), rgb(15, 23, 42),
-                        rgb(37, 99, 235), rgb(15, 23, 42), rgb(51, 65, 85), rgb(255, 255, 255),
-                        rgb(255, 255, 255), 0.86f32,
-                    ),
+        if let Some((cv, osd_w, osd_h)) = render_osd_surface(
+            owner_w,
+            mod_kind,
+            &payload,
+            dark,
+            opacity_pct,
+            dpi,
+            font_body,
+            font_bold,
+        ) {
+            unsafe {
+                let screen_dc = windows_sys::Win32::Graphics::Gdi::GetDC(null_mut());
+                let dst_pt = POINT { x: ox, y: oy };
+                let win_sz = SIZE { cx: osd_w, cy: osd_h };
+                let src_pt = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
                 };
-
-            let rad = scale(12, dpi).max(8) as f32;
-            cv.fill_round_rect_premul(0.5, 0.5, osd_w as f32 - 1.0, osd_h as f32 - 1.0, rad, glass_bg, glass_alpha);
-            cv.stroke_round_rect_premul(0.5, 0.5, osd_w as f32 - 1.0, osd_h as f32 - 1.0, rad, 1.0, rim_col, rim_alpha);
-
-            // Draw shortcut columns first from top so navigation bar sits cleanly at the bottom
-            let content_top = pad_y;
-            let total_col_w = osd_w - pad_x * 2 - col_gap * (ncols - 1);
-            let col_w = (total_col_w / ncols).max(80);
-            let mut key_buf_dc = CreateCompatibleDC(screen_dc);
-            if key_buf_dc.is_null() {
-                key_buf_dc = null_mut();
+                UpdateLayeredWindow(
+                    self.hwnd,
+                    screen_dc,
+                    &dst_pt,
+                    &win_sz,
+                    cv.mem_dc,
+                    &src_pt,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                windows_sys::Win32::Graphics::Gdi::ReleaseDC(null_mut(), screen_dc);
+                self.visible = true;
+                self.active_mod = Some(mod_kind);
             }
-
-            for (ci, col) in payload.columns.iter().enumerate() {
-                let cx0 = pad_x + (ci as i32) * (col_w + col_gap);
-                let cx1 = cx0 + col_w;
-                let r_ch = RECT { left: cx0, top: content_top, right: cx1, bottom: content_top + col_hdr_h };
-                cv.draw_text_premul(&col.title, &r_ch, font_bold, fg_sub, outline_col, outline_alpha, false);
-                cv.fill_rect_premul(cx0, content_top + col_hdr_h - 1, cx1, content_top + col_hdr_h, rim_col, 0.18);
-
-                let mut ry = content_top + col_hdr_h + scale(3, dpi);
-                for it in &col.items {
-                    let cap_w = measure_keycap_w(key_buf_dc, &it.keycap, font_bold, dpi).min(col_w / 2);
-                    let r_key = RECT {
-                        left: cx0,
-                        top: ry + scale(1, dpi),
-                        right: cx0 + cap_w,
-                        bottom: ry + row_h - scale(1, dpi),
-                    };
-                    cv.fill_round_rect_premul(
-                        r_key.left as f32,
-                        r_key.top as f32,
-                        r_key.right as f32,
-                        r_key.bottom as f32,
-                        scale(4, dpi) as f32,
-                        key_bg,
-                        key_alpha,
-                    );
-                    cv.stroke_round_rect_premul(
-                        r_key.left as f32,
-                        r_key.top as f32,
-                        r_key.right as f32,
-                        r_key.bottom as f32,
-                        scale(4, dpi) as f32,
-                        1.0,
-                        accent,
-                        0.62,
-                    );
-                    cv.draw_text_premul(
-                        &it.keycap,
-                        &r_key,
-                        font_bold,
-                        if dark { rgb(248, 250, 252) } else { fg_main },
-                        outline_col,
-                        outline_alpha,
-                        true,
-                    );
-
-                    let r_desc = RECT {
-                        left: r_key.right + scale(7, dpi),
-                        top: ry,
-                        right: cx1,
-                        bottom: ry + row_h,
-                    };
-                    cv.draw_text_premul(&it.desc, &r_desc, font_body, fg_main, outline_col, outline_alpha, false);
-                    ry += row_h;
-                }
-            }
-
-            if !key_buf_dc.is_null() {
-                DeleteDC(key_buf_dc);
-            }
-
-            // Bottom shortcut navigation strip (keeps center of file list unobstructed)
-            let ftr_y = osd_h - pad_y - ftr_h;
-            let sep_y = ftr_y - scale(4, dpi);
-            cv.fill_rect_premul(pad_x, sep_y, osd_w - pad_x, sep_y + 1, rim_col, 0.20);
-
-            let badge_w = scale(168, dpi).min(osd_w / 2);
-            let badge_rc = RECT { left: pad_x, top: ftr_y, right: pad_x + badge_w, bottom: ftr_y + ftr_h };
-            cv.fill_round_rect_premul(
-                badge_rc.left as f32,
-                badge_rc.top as f32 + 1.0,
-                badge_rc.right as f32,
-                badge_rc.bottom as f32 - 1.0,
-                scale(5, dpi) as f32,
-                accent,
-                0.22,
-            );
-            cv.stroke_round_rect_premul(
-                badge_rc.left as f32,
-                badge_rc.top as f32 + 1.0,
-                badge_rc.right as f32,
-                badge_rc.bottom as f32 - 1.0,
-                scale(5, dpi) as f32,
-                1.0,
-                accent,
-                0.60,
-            );
-            cv.draw_text_premul(
-                &payload.badge,
-                &badge_rc,
-                font_bold,
-                if dark { rgb(240, 249, 255) } else { accent },
-                outline_col,
-                outline_alpha,
-                true,
-            );
-
-            let hint_rc = RECT {
-                left: badge_rc.right + scale(10, dpi),
-                top: ftr_y,
-                right: osd_w - pad_x,
-                bottom: ftr_y + ftr_h,
-            };
-            cv.draw_text_premul(&payload.hint, &hint_rc, font_body, fg_sub, outline_col, outline_alpha, false);
-
-            let dst_pt = POINT { x: ox, y: oy };
-            let win_sz = SIZE { cx: osd_w, cy: osd_h };
-            let src_pt = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            UpdateLayeredWindow(
-                self.hwnd,
-                screen_dc,
-                &dst_pt,
-                &win_sz,
-                cv.mem_dc,
-                &src_pt,
-                0,
-                &blend,
-                ULW_ALPHA,
-            );
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            windows_sys::Win32::Graphics::Gdi::ReleaseDC(null_mut(), screen_dc);
-            self.visible = true;
-            self.active_mod = Some(mod_kind);
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_osd_surface(
+    owner_w: i32,
+    mod_kind: OsdModifier,
+    payload: &OsdPayload,
+    dark: bool,
+    opacity_pct: u8,
+    dpi: u32,
+    font_body: HFONT,
+    font_bold: HFONT,
+) -> Option<(LayeredCanvas, i32, i32)> {
+    let max_rows = payload.columns.iter().map(|c| c.items.len()).max().unwrap_or(1);
+    let pad_x = scale(14, dpi);
+    let pad_y = scale(8, dpi);
+    let col_hdr_h = scale(18, dpi);
+    let row_h = scale(20, dpi);
+    let col_gap = scale(16, dpi);
+    let ftr_gap = scale(6, dpi);
+    let ftr_h = scale(22, dpi);
+    let ncols = payload.columns.len() as i32;
+
+    let desired_w = match ncols {
+        1 => scale(320, dpi),
+        2 => scale(540, dpi),
+        _ => scale(820, dpi),
+    };
+    let osd_w = desired_w.min((owner_w - scale(24, dpi)).max(scale(260, dpi)));
+    let osd_h = pad_y * 2 + col_hdr_h + scale(3, dpi) + (max_rows as i32) * row_h + ftr_gap + ftr_h;
+    let opacity_clamped = opacity_pct.clamp(10, 95);
+
+    unsafe {
+        let screen_dc = windows_sys::Win32::Graphics::Gdi::GetDC(null_mut());
+        let Some(mut cv) = LayeredCanvas::new(screen_dc, osd_w, osd_h) else {
+            windows_sys::Win32::Graphics::Gdi::ReleaseDC(null_mut(), screen_dc);
+            return None;
+        };
+
+        let (glass_alpha, rim_alpha, key_alpha) = compute_osd_alphas(dark, opacity_clamped);
+        let (glass_bg, rim_col, accent, fg_main, fg_sub, key_bg, outline_col, outline_alpha) =
+            match (dark, mod_kind) {
+                (true, OsdModifier::Alt) => (
+                    rgb(10, 14, 22), rgb(255, 255, 255),
+                    rgb(56, 189, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 24, 38),
+                    rgb(4, 7, 12), 0.78f32,
+                ),
+                (true, OsdModifier::AltShift) => (
+                    rgb(12, 14, 24), rgb(255, 255, 255),
+                    rgb(129, 140, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(20, 22, 44),
+                    rgb(4, 7, 12), 0.78f32,
+                ),
+                (true, OsdModifier::Ctrl) => (
+                    rgb(10, 18, 20), rgb(255, 255, 255),
+                    rgb(52, 211, 153), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 32, 28),
+                    rgb(4, 7, 12), 0.78f32,
+                ),
+                (true, OsdModifier::CtrlShift) => (
+                    rgb(20, 16, 10), rgb(255, 255, 255),
+                    rgb(251, 191, 36), rgb(248, 250, 252), rgb(226, 232, 240), rgb(34, 26, 12),
+                    rgb(4, 7, 12), 0.78f32,
+                ),
+                (false, _) => (
+                    rgb(245, 248, 253), rgb(15, 23, 42),
+                    rgb(37, 99, 235), rgb(15, 23, 42), rgb(51, 65, 85), rgb(255, 255, 255),
+                    rgb(255, 255, 255), 0.86f32,
+                ),
+            };
+
+        let rad = scale(12, dpi).max(8) as f32;
+        cv.fill_round_rect_premul(0.5, 0.5, osd_w as f32 - 1.0, osd_h as f32 - 1.0, rad, glass_bg, glass_alpha);
+        cv.stroke_round_rect_premul(0.5, 0.5, osd_w as f32 - 1.0, osd_h as f32 - 1.0, rad, 1.0, rim_col, rim_alpha);
+
+        let content_top = pad_y;
+        let total_col_w = osd_w - pad_x * 2 - col_gap * (ncols - 1);
+        let col_w = (total_col_w / ncols).max(80);
+        let mut key_buf_dc = CreateCompatibleDC(screen_dc);
+        if key_buf_dc.is_null() {
+            key_buf_dc = null_mut();
+        }
+
+        for (ci, col) in payload.columns.iter().enumerate() {
+            let cx0 = pad_x + (ci as i32) * (col_w + col_gap);
+            let cx1 = cx0 + col_w;
+            let r_ch = RECT { left: cx0, top: content_top, right: cx1, bottom: content_top + col_hdr_h };
+            cv.draw_text_premul(&col.title, &r_ch, font_bold, fg_sub, outline_col, outline_alpha, false);
+            cv.fill_rect_premul(cx0, content_top + col_hdr_h - 1, cx1, content_top + col_hdr_h, rim_col, 0.18);
+
+            let mut ry = content_top + col_hdr_h + scale(3, dpi);
+            for it in &col.items {
+                let cap_w = measure_keycap_w(key_buf_dc, &it.keycap, font_bold, dpi).min(col_w / 2);
+                let r_key = RECT {
+                    left: cx0,
+                    top: ry + scale(1, dpi),
+                    right: cx0 + cap_w,
+                    bottom: ry + row_h - scale(1, dpi),
+                };
+                cv.fill_round_rect_premul(
+                    r_key.left as f32,
+                    r_key.top as f32,
+                    r_key.right as f32,
+                    r_key.bottom as f32,
+                    scale(4, dpi) as f32,
+                    key_bg,
+                    key_alpha,
+                );
+                cv.stroke_round_rect_premul(
+                    r_key.left as f32,
+                    r_key.top as f32,
+                    r_key.right as f32,
+                    r_key.bottom as f32,
+                    scale(4, dpi) as f32,
+                    1.0,
+                    accent,
+                    0.62,
+                );
+                cv.draw_text_premul(
+                    &it.keycap,
+                    &r_key,
+                    font_bold,
+                    if dark { rgb(248, 250, 252) } else { fg_main },
+                    outline_col,
+                    outline_alpha,
+                    true,
+                );
+
+                let r_desc = RECT {
+                    left: r_key.right + scale(7, dpi),
+                    top: ry,
+                    right: cx1,
+                    bottom: ry + row_h,
+                };
+                cv.draw_text_premul(&it.desc, &r_desc, font_body, fg_main, outline_col, outline_alpha, false);
+                ry += row_h;
+            }
+        }
+
+        if !key_buf_dc.is_null() {
+            DeleteDC(key_buf_dc);
+        }
+
+        let ftr_y = osd_h - pad_y - ftr_h;
+        let sep_y = ftr_y - scale(4, dpi);
+        cv.fill_rect_premul(pad_x, sep_y, osd_w - pad_x, sep_y + 1, rim_col, 0.20);
+
+        let badge_w = scale(168, dpi).min(osd_w / 2);
+        let badge_rc = RECT { left: pad_x, top: ftr_y, right: pad_x + badge_w, bottom: ftr_y + ftr_h };
+        cv.fill_round_rect_premul(
+            badge_rc.left as f32,
+            badge_rc.top as f32 + 1.0,
+            badge_rc.right as f32,
+            badge_rc.bottom as f32 - 1.0,
+            scale(5, dpi) as f32,
+            accent,
+            0.22,
+        );
+        cv.stroke_round_rect_premul(
+            badge_rc.left as f32,
+            badge_rc.top as f32 + 1.0,
+            badge_rc.right as f32,
+            badge_rc.bottom as f32 - 1.0,
+            scale(5, dpi) as f32,
+            1.0,
+            accent,
+            0.60,
+        );
+        cv.draw_text_premul(
+            &payload.badge,
+            &badge_rc,
+            font_bold,
+            if dark { rgb(240, 249, 255) } else { accent },
+            outline_col,
+            outline_alpha,
+            true,
+        );
+
+        let hint_rc = RECT {
+            left: badge_rc.right + scale(10, dpi),
+            top: ftr_y,
+            right: osd_w - pad_x,
+            bottom: ftr_y + ftr_h,
+        };
+        cv.draw_text_premul(&payload.hint, &hint_rc, font_body, fg_sub, outline_col, outline_alpha, false);
+        windows_sys::Win32::Graphics::Gdi::ReleaseDC(null_mut(), screen_dc);
+        Some((cv, osd_w, osd_h))
     }
 }
 
@@ -1078,5 +1121,34 @@ mod tests {
             assert!(halo_pixels > 0, "expected dark stroke/halo pixels around text");
             windows_sys::Win32::Graphics::Gdi::ReleaseDC(null_mut(), dc);
         }
+    }
+
+    #[test]
+    fn export_osd_bgra_when_env_set() {
+        let Ok(out_path) = std::env::var("LIGHTHING_EXPORT_OSD_RAW") else {
+            return;
+        };
+        let sc = ShortcutConfig::default();
+        let payload = build_osd_payload(OsdModifier::Alt, &sc, true, 36);
+        let font_b = crate::theme::create_ui_font(96);
+        let font_bold = crate::theme::create_ui_font_bold(96);
+        let (cv, w, h) =
+            render_osd_surface(1086, OsdModifier::Alt, &payload, true, 33, 96, font_b, font_bold)
+                .expect("render_osd_surface");
+        let nbytes = (w as usize) * (h as usize) * 4;
+        let mut buf = Vec::with_capacity(8 + nbytes);
+        buf.extend_from_slice(&(w as u32).to_le_bytes());
+        buf.extend_from_slice(&(h as u32).to_le_bytes());
+        unsafe {
+            let slice = std::slice::from_raw_parts(cv.pixels, nbytes);
+            buf.extend_from_slice(slice);
+            if !font_b.is_null() {
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(font_b as _);
+            }
+            if !font_bold.is_null() {
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(font_bold as _);
+            }
+        }
+        std::fs::write(&out_path, &buf).unwrap();
     }
 }

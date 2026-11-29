@@ -14,6 +14,7 @@ mod shell_menu;
 mod theme;
 mod tray;
 mod ui_draw;
+mod updater;
 mod video;
 
 use std::path::{Path, PathBuf};
@@ -93,17 +94,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
     DispatchMessageW, DrawMenuBar, FindWindowW, GetAncestor, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MessageBoxW,
-    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, WindowFromPoint, CBS_DROPDOWNLIST,
+    GetWindowTextW, InsertMenuItemW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
+    MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, WindowFromPoint, CBS_DROPDOWNLIST,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW,
     CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC,
     HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE, IDYES,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_LEFTALIGN,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MENUITEMINFOW, MFT_RIGHTJUSTIFY, MFT_STRING,
+    MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MIIM_FTYPE, MIIM_ID, MIIM_STRING, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
@@ -146,7 +147,7 @@ use tray::{
     WM_TRAY,
 };
 use ui_draw::{
-    draw_filter_chip, draw_filter_combo_item, draw_search_hist_button,
+    draw_filter_chip, draw_filter_combo_item, draw_search_hist_button, draw_update_badge_pill,
     fit_search_tags_to_width, fix_dark_menu_bar_bottom_line, handle_dark_menu_bar,
     paint_preview_edge_bar, paint_search_tag_strip, paint_status_bar, status_bar_height,
     status_grip_width, status_part_rects, SearchTagItem, SearchTagKind, StatusDrawContext,
@@ -162,6 +163,7 @@ const ID_STATUS: usize = 108;
 const ID_SPLITTER: usize = 109;
 const ID_PREVIEW: usize = 110;
 const ID_SEARCH_TAGS: usize = 111;
+const ID_UPDATE_BTN: usize = 112;
 
 // Menu & Accelerator Command IDs
 const CMD_FILE_OPEN_ITEM: usize = 2001;
@@ -264,6 +266,8 @@ const CMD_TOOLS_ENTER_SCROLL_BOTTOM: usize = 2518;
 
 const CMD_HELP_SHORTCUTS: usize = 2601;
 const CMD_HELP_ABOUT: usize = 2602;
+const CMD_HELP_CHECK_UPDATE: usize = 2603;
+const CMD_HELP_UPDATE_BADGE: usize = 2604;
 
 const CTX_OPEN: u32 = 1;
 const CTX_EXPLORER: u32 = 2;
@@ -323,6 +327,7 @@ const TIMER_HIST_COMMIT: usize = 8;
 const TIMER_OSD_HOLD: usize = 9;
 const TIMER_OSD_POLL: usize = 10;
 const TIMER_FOLDER_RESCAN: usize = 11;
+const TIMER_UPDATE_CHECK: usize = 12;
 const WM_QUERY_DONE: u32 = WM_APP + 1;
 const WM_INDEX_UPDATED: u32 = WM_APP + 3;
 const WM_REBUILD_DONE: u32 = WM_APP + 4;
@@ -374,6 +379,7 @@ const QUICK_KEY_CHARS: &[u8] = b"1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 static mut ORIG_EDIT_PROC: WNDPROC = None;
 static mut ORIG_HIST_PROC: WNDPROC = None;
+static mut ORIG_UPD_PROC: WNDPROC = None;
 static mut ORIG_LIST_PROC: WNDPROC = None;
 
 struct QueryReq {
@@ -634,6 +640,12 @@ struct GuiState {
     list_paint_depth: u32,
     hist_btn_hot: bool,
     hist_btn_tracking: bool,
+    hwnd_update_btn: HWND,
+    update_btn_hot: bool,
+    update_btn_tracking: bool,
+    available_update: Option<updater::ReleaseInfo>,
+    update_check_in_flight: bool,
+    pending_restart_exe: Option<PathBuf>,
     all_search_tags: Vec<SearchTagItem>,
     search_tags: Vec<SearchTagItem>,
     search_tag_rects: Vec<RECT>,
@@ -1594,7 +1606,11 @@ fn update_window_title(st: &GuiState) {
     let raw = get_edit_text(st.hwnd_edit);
     let q = raw.trim();
     let filter_name = st.i18n.filter_name(st.filter_idx);
-    let brand = app_brand_title();
+    let brand = if let Some(ref upd) = st.available_update {
+        format!("{}  [↑ {}]", app_brand_title(), upd.tag_name)
+    } else {
+        app_brand_title()
+    };
     let title = if q.is_empty() && st.filter_idx == 0 {
         brand
     } else if q.is_empty() {
@@ -2216,7 +2232,27 @@ fn layout_children(st: &mut GuiState) {
         } else {
             scale(20, dpi)
         };
-        let total_edit_w = (w - reserved_other).max(scale(160, dpi));
+        let update_btn_w = if !st.hwnd_update_btn.is_null() && !st.cfg.show_menu_bar {
+            if let Some(ref upd) = st.available_update {
+                let badge = format!("↑ {}", upd.tag_name);
+                let mut sz: SIZE = std::mem::zeroed();
+                let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(st.hwnd_main);
+                if !hdc.is_null() {
+                    let old_f = SelectObject(hdc, st.font as _);
+                    let ws = wide(&badge);
+                    GetTextExtentPoint32W(hdc, ws.as_ptr(), (ws.len() - 1) as i32, &mut sz);
+                    SelectObject(hdc, old_f);
+                    windows_sys::Win32::Graphics::Gdi::ReleaseDC(st.hwnd_main, hdc);
+                }
+                (sz.cx + scale(18, dpi)).max(scale(66, dpi))
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let update_gap = if update_btn_w > 0 { pad } else { 0 };
+        let total_edit_w = (w - reserved_other - update_btn_w - update_gap).max(scale(160, dpi));
 
         st.all_search_tags = build_active_search_tags(
             st.filter_idx,
@@ -2260,8 +2296,18 @@ fn layout_children(st: &mut GuiState) {
             MoveWindow(st.hwnd_hist_btn, edit_x + edit_w + tags_w, pad, hist_w, top_h, 1);
             InvalidateRect(st.hwnd_hist_btn, null(), 0);
         }
+        if !st.hwnd_update_btn.is_null() {
+            if update_btn_w > 0 {
+                let ux = edit_x + edit_w + tags_w + hist_w + update_gap;
+                ShowWindow(st.hwnd_update_btn, SW_SHOW);
+                MoveWindow(st.hwnd_update_btn, ux, pad, update_btn_w, top_h, 1);
+                InvalidateRect(st.hwnd_update_btn, null(), 0);
+            } else {
+                ShowWindow(st.hwnd_update_btn, SW_HIDE);
+            }
+        }
         if st.cfg.show_filter_bar && st.cfg.filter_position == SidePos::Right {
-            let right_edge_x = edit_x + edit_w + tags_w + hist_w;
+            let right_edge_x = edit_x + edit_w + tags_w + hist_w + update_gap + update_btn_w;
             ShowWindow(st.hwnd_filter, SW_SHOW);
             MoveWindow(st.hwnd_filter, pad + right_edge_x, pad, filter_w, scale(260, dpi), 1);
         }
@@ -2611,7 +2657,12 @@ fn menu_label(base: &str, key: &str) -> String {
     }
 }
 
-fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
+fn build_main_menu(
+    cfg: &AppConfig,
+    sync_paused: bool,
+    i18n: &I18n,
+    update_tag: Option<&str>,
+) -> HMENU {
     let sc = &cfg.shortcuts;
     let t = |k: &'static str| i18n.t(k);
     unsafe {
@@ -2799,8 +2850,21 @@ fn build_main_menu(cfg: &AppConfig, sync_paused: bool, i18n: &I18n) -> HMENU {
 
         let m_help = CreatePopupMenu();
         AppendMenuW(m_help, MF_STRING, CMD_HELP_SHORTCUTS, wide(&menu_label(t("menu.help.shortcuts"), "F1")).as_ptr());
+        AppendMenuW(m_help, MF_STRING, CMD_HELP_CHECK_UPDATE, wide(t("menu.help.check_update")).as_ptr());
+        AppendMenuW(m_help, MF_SEPARATOR, 0, null());
         AppendMenuW(m_help, MF_STRING, CMD_HELP_ABOUT, wide(t("menu.help.about")).as_ptr());
         AppendMenuW(menu, MF_POPUP, m_help as usize, wide(t("menu.help")).as_ptr());
+
+        if let Some(tag) = update_tag {
+            let mut label = wide(&format!("  ↑ {tag}  "));
+            let mut mii: MENUITEMINFOW = std::mem::zeroed();
+            mii.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+            mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STRING;
+            mii.fType = MFT_STRING | MFT_RIGHTJUSTIFY;
+            mii.wID = CMD_HELP_UPDATE_BADGE as u32;
+            mii.dwTypeData = label.as_mut_ptr();
+            InsertMenuItemW(menu, u32::MAX, 1, &mii);
+        }
 
         menu
     }
@@ -2813,7 +2877,8 @@ fn rebuild_and_apply_menu(st: &mut GuiState) {
         .as_ref()
         .is_some_and(|l| l.is_paused())
         || !st.cfg.auto_refresh;
-    st.hmenu_main = build_main_menu(&st.cfg, paused, &st.i18n);
+    let badge_tag = st.available_update.as_ref().map(|u| u.tag_name.as_str());
+    st.hmenu_main = build_main_menu(&st.cfg, paused, &st.i18n, badge_tag);
     unsafe {
         if st.cfg.show_menu_bar {
             SetMenu(st.hwnd_main, st.hmenu_main);
@@ -5145,6 +5210,19 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         CMD_HELP_SHORTCUTS => {
             dialogs::show_shortcuts_window(st.hwnd_main, &st.cfg, st.dark, &st.i18n);
         }
+        CMD_HELP_CHECK_UPDATE => {
+            if let Some(info) = st.available_update.clone() {
+                updater::show_update_dialog(st.hwnd_main, st.dark, &st.i18n, APP_VERSION, info);
+            } else if !st.update_check_in_flight {
+                st.update_check_in_flight = true;
+                updater::spawn_update_check(st.hwnd_main, APP_VERSION, true);
+            }
+        }
+        CMD_HELP_UPDATE_BADGE | ID_UPDATE_BTN => {
+            if let Some(info) = st.available_update.clone() {
+                updater::show_update_dialog(st.hwnd_main, st.dark, &st.i18n, APP_VERSION, info);
+            }
+        }
         CMD_HELP_ABOUT => dialogs::show_about_window(st.hwnd_main, st.dark, &st.i18n),
         _ => {}
     }
@@ -5794,6 +5872,46 @@ unsafe extern "system" fn hist_btn_subclass_proc(
     CallWindowProcW(ORIG_HIST_PROC, hwnd, msg, wparam, lparam)
 }
 
+unsafe extern "system" fn update_btn_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut GuiState;
+    if !st_ptr.is_null() {
+        let st = &mut *st_ptr;
+        match msg {
+            WM_MOUSEMOVE => {
+                if !st.update_btn_tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme) != 0 {
+                        st.update_btn_tracking = true;
+                    }
+                }
+                if !st.update_btn_hot {
+                    st.update_btn_hot = true;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            WM_MOUSELEAVE => {
+                st.update_btn_tracking = false;
+                if st.update_btn_hot {
+                    st.update_btn_hot = false;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            _ => {}
+        }
+    }
+    CallWindowProcW(ORIG_UPD_PROC, hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn list_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -6381,7 +6499,16 @@ unsafe extern "system" fn wnd_proc(
 
     if !ptr.is_null() && matches!(msg, WM_UAHDRAWMENU | WM_UAHDRAWMENUITEM) {
         let st = &*ptr;
-        if let Some(res) = handle_dark_menu_bar(hwnd, msg, lparam, st.dark, st.font) {
+        let badge_id = st.available_update.as_ref().map(|_| CMD_HELP_UPDATE_BADGE as u32);
+        if let Some(res) = handle_dark_menu_bar(
+            hwnd,
+            msg,
+            lparam,
+            st.dark,
+            st.font,
+            window_dpi(hwnd),
+            badge_id,
+        ) {
             return res;
         }
     }
@@ -6457,7 +6584,8 @@ unsafe extern "system" fn wnd_proc(
                 .as_ref()
                 .is_some_and(|l| l.is_paused())
                 || !st.cfg.auto_refresh;
-            st.hmenu_main = build_main_menu(&st.cfg, sync_paused, &st.i18n);
+            let badge_tag = st.available_update.as_ref().map(|u| u.tag_name.as_str());
+            st.hmenu_main = build_main_menu(&st.cfg, sync_paused, &st.i18n, badge_tag);
             if st.cfg.show_menu_bar {
                 SetMenu(hwnd, st.hmenu_main);
             }
@@ -6526,6 +6654,30 @@ unsafe extern "system" fn wnd_proc(
                     hist_btn_subclass_proc as *const () as isize,
                 );
                 ORIG_HIST_PROC = std::mem::transmute::<isize, WNDPROC>(old_hist);
+            }
+
+            st.hwnd_update_btn = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | BS_OWNERDRAW,
+                0,
+                0,
+                72,
+                26,
+                hwnd,
+                ID_UPDATE_BTN as _,
+                hinst,
+                null(),
+            );
+            if !st.hwnd_update_btn.is_null() {
+                SetWindowLongPtrW(st.hwnd_update_btn, GWLP_USERDATA, st_ptr as isize);
+                let old_upd = SetWindowLongPtrW(
+                    st.hwnd_update_btn,
+                    GWLP_WNDPROC,
+                    update_btn_subclass_proc as *const () as isize,
+                );
+                ORIG_UPD_PROC = std::mem::transmute::<isize, WNDPROC>(old_upd);
             }
 
             st.hwnd_chip = CreateWindowExW(
@@ -6886,6 +7038,22 @@ unsafe extern "system" fn wnd_proc(
                     );
                     return 1;
                 }
+                if dis.CtlID == ID_UPDATE_BTN as u32 {
+                    if let Some(ref upd) = st.available_update {
+                        let label = format!("↑ {}", upd.tag_name);
+                        draw_update_badge_pill(
+                            dis.hDC,
+                            &dis.rcItem,
+                            &label,
+                            st.pal.win_bg,
+                            st.dark,
+                            st.update_btn_hot,
+                            dpi,
+                            st.font,
+                        );
+                    }
+                    return 1;
+                }
             }
             0
         }
@@ -7091,6 +7259,12 @@ unsafe extern "system" fn wnd_proc(
                     update_osd_from_live_keys(st);
                 } else if wparam == TIMER_FOLDER_RESCAN {
                     spawn_rescan_all_custom_folders(st, false);
+                } else if wparam == TIMER_UPDATE_CHECK {
+                    KillTimer(hwnd, TIMER_UPDATE_CHECK);
+                    if !st.smoke_test && !st.update_check_in_flight && st.cfg.auto_check_updates {
+                        st.update_check_in_flight = true;
+                        updater::spawn_update_check(hwnd, APP_VERSION, false);
+                    }
                 } else if wparam == TIMER_WSL_PROGRESS {
                     KillTimer(hwnd, TIMER_WSL_PROGRESS);
                     if let Some(ref cancel) = st.wsl_progress_cancel {
@@ -7915,6 +8089,78 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        updater::WM_UPDATE_CHECK_DONE => {
+            if lparam != 0 {
+                let res = *Box::from_raw(lparam as *mut updater::UpdateCheckResult);
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.update_check_in_flight = false;
+                    match res.outcome {
+                        updater::UpdateCheckOutcome::Available(info) => {
+                            let info = *info;
+                            st.available_update = Some(info.clone());
+                            rebuild_and_apply_menu(st);
+                            update_window_title(st);
+                            layout_children(st);
+                            let _ = DrawMenuBar(hwnd);
+                            if res.manual {
+                                updater::show_update_dialog(
+                                    hwnd,
+                                    st.dark,
+                                    &st.i18n,
+                                    APP_VERSION,
+                                    info,
+                                );
+                            }
+                        }
+                        updater::UpdateCheckOutcome::UpToDate { latest_tag } => {
+                            let had_badge = st.available_update.take().is_some();
+                            if had_badge {
+                                rebuild_and_apply_menu(st);
+                                update_window_title(st);
+                                layout_children(st);
+                            }
+                            if res.manual {
+                                let cur = format!("v{APP_VERSION}");
+                                let msg = st.i18n.tf(
+                                    "upd.up_to_date.msg",
+                                    &[("current", &cur), ("latest", &latest_tag)],
+                                );
+                                MessageBoxW(
+                                    hwnd,
+                                    wide(&msg).as_ptr(),
+                                    wide(st.i18n.t("upd.up_to_date.title")).as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                        }
+                        updater::UpdateCheckOutcome::Error(err) => {
+                            if res.manual {
+                                let msg = st.i18n.tf("upd.check_err.msg", &[("err", &err)]);
+                                MessageBoxW(
+                                    hwnd,
+                                    wide(&msg).as_ptr(),
+                                    wide(st.i18n.t("upd.check_err.title")).as_ptr(),
+                                    MB_OK | MB_ICONERROR,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
+        updater::WM_UPDATE_READY_RESTART => {
+            if lparam != 0 {
+                let exe_box = Box::from_raw(lparam as *mut PathBuf);
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.pending_restart_exe = Some(*exe_box);
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            0
+        }
         WM_HOTKEY => {
             if !ptr.is_null() {
                 let st = &mut *ptr;
@@ -8556,8 +8802,11 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
                 let _ = KillTimer(hwnd, TIMER_HIST_COMMIT);
                 let _ = KillTimer(hwnd, TIMER_FOLDER_RESCAN);
-                commit_current_query_to_history(st);
-                save_search_history(&st.search_history);
+                let _ = KillTimer(hwnd, TIMER_UPDATE_CHECK);
+                if !st.smoke_test && st.cfg.enable_search_history {
+                    commit_current_query_to_history(st);
+                    save_search_history(&st.search_history);
+                }
                 st.live_sync = None;
                 st.tray = None;
                 st.preview = None;
@@ -8674,6 +8923,7 @@ unsafe fn activate_window(hwnd: HWND) {
 fn main() {
     enable_dpi_awareness();
     configure_desktop_thread_pool();
+    updater::cleanup_old_update_backup();
     let ole_ok = unsafe { OleInitialize(null()) >= 0 };
     let mut cfg = AppConfig::load();
     let i18n = I18n::load(&cfg.language);
@@ -8689,6 +8939,7 @@ fn main() {
     let mut new_window = false;
     let mut enable_ipc = true;
     let mut start_hidden = false;
+    let mut updated_relaunch = false;
     let mut pinyin = cfg.pinyin_search;
     let mut import_history: Option<Option<PathBuf>> = None;
 
@@ -8745,6 +8996,7 @@ fn main() {
             "--new-window" => new_window = true,
             "--no-ipc" => enable_ipc = false,
             "--minimized" | "--startup" => start_hidden = true,
+            "--updated" => updated_relaunch = true,
             _ => {}
         }
         i += 1;
@@ -8781,16 +9033,26 @@ fn main() {
     let cls_name = wide("LighthingWnd");
     let mutex_handle = if !smoke_test && !new_window {
         unsafe {
-            let h = CreateMutexW(null(), 0, wide("Local\\LighthingGuiSingleInstance").as_ptr());
-            if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                let existing = FindWindowW(cls_name.as_ptr(), null());
-                if !existing.is_null() {
-                    activate_window(existing);
+            let max_tries = if updated_relaunch { 25 } else { 1 };
+            let mut acquired = null_mut();
+            for attempt in 0..max_tries {
+                let h = CreateMutexW(null(), 0, wide("Local\\LighthingGuiSingleInstance").as_ptr());
+                if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                    CloseHandle(h);
+                    if attempt + 1 < max_tries {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    let existing = FindWindowW(cls_name.as_ptr(), null());
+                    if !existing.is_null() {
+                        activate_window(existing);
+                    }
+                    return;
                 }
-                CloseHandle(h);
-                return;
+                acquired = h;
+                break;
             }
-            h
+            acquired
         }
     } else {
         null_mut()
@@ -9303,6 +9565,12 @@ fn main() {
         hmenu_main: null_mut(),
         hist_btn_hot: false,
         hist_btn_tracking: false,
+        hwnd_update_btn: null_mut(),
+        update_btn_hot: false,
+        update_btn_tracking: false,
+        available_update: None,
+        update_check_in_flight: false,
+        pending_restart_exe: None,
         all_search_tags: Vec::new(),
         search_tags: Vec::new(),
         search_tag_rects: Vec::new(),
@@ -9534,6 +9802,9 @@ fn main() {
         if !smoke_test && !state.cfg.file_lists.is_empty() {
             spawn_reload_efu_lists(&mut state);
         }
+        if !smoke_test && state.cfg.auto_check_updates {
+            SetTimer(hwnd, TIMER_UPDATE_CHECK, 4000, None);
+        }
         trigger_query(&mut state);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -9555,6 +9826,7 @@ fn main() {
         }
     }
 
+    let restart_exe = state.pending_restart_exe.take();
     if let Some(mut srv) = ipc_server.take() {
         srv.stop();
     }
@@ -9569,6 +9841,9 @@ fn main() {
         unsafe {
             OleUninitialize();
         }
+    }
+    if let Some(exe) = restart_exe {
+        let _ = process::Command::new(exe).arg("--updated").spawn();
     }
 }
 

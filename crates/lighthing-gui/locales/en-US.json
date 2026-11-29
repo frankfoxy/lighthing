@@ -115,6 +115,7 @@
   "menu.tools.open_perf_log": "Open &Performance Log (perf.log)",
 
   "menu.help.shortcuts": "&Keyboard Shortcuts",
+  "menu.help.check_update": "Check for &Updates...",
   "menu.help.about": "&About Lighthing",
 
   "filter.everything": "All",
@@ -162,7 +163,7 @@
   "status.sync.off": "Off",
   "status.tip.sync": "Auto-Refresh: {phase} | {ops} ops/s | Pending: {pending} | Delta: +{added}/-{deleted} (click or {key} to Pause/Resume)",
 
-  "tray.tip": "Lighthing v0.3.1 — Fast Hybrid File Search",
+  "tray.tip": "Lighthing v0.5.0 — Fast Hybrid File Search",
   "tray.show": "Show / Hide Window",
   "tray.exit": "Exit Lighthing",
 
@@ -232,7 +233,7 @@
   "dlg.index_info.body": "Index File: {path}\nFile Size: {file_mib} MiB (.lthg v1, CRC32C {crc_ok}, .bak {bak_ok}{recovered})\nStorage Mode: {mode}\nEntries: {entries} ({dirs} folders)  |  Live Delta: +{ov_add} / -{ov_del}\nBlocks: {blocks} (512 entries/block)  |  Extensions: {exts}  |  Trigrams: {trigrams}\nRaw Names: {raw_mib} MiB -> Zstd-3: {comp_mib} MiB ({ratio}x)\nPinyin Index: {pinyin}\n\nProcess Private RAM: {priv_mib} MiB  |  Working Set: {ws_mib} MiB\n\nLive Auto-Refresh & Telemetry:\n  Status: {sync_phase} ({sync_backend})\n  Watched Roots: {watched_roots}\n  Events: {events} total  |  Coalesced Saved: {coalesced}  |  Struct Rate: {ops_sec}/s  |  Modify Rate: {mod_ops}/s  |  CPU: {cpu_pct}%\n  WAL: {wal_frames} frames ({wal_kb} KiB)\n\nSync & I/O Policy ([SyncThrottle] in lighthing.ini):\n  Burst Cooldown: {burst_on} (>{burst_ops} ops/s -> settle {burst_sec}s, max {burst_max}s)\n  Size/Modify Debounce: {track_sz} ({mod_ms} ms settle)  |  FRN/Path Coalescing: {coal_on}\n  Exclude Rules: {excl_on} ({excl_files})",
 
   "dlg.about.title": "About Lighthing",
-  "dlg.about.body": "Lighthing v0.3.1\n\nUltra-lightweight live NTFS/file search engine in pure Win32 + Rust.\n• Live zero-admin auto-refresh with mutation-rate cooldown & CRC32C WAL\n• Atomic snapshot rebuild & .bak rollback + Exclude rules (*.lnk;~$*)\n• Hybrid (RAM+Disk mmap) & In-RAM modes + configurable Global Hotkey\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+  "dlg.about.body": "Lighthing v0.5.0\n\nUltra-lightweight live NTFS/file search engine in pure Win32 + Rust.\n• Live zero-admin auto-refresh with mutation-rate cooldown & CRC32C WAL\n• Atomic snapshot rebuild & .bak rollback + Exclude rules (*.lnk;~$*)\n• Hybrid (RAM+Disk mmap) & In-RAM modes + configurable Global Hotkey\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini",
 
   "dlg.btn.ok": "OK",
   "dlg.btn.yes": "Yes",
@@ -292,5 +293,29 @@
   "search.tip.tag_filter": "Active Filter: {name} — click to reset to All ({keys})",
   "search.tip.tag_toggle": "{label} ({key}) — click to disable",
   "search.tip.tag_overflow": "{count} more active filter(s): {items} (click to manage)",
-  "splitter.tip": "Preview Panel ({key}) — click to toggle / drag to resize"
+  "splitter.tip": "Preview Panel ({key}) — click to toggle / drag to resize",
+
+  "upd.dlg.title": "Software Update — Lighthing {version}",
+  "upd.dlg.heading": "New Version Available: {version}",
+  "upd.dlg.meta": "Current: {current}   |   Latest: {latest}   |   Released: {date}   |   Package: {size}",
+  "upd.dlg.meta_nosize": "Current: {current}   |   Latest: {latest}   |   Released: {date}",
+  "upd.cat.features": "New Features",
+  "upd.cat.fixes": "Fixes",
+  "upd.cat.enhancements": "Enhancements",
+  "upd.no_notes": "See release details on GitHub for full changelog.",
+  "upd.status.ready": "Ready to download and automatically update Lighthing.",
+  "upd.status.no_asset": "No compatible Windows x64 binary asset found in this release; please download from GitHub.",
+  "upd.status.downloading": "Downloading update... {done} / {total} ({pct})",
+  "upd.status.downloading_unknown": "Downloading update... {done}",
+  "upd.status.installing": "Verifying and applying update package...",
+  "upd.status.restarting": "Update applied! Restarting Lighthing...",
+  "upd.status.failed": "Update failed: {err}",
+  "upd.btn.install": "Update Now",
+  "upd.btn.github": "View on GitHub",
+  "upd.btn.later": "Later",
+  "upd.btn.cancel": "Cancel",
+  "upd.up_to_date.title": "Check for Updates — Lighthing",
+  "upd.up_to_date.msg": "You are already running the latest version ({current}).\nLatest GitHub release: {latest}",
+  "upd.check_err.title": "Update Check Failed — Lighthing",
+  "upd.check_err.msg": "Could not check GitHub releases:\n{err}"
 }

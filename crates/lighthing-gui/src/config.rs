@@ -249,6 +249,7 @@ pub struct AppConfig {
     pub window_width: i32,
     pub window_height: i32,
     pub auto_refresh: bool,
+    pub auto_check_updates: bool,
     pub watched_drives: String,
     pub custom_folders: Vec<String>,
     pub recent_indexes: Vec<String>,
@@ -732,6 +733,7 @@ impl Default for AppConfig {
             window_width: 1050,
             window_height: 640,
             auto_refresh: true,
+            auto_check_updates: true,
             watched_drives: String::from("auto"),
             custom_folders: Vec::new(),
             recent_indexes: Vec::new(),
@@ -1155,6 +1157,11 @@ impl AppConfig {
             "auto_refresh" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.auto_refresh = b;
+                }
+            }
+            "auto_check_updates" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.auto_check_updates = b;
                 }
             }
             "watched_drives" => {
@@ -1612,6 +1619,7 @@ impl AppConfig {
         let db_loc = self.database_location.trim();
         let rescan_mins = self.folder_rescan_interval_mins.min(1440);
         let file_lists_joined = self.file_lists.join("|");
+        let auto_check_updates = self.auto_check_updates;
 
         format!(
             "\
@@ -1680,6 +1688,7 @@ font_size = {}
 window_width = {}
 window_height = {}
 auto_refresh = {}
+auto_check_updates = {auto_check_updates}
 ; auto (all fixed local NTFS/non-removable drives) or comma-separated letters e.g. C,D,E
 watched_drives = {}
 custom_folders = {custom_folders_joined}
@@ -2177,6 +2186,7 @@ mod tests {
             window_width: 1120,
             window_height: 700,
             auto_refresh: false,
+            auto_check_updates: false,
             watched_drives: "C,D".into(),
             custom_folders: vec![r"E:\Work".into(), r"F:\Media".into()],
             language: "zh-CN".into(),
