@@ -1205,18 +1205,26 @@ fn composed_query_parts(st: &GuiState) -> (String, String) {
     (raw, full)
 }
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_GIT_SHA: &str = env!("LIGHTHING_GIT_SHA");
+
+fn app_brand_title() -> String {
+    format!("Lighthing v{APP_VERSION} ({APP_GIT_SHA})")
+}
+
 fn update_window_title(st: &GuiState) {
     let raw = get_edit_text(st.hwnd_edit);
     let q = raw.trim();
     let filter_name = st.i18n.filter_name(st.filter_idx);
+    let brand = app_brand_title();
     let title = if q.is_empty() && st.filter_idx == 0 {
-        String::from("Lighthing")
+        brand
     } else if q.is_empty() {
-        format!("{filter_name} - Lighthing")
+        format!("{filter_name} - {brand}")
     } else if st.filter_idx == 0 {
-        format!("{q} - Lighthing")
+        format!("{q} - {brand}")
     } else {
-        format!("{q} - {filter_name} - Lighthing")
+        format!("{q} - {filter_name} - {brand}")
     };
     unsafe {
         SetWindowTextW(st.hwnd_main, wide(&title).as_ptr());
@@ -6214,7 +6222,7 @@ fn main() {
         };
         RegisterClassExW(&wc);
 
-        let title = wide("Lighthing");
+        let title = wide(&app_brand_title());
         let st_ptr = &mut *state as *mut GuiState;
         let hwnd = CreateWindowExW(
             0,

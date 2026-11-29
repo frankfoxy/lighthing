@@ -144,7 +144,7 @@
   "status.sync.off": "关闭",
   "status.tip.sync": "实时同步：{phase} | 变更速率：{ops}/s | 待落盘：{pending} | 实时增量：+{added}/-{deleted}（点击暂停/恢复）",
 
-  "tray.tip": "Lighthing — 极速混合索引检索 (Alt+Shift+Space)",
+  "tray.tip": "Lighthing v0.3.1 — 极速混合索引检索 (Alt+Shift+Space)",
   "tray.show": "显示 / 隐藏主窗口",
   "tray.exit": "退出 Lighthing",
 
@@ -213,7 +213,7 @@
   "dlg.index_info.body": "索引文件：{path}\n文件大小：{file_mib} MiB (.lthg v1，CRC32C {crc_ok}，.bak {bak_ok}{recovered})\n存储模式：{mode}\n总条目：{entries}（含目录 {dirs}）  |  实时增量：+{ov_add} / -{ov_del}\n分块数量：{blocks} 块（512 条/块）  |  扩展名：{exts}  |  Trigram：{trigrams}\n原始文件名：{raw_mib} MiB -> Zstd-3：{comp_mib} MiB（压缩率 {ratio}x）\n拼音索引：{pinyin}\n\n进程私有内存：{priv_mib} MiB  |  工作集：{ws_mib} MiB\n\n实时自动索引监控：\n  运行档位：{sync_phase}（{sync_backend}）\n  监听根目录：{watched_roots}\n  已处理事件：{events} 条  |  折叠去重：{coalesced} 条  |  结构变更：{ops_sec}/s  |  修改频率：{mod_ops}/s  |  CPU：{cpu_pct}%\n  WAL 日志：{wal_frames} 帧（{wal_kb} KiB）\n\n同步与高变更保护策略（lighthing.ini [SyncThrottle]）：\n  高频增删改名冷却：{burst_on}（>{burst_ops} ops/s -> 回落稳定 {burst_sec}s，上限 {burst_max}s）\n  文件大小更新防抖：{track_sz}（写入停顿 {mod_ms} ms 后更新大小）  |  生命周期折叠：{coal_on}\n  排除规则：{excl_on}（{excl_files}）",
 
   "dlg.about.title": "关于 Lighthing",
-  "dlg.about.body": "Lighthing v0.3.0\n\n纯 Win32 + Rust 打造的高并发实时混合索引工具。\n• 零管理员实时自动更新（高频增删冷却 + Size 写入防抖 + CRC32C WAL）\n• 原子压缩热替换与 .bak 自动回滚 + 规则排除（*.lnk;~$*）\n• Hybrid / In-RAM 双存储模式 + 可定制全局呼出快捷键\n\n项目主页：https://github.com/frankfoxy/lighthing\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+  "dlg.about.body": "Lighthing v0.3.1\n\n纯 Win32 + Rust 打造的高并发实时混合索引工具。\n• 零管理员实时自动更新（高频增删冷却 + Size 写入防抖 + CRC32C WAL）\n• 原子压缩热替换与 .bak 自动回滚 + 规则排除（*.lnk;~$*）\n• Hybrid / In-RAM 双存储模式 + 可定制全局呼出快捷键\n\n项目主页：https://github.com/frankfoxy/lighthing\n配置文件：%LOCALAPPDATA%\\Lighthing\\lighthing.ini",
 
   "dlg.btn.ok": "确定",
   "dlg.btn.yes": "确定",

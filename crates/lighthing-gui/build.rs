@@ -71,8 +71,52 @@ fn compile_icons_to_res(icos: &[(&Path, u16)], res_path: &Path) {
     fs::write(res_path, res).expect("failed to write compiled icon .res");
 }
 
+fn read_git_short_sha(manifest_dir: &Path) -> (String, Option<PathBuf>) {
+    let git_dir = manifest_dir.join("..").join("..").join(".git");
+    let head_path = git_dir.join("HEAD");
+    if head_path.is_file() {
+        println!("cargo:rerun-if-changed={}", head_path.display());
+    }
+    let Ok(head_raw) = fs::read_to_string(&head_path) else {
+        return (String::from("dev"), None);
+    };
+    let head = head_raw.trim();
+    if let Some(rel_ref) = head.strip_prefix("ref: ") {
+        let ref_path = git_dir.join(rel_ref.trim());
+        let watched = if ref_path.is_file() {
+            println!("cargo:rerun-if-changed={}", ref_path.display());
+            Some(ref_path.clone())
+        } else {
+            None
+        };
+        if let Ok(sha) = fs::read_to_string(&ref_path) {
+            let clean = sha.trim();
+            if clean.len() >= 7 {
+                return (clean[..7].to_string(), watched);
+            }
+        }
+        if let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) {
+            for line in packed.lines() {
+                if line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                if let Some((sha, name)) = line.split_once(' ') {
+                    if name.trim() == rel_ref.trim() && sha.len() >= 7 {
+                        return (sha[..7].to_string(), watched);
+                    }
+                }
+            }
+        }
+    } else if head.len() >= 7 {
+        return (head[..7].to_string(), None);
+    }
+    (String::from("dev"), None)
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let (short_sha, _) = read_git_short_sha(&manifest_dir);
+    println!("cargo:rustc-env=LIGHTHING_GIT_SHA={short_sha}");
     let manifest = manifest_dir.join("app.manifest");
     let assets = manifest_dir.join("assets");
     let ico_main = assets.join("lighthing.ico");
