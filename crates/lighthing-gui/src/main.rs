@@ -23,9 +23,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use lighthing_core::{
-    CompiledExclude, CompiledPathMatcher, DeltaOverlay, DeltaSnapshot, FutureMtimeMode,
-    HybridEngine, IndexBuilder, IndexWal, ProcessMem, SearchHit, SearchOptions, SharedOverlay,
-    SortKey, StorageMode, VirtualBacking, VirtualSearchResult, DELTA_BIT,
+    trim_process_heap, CompiledExclude, CompiledPathMatcher, DeltaOverlay, DeltaSnapshot,
+    FutureMtimeMode, HybridEngine, IndexBuilder, IndexWal, ProcessMem, SearchHit, SearchOptions,
+    SharedOverlay, SortKey, StorageMode, VirtualBacking, VirtualSearchResult, DELTA_BIT,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
 use lighthing_ntfs::{
@@ -128,7 +128,7 @@ use shell_menu::{
 };
 use theme::{
     apply_combobox_theme, apply_control_theme, apply_listview_theme, apply_window_dark_mode,
-    create_micro_font_bold, create_pinyin_font, create_ui_font, create_ui_font_bold,
+    create_micro_font_bold, create_pinyin_font, create_ui_font_bold_sized, create_ui_font_sized,
     disable_ime_for_window, enable_dark_menus, enable_dpi_awareness, is_system_dark_mode,
     load_app_icon, load_mono_icon, scale, set_header_sort_arrow, set_window_topmost, wide,
     window_dpi, ThemePalette,
@@ -261,6 +261,7 @@ const CDIS_SELECTED: u32 = 0x0001;
 const VK_F2: u16 = 0x71;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_KILLFOCUS: u32 = 0x0008;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
 const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
 
 const CBS_OWNERDRAWFIXED: u32 = 0x0010;
@@ -297,6 +298,7 @@ const LVM_GETNEXTITEM: u32 = 0x100C;
 const LVM_SCROLL: u32 = 0x1014;
 const LVM_GETCOUNTPERPAGE: u32 = 0x1028;
 const LVM_SETITEMSTATE: u32 = 0x102B;
+const LVM_GETSELECTEDCOUNT: u32 = 0x1032;
 const LVNI_SELECTED: usize = 0x0002;
 const LVIR_BOUNDS: usize = 0;
 const LVIS_FOCUSED: u32 = 0x0001;
@@ -306,6 +308,7 @@ const LVSICF_NOSCROLL: usize = 0x0002;
 const STAGE_RESET: LPARAM = 0;
 const STAGE_EXPAND: LPARAM = 1;
 const STAGE_LIVE_UPDATE: LPARAM = 2;
+const STAGE_MODE_ONLY: LPARAM = 3;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 const EM_GETSEL: u32 = 0x00B0;
@@ -334,6 +337,7 @@ struct QueryReq {
     mode: StorageMode,
     opts: SearchOptions,
     is_live_refresh: bool,
+    mode_switch_only: bool,
     run_candidates: Vec<String>,
 }
 
@@ -537,6 +541,8 @@ struct GuiState {
     status_sync_phase: SyncPhase,
     status_sync_label: String,
     status_ram_text: String,
+    last_status_tips: [String; 9],
+    last_status_paint_key: String,
     status_hot_part: Option<usize>,
     status_tracking_mouse: bool,
     context_menu_open: bool,
@@ -664,6 +670,46 @@ impl GuiState {
             OnTopMode::WhileSearching => !get_edit_text(self.hwnd_edit).trim().is_empty(),
         };
         set_window_topmost(self.hwnd_main, on_top);
+    }
+
+    fn rebuild_ui_fonts(&mut self) {
+        let dpi = window_dpi(self.hwnd_main);
+        let new_font = create_ui_font_sized(dpi, self.cfg.ui_font_size);
+        let new_bold = create_ui_font_bold_sized(dpi, self.cfg.ui_font_size);
+        unsafe {
+            if !self.hwnd_edit.is_null() {
+                SendMessageW(self.hwnd_edit, WM_SETFONT, new_font as WPARAM, 1);
+            }
+            if !self.hwnd_chip.is_null() {
+                SendMessageW(self.hwnd_chip, WM_SETFONT, new_font as WPARAM, 1);
+            }
+            if !self.hwnd_filter.is_null() {
+                SendMessageW(self.hwnd_filter, WM_SETFONT, new_font as WPARAM, 1);
+            }
+            if !self.hwnd_list.is_null() {
+                SendMessageW(self.hwnd_list, WM_SETFONT, new_font as WPARAM, 1);
+            }
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+            if !self.font_bold.is_null() {
+                DeleteObject(self.font_bold);
+            }
+        }
+        self.font = new_font;
+        self.font_bold = new_bold;
+        layout_children(self);
+        unsafe {
+            if !self.hwnd_list.is_null() {
+                InvalidateRect(self.hwnd_list, null(), 1);
+            }
+            if !self.hwnd_filter.is_null() {
+                InvalidateRect(self.hwnd_filter, null(), 1);
+            }
+            if !self.hwnd_status.is_null() {
+                InvalidateRect(self.hwnd_status, null(), 0);
+            }
+        }
     }
 }
 
@@ -920,13 +966,15 @@ fn start_compact_job_ex(st: &mut GuiState, silent: bool) {
         let d_del = ov_snap.deleted_count();
         let wal_bytes = wal.lock().map(|w| w.file_bytes()).unwrap_or(0);
         let res = (|| -> Result<usize, String> {
-            let entries = {
-                let eng = engine.read().unwrap();
-                eng.export_merged_entries(Some(&*ov_snap))
-            };
             let tmp = target_path.with_extension("lthg.tmp");
-            IndexBuilder::build(entries, &tmp).map_err(|e| e.to_string())?;
-            finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
+            {
+                let eng = engine.read().unwrap();
+                eng.compact_with_overlay(Some(&*ov_snap), &tmp)
+                    .map_err(|e| e.to_string())?;
+            }
+            let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
+            trim_process_heap();
+            Ok(n)
         })();
         perf.log_compact(
             trigger,
@@ -958,7 +1006,7 @@ fn maybe_start_idle_compaction(st: &mut GuiState) {
     }
     if st
         .last_auto_compact
-        .is_some_and(|t| t.elapsed().as_secs() < 600)
+        .is_some_and(|t| t.elapsed().as_secs() < 1800)
     {
         return;
     }
@@ -983,8 +1031,9 @@ fn maybe_start_idle_compaction(st: &mut GuiState) {
     } else {
         0
     };
-    let should_compact =
-        delta_ops >= 4096 || wal_bytes >= 2 * 1024 * 1024 || (delta_ops >= 512 && ratio_pct >= 5);
+    let should_compact = delta_ops >= 25_000
+        || wal_bytes >= 16 * 1024 * 1024
+        || (delta_ops >= 2048 && ratio_pct >= 5);
     if !should_compact {
         return;
     }
@@ -1275,6 +1324,24 @@ fn trigger_query(st: &mut GuiState) {
     trigger_query_ex(st, false);
 }
 
+fn trigger_mode_switch(st: &mut GuiState) {
+    if st.snap.is_refining {
+        trigger_query(st);
+        return;
+    }
+    let gen = st.req_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    st.current_gen = gen;
+    sync_menu_checks(st);
+    let _ = st.req_tx.send(QueryReq {
+        gen,
+        mode: st.mode,
+        opts: st.active_opts.clone(),
+        is_live_refresh: false,
+        mode_switch_only: true,
+        run_candidates: Vec::new(),
+    });
+}
+
 fn trigger_live_refresh(st: &mut GuiState) {
     let top = unsafe { SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize };
     st.preserved_top_index = top;
@@ -1357,6 +1424,7 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         mode: st.mode,
         opts,
         is_live_refresh,
+        mode_switch_only: false,
         run_candidates,
     });
 }
@@ -1396,6 +1464,9 @@ fn changes_affect_active_query(
 }
 
 fn selected_rows(hwnd_list: HWND) -> Vec<usize> {
+    if unsafe { SendMessageW(hwnd_list, LVM_GETSELECTEDCOUNT, 0, 0) } <= 0 {
+        return Vec::new();
+    }
     let mut rows = Vec::new();
     let mut pos: isize = -1;
     loop {
@@ -1620,9 +1691,34 @@ fn update_status_bar(st: &mut GuiState) {
         st.i18n.tf("status.tip.ram", &[("mib", &priv_mib_str)]),
     ];
 
+    let paint_key = format!(
+        "{}|{}|{}|{}|{}|{}|{}{}{}{}{}{}|{}",
+        st.status_left_text,
+        st.status_ram_text,
+        st.status_sync_label,
+        st.status_sync_phase as u8,
+        st.mode as u8,
+        st.filter_idx,
+        u8::from(st.match_case),
+        u8::from(st.whole_word),
+        u8::from(st.match_path),
+        u8::from(st.regex),
+        u8::from(st.pinyin),
+        u8::from(st.dark),
+        st.cfg.status_bar_style as u8,
+    );
+    let paint_changed = paint_key != st.last_status_paint_key;
+    if paint_changed {
+        st.last_status_paint_key = paint_key;
+    }
+
     unsafe {
         if !st.hwnd_status_tip.is_null() {
             for (i, tip) in tips.iter().enumerate() {
+                if st.last_status_tips[i] == *tip {
+                    continue;
+                }
+                st.last_status_tips[i] = tip.clone();
                 let mut wt = wide(tip);
                 let mut ti: TTTOOLINFOW = std::mem::zeroed();
                 ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
@@ -1637,7 +1733,7 @@ fn update_status_bar(st: &mut GuiState) {
                 );
             }
         }
-        if !st.hwnd_status.is_null() {
+        if paint_changed && !st.hwnd_status.is_null() {
             InvalidateRect(st.hwnd_status, null(), 0);
         }
     }
@@ -1673,11 +1769,11 @@ fn layout_children(st: &GuiState) {
         let w = (rc.right - rc.left).max(scale(420, dpi));
         let h = (rc.bottom - rc.top).max(scale(220, dpi));
 
-        let pad = scale(5, dpi);
-        let top_h = scale(23, dpi);
+        let pad = scale(4, dpi);
+        let top_h = scale(21, dpi);
         let status_h = if st.cfg.show_status_bar { status_bar_height(dpi) } else { 0 };
         let filter_w = if st.cfg.show_filter_bar {
-            scale(134, dpi)
+            scale(120, dpi)
         } else {
             0
         };
@@ -3540,7 +3636,7 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         CMD_VIEW_QUICK_COL => {
             st.cfg.show_quick_select_col = !st.cfg.show_quick_select_col;
             let dpi = window_dpi(st.hwnd_main);
-            let w = if st.cfg.show_quick_select_col { scale(28, dpi) } else { 0 };
+            let w = if st.cfg.show_quick_select_col { scale(24, dpi) } else { 0 };
             unsafe {
                 SendMessageW(st.hwnd_list, LVM_SETCOLUMNWIDTH, 1, w as LPARAM);
             }
@@ -3742,28 +3838,21 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
                 let w = st.wal.lock().unwrap();
                 (w.frames_written(), w.file_bytes())
             };
-            let body = {
-                let eng = st.engine.read().unwrap();
-                dialogs::format_index_info_body(
-                    &eng,
-                    &ov_snap,
-                    sync_snap.as_ref(),
-                    wal_frames,
-                    wal_bytes,
-                    st.has_bak,
-                    st.recovered_from_bak,
-                    &st.index_path,
-                    &st.cfg,
-                    &st.i18n,
-                )
-            };
-            dialogs::show_info_window(
+            let eng = st.engine.read().unwrap();
+            dialogs::show_index_info_window(
                 st.hwnd_main,
-                "index_info",
-                st.i18n.t("dlg.index_info.title"),
-                &body,
+                &eng,
+                &ov_snap,
+                sync_snap.as_ref(),
+                wal_frames,
+                wal_bytes,
+                st.has_bak,
+                st.recovered_from_bak,
+                &st.index_path,
+                st.perf.log_path(),
+                &st.cfg,
                 st.dark,
-                st.i18n.t("dlg.btn.ok"),
+                &st.i18n,
             );
         }
         CMD_INDEX_PAUSE_SYNC => {
@@ -3807,14 +3896,14 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             st.mode = StorageMode::SsdMmap;
             st.cfg.storage_mode = st.mode;
             st.save_config();
-            trigger_query(st);
+            trigger_mode_switch(st);
             update_status_bar(st);
         }
         CMD_INDEX_MODE_MEM => {
             st.mode = StorageMode::InMemory;
             st.cfg.storage_mode = st.mode;
             st.save_config();
-            trigger_query(st);
+            trigger_mode_switch(st);
             update_status_bar(st);
         }
         CMD_TOOLS_RUN_HISTORY => {
@@ -4537,8 +4626,8 @@ unsafe extern "system" fn wnd_proc(
             st.hwnd_main = hwnd;
 
             let dpi = window_dpi(hwnd);
-            st.font = create_ui_font(dpi);
-            st.font_bold = create_ui_font_bold(dpi);
+            st.font = create_ui_font_sized(dpi, st.cfg.ui_font_size);
+            st.font_bold = create_ui_font_bold_sized(dpi, st.cfg.ui_font_size);
             st.font_micro_bold = create_micro_font_bold(dpi);
             st.font_pinyin = create_pinyin_font(dpi);
             st.brush_win_bg = CreateSolidBrush(st.pal.win_bg);
@@ -4627,7 +4716,7 @@ unsafe extern "system" fn wnd_proc(
                 st.hwnd_filter,
                 CB_SETITEMHEIGHT,
                 usize::MAX,
-                scale(17, dpi) as LPARAM,
+                scale(15, dpi) as LPARAM,
             );
             apply_combobox_theme(st.hwnd_filter, st.dark);
             for i in 0..FILTERS.len() {
@@ -4682,16 +4771,16 @@ unsafe extern "system" fn wnd_proc(
             st.icons = Some(IconCache::attach(st.hwnd_list));
 
             let key_w = if st.cfg.show_quick_select_col {
-                scale(28, dpi)
+                scale(24, dpi)
             } else {
                 0
             };
             let cols = [
-                (st.i18n.t("col.name"), scale(300, dpi), LVCFMT_LEFT),
+                (st.i18n.t("col.name"), scale(265, dpi), LVCFMT_LEFT),
                 (st.i18n.t("col.key"), key_w, LVCFMT_CENTER),
-                (st.i18n.t("col.size"), scale(95, dpi), LVCFMT_RIGHT),
-                (st.i18n.t("col.modified"), scale(145, dpi), LVCFMT_LEFT),
-                (st.i18n.t("col.path"), scale(500, dpi), LVCFMT_LEFT),
+                (st.i18n.t("col.size"), scale(82, dpi), LVCFMT_RIGHT),
+                (st.i18n.t("col.modified"), scale(126, dpi), LVCFMT_LEFT),
+                (st.i18n.t("col.path"), scale(520, dpi), LVCFMT_LEFT),
             ];
             for (idx, (title, width, fmt)) in cols.iter().enumerate() {
                 let mut wt = wide(title);
@@ -4804,7 +4893,7 @@ unsafe extern "system" fn wnd_proc(
                 if st.cfg.shell_menu_warmup {
                     SetTimer(hwnd, TIMER_WARMUP, 1500, None);
                 }
-                SetTimer(hwnd, TIMER_SYNC_PROGRESS, 800, None);
+                SetTimer(hwnd, TIMER_SYNC_PROGRESS, 1500, None);
             }
 
             layout_children(st);
@@ -4820,7 +4909,7 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let mis = &mut *(lparam as *mut MEASUREITEMSTRUCT);
                 if mis.CtlID == ID_FILTER as u32 {
-                    mis.itemHeight = scale(20, window_dpi(hwnd)) as u32;
+                    mis.itemHeight = scale(18, window_dpi(hwnd)) as u32;
                     return 1;
                 }
             }
@@ -4895,6 +4984,28 @@ unsafe extern "system" fn wnd_proc(
         WM_SIZE => {
             if !ptr.is_null() {
                 layout_children(&*ptr);
+            }
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            if !ptr.is_null() && IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 {
+                let st = &mut *ptr;
+                let mut rc: RECT = std::mem::zeroed();
+                if GetWindowRect(hwnd, &mut rc) != 0 {
+                    let mut w = rc.right - rc.left;
+                    let h = rc.bottom - rc.top;
+                    if st.cfg.show_preview_panel && st.preview.is_some() {
+                        let dpi = window_dpi(hwnd);
+                        w -= scale(st.cfg.preview_panel_width + 5, dpi);
+                    }
+                    let w = w.clamp(640, 3840);
+                    let h = h.clamp(400, 2160);
+                    if w != st.cfg.window_width || h != st.cfg.window_height {
+                        st.cfg.window_width = w;
+                        st.cfg.window_height = h;
+                        st.save_config();
+                    }
+                }
             }
             0
         }
@@ -5121,6 +5232,7 @@ unsafe extern "system" fn wnd_proc(
                     let old_cfg = st.cfg.clone();
                     let new_cfg = res.cfg;
                     let lang_changed = old_cfg.language != new_cfg.language;
+                    let font_changed = old_cfg.ui_font_size != new_cfg.ui_font_size;
                     let theme_changed = old_cfg.theme != new_cfg.theme
                         || old_cfg.highlight_style != new_cfg.highlight_style;
                     let sb_changed = old_cfg.status_bar_style != new_cfg.status_bar_style;
@@ -5129,8 +5241,8 @@ unsafe extern "system" fn wnd_proc(
                         || old_cfg.preview_shell_handler != new_cfg.preview_shell_handler
                         || old_cfg.preview_max_text_kb != new_cfg.preview_max_text_kb
                         || old_cfg.preview_auto_fit_path != new_cfg.preview_auto_fit_path;
-                    let query_changed = old_cfg.folders_first != new_cfg.folders_first
-                        || old_cfg.storage_mode != new_cfg.storage_mode;
+                    let mode_changed = old_cfg.storage_mode != new_cfg.storage_mode;
+                    let query_changed = old_cfg.folders_first != new_cfg.folders_first;
                     let sync_changed = old_cfg.auto_refresh != new_cfg.auto_refresh
                         || old_cfg.watched_drives != new_cfg.watched_drives
                         || old_cfg.exclude != new_cfg.exclude;
@@ -5174,6 +5286,9 @@ unsafe extern "system" fn wnd_proc(
                     if theme_changed {
                         st.rebuild_brushes_and_theme();
                     }
+                    if font_changed {
+                        st.rebuild_ui_fonts();
+                    }
                     if sb_changed && !st.hwnd_status.is_null() {
                         InvalidateRect(st.hwnd_status, null(), 0);
                     }
@@ -5195,6 +5310,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                     if query_changed || sync_changed {
                         trigger_query(st);
+                    } else if mode_changed {
+                        trigger_mode_switch(st);
                     }
                     update_status_bar(st);
                 } else if let Some(t) = st.tray.as_mut() {
@@ -5934,6 +6051,15 @@ unsafe extern "system" fn wnd_proc(
                         return 0;
                     }
                     let stage = p.stage;
+                    if stage == STAGE_MODE_ONLY {
+                        st.snap.mode_label = p.mode_label;
+                        st.snap.total_items = p.total_items;
+                        st.snap.last_ov_added = p.live_added;
+                        st.snap.last_ov_deleted = p.live_deleted;
+                        sync_menu_checks(st);
+                        update_status_bar(st);
+                        return 0;
+                    }
                     st.snap.result = p.result;
                     st.snap.overlay_snap = p.overlay_snap;
                     st.snap.mode_label = p.mode_label;
@@ -6550,13 +6676,11 @@ fn main() {
                 .collect();
             if ov.has_live_added() {
                 for norm in &norms {
-                    if let Some((idx, _)) = ov
-                        .added
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(_, e)| !e.deleted && e.full_path.eq_ignore_ascii_case(norm))
-                    {
+                    if let Some(idx) = (0..ov.added_len()).rev().find(|&idx| {
+                        ov.added_get(idx).is_some_and(|e| {
+                            !e.deleted && e.full_path.eq_ignore_ascii_case(norm)
+                        })
+                    }) {
                         return Some(DELTA_BIT | (idx as u32));
                     }
                 }
@@ -6578,14 +6702,22 @@ fn main() {
             let _ = SetThreadPriority(GetCurrentThread(), 1);
         }
         while let Ok(mut req) = req_rx.recv() {
-            let mut any_user_query = !req.is_live_refresh;
+            let mut any_user_query = !req.is_live_refresh && !req.mode_switch_only;
+            let mut all_mode_only = req.mode_switch_only;
             while let Ok(newer) = req_rx.try_recv() {
-                req = newer;
-                if !req.is_live_refresh {
-                    any_user_query = true;
+                if !newer.mode_switch_only {
+                    all_mode_only = false;
+                    if !newer.is_live_refresh {
+                        any_user_query = true;
+                    }
+                    req = newer;
+                } else {
+                    req.gen = newer.gen;
+                    req.mode = newer.mode;
                 }
             }
-            req.is_live_refresh = !any_user_query;
+            req.mode_switch_only = all_mode_only;
+            req.is_live_refresh = !all_mode_only && !any_user_query;
             if req.gen != req_gen_bg.load(Ordering::Acquire) {
                 continue;
             }
@@ -6604,8 +6736,13 @@ fn main() {
                 } else {
                     None
                 };
-                let mut eng = eng_bg.write().unwrap();
-                eng.apply_mode_switch(req.mode, prep);
+                {
+                    let mut eng = eng_bg.write().unwrap();
+                    eng.apply_mode_switch(req.mode, prep);
+                }
+                if req.mode != StorageMode::InMemory {
+                    trim_process_heap();
+                }
             }
 
             let post_payload = |payload: QueryResultPayload| {
@@ -6620,6 +6757,40 @@ fn main() {
                     }
                 }
             };
+
+            if req.mode_switch_only {
+                let ov_snap = ov_bg.snapshot();
+                let (mode_label, total_items) = {
+                    let eng = eng_bg.read().unwrap();
+                    (eng.mode().label(), eng.total_entries())
+                };
+                if req.gen != req_gen_bg.load(Ordering::Acquire) {
+                    continue;
+                }
+                let live_added = ov_snap.live_added_count();
+                let live_deleted = ov_snap.deleted_count();
+                post_payload(QueryResultPayload {
+                    gen: req.gen,
+                    stage: STAGE_MODE_ONLY,
+                    result: VirtualSearchResult {
+                        backing: VirtualBacking::HitIds(Vec::new()),
+                        total_hits: 0,
+                        elapsed_ms: 0.0,
+                        blocks_scanned: 0,
+                        blocks_total: 0,
+                        ssd_bytes_read: 0,
+                    },
+                    overlay_snap: ov_snap,
+                    mode_label,
+                    total_items,
+                    first_paint_ms: 0.0,
+                    is_refining: false,
+                    live_added,
+                    live_deleted,
+                    best_run_eid: None,
+                });
+                continue;
+            }
 
             if req.is_live_refresh {
                 let ov_snap = ov_bg.snapshot();
@@ -6706,29 +6877,17 @@ fn main() {
                 if req.gen != req_gen_bg.load(Ordering::Acquire) {
                     continue;
                 }
-                let ov_snap2 = ov_bg.snapshot();
-                let has_delta2 = ov_snap2.has_live_added() || ov_snap2.deleted_count() > 0;
-                let live_added2 = ov_snap2.live_added_count();
-                let live_deleted2 = ov_snap2.deleted_count();
                 let stage2_opt = {
                     let eng = eng_bg.read().unwrap();
-                    let ov_ref = if has_delta2 { Some(&*ov_snap2) } else { None };
-                    let res2 = eng.search_virtual_cancellable(
+                    let ov_ref = if has_delta1 { Some(&*ov_snap1) } else { None };
+                    eng.search_virtual_cancellable(
                         &req.opts,
                         VIRTUAL_ID_CAP,
                         ov_ref,
                         Some((&req_gen_bg, req.gen)),
-                    );
-                    res2.map(|r| {
-                        let best_eid = if ov_snap2.mutation_seq() != ov_snap1.mutation_seq() {
-                            resolve_best_run_eid(&eng, &ov_snap2, &req.run_candidates)
-                        } else {
-                            best_run_eid1
-                        };
-                        (r, best_eid)
-                    })
+                    )
                 };
-                let Some((res2, best_run_eid2)) = stage2_opt else {
+                let Some(res2) = stage2_opt else {
                     continue;
                 };
                 if req.gen != req_gen_bg.load(Ordering::Acquire) {
@@ -6738,14 +6897,14 @@ fn main() {
                     gen: req.gen,
                     stage: STAGE_EXPAND,
                     result: res2,
-                    overlay_snap: ov_snap2,
+                    overlay_snap: ov_snap1,
                     mode_label,
                     total_items,
                     first_paint_ms: first_ms,
                     is_refining: false,
-                    live_added: live_added2,
-                    live_deleted: live_deleted2,
-                    best_run_eid: best_run_eid2,
+                    live_added: live_added1,
+                    live_deleted: live_deleted1,
+                    best_run_eid: best_run_eid1,
                 });
             }
         }
@@ -6798,6 +6957,8 @@ fn main() {
     let init_regex = !smoke_test && cfg.regex;
 
     let init_preview_w = cfg.preview_panel_width;
+    let init_win_w = cfg.window_width.clamp(640, 3840);
+    let init_win_h = cfg.window_height.clamp(400, 2160);
     let init_left = i18n.t("status.initializing").to_string();
     let mut state = Box::new(GuiState {
         hwnd_main: null_mut(),
@@ -6864,6 +7025,8 @@ fn main() {
         status_sync_phase: init_sync_phase,
         status_sync_label: init_sync_label,
         status_ram_text: String::from("RAM 0.0M"),
+        last_status_tips: std::array::from_fn(|_| String::new()),
+        last_status_paint_key: String::new(),
         status_hot_part: None,
         status_tracking_mouse: false,
         context_menu_open: false,
@@ -6959,8 +7122,8 @@ fn main() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             120,
             100,
-            1200,
-            760,
+            init_win_w,
+            init_win_h,
             null_mut(),
             null_mut(),
             hinst,

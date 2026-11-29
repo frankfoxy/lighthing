@@ -10,14 +10,15 @@ use hashbrown::HashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::builder::RawInputEntry;
+use crate::builder::{encode_inverted_from_pairs, BuildSummary, RawInputEntry};
 use crate::format::{
-    cmp_ascii_ci, cmp_ascii_ci_only, crc32c, decode_delta_u16, intersect_sorted_u16,
-    read_u16_slice_copy, read_u32_slice_copy, read_u64_slice_copy, AlignedBuf, DirTable,
-    DirectHandle, ExtTable, FileHeader, MmapFile, BLOCK_SIZE, FLAG_IS_DIR, FLAG_NON_ASCII,
-    FLAG_SIZE_OVERFLOW, FLAG_SIZE_UNKNOWN, PARENT_MASK, union_sorted_u16,
+    cmp_ascii_ci, cmp_ascii_ci_only, crc32c, decode_delta_u16, intersect_sorted_u16, pack_trigram,
+    read_u16_slice_copy, read_u32_slice_copy, read_u64_slice_copy, AlignedBuf, AlignedWriter,
+    DirTable, DirectHandle, ExtTable, FileHeader, MmapFile, BLOCK_SIZE, FLAG_IS_DIR,
+    FLAG_NON_ASCII, FLAG_SIZE_OVERFLOW, FLAG_SIZE_UNKNOWN, FORMAT_VERSION, LTHG_MAGIC,
+    PARENT_MASK, union_sorted_u16,
 };
-use crate::overlay::DeltaSnapshot;
+use crate::overlay::{normalize_win_path, DeltaSnapshot};
 use crate::pinyin::{letter_mask_of_name, PinyinIndex};
 use crate::query::{
     as_single_ext_query, as_single_text_query, build_trigram_plan, compile_expr_with_opts,
@@ -151,7 +152,10 @@ fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
     cancel.is_some_and(|(atom, expected)| atom.load(AtomicOrd::Relaxed) != expected)
 }
 
-pub struct PreparedInRam(InRamData);
+pub struct PreparedInRam {
+    token: (u64, u32, u32),
+    data: InRamData,
+}
 
 struct InRamData {
     dirs: DirTable,
@@ -448,11 +452,22 @@ impl HybridEngine {
         })
     }
 
+    fn ram_token(&self) -> (u64, u32, u32) {
+        let names = self.names_blob_slice();
+        let n_crc = crc32c(&names[..names.len().min(4096)]);
+        let (_, _, dnb) = self.dir_slices();
+        let d_crc = crc32c(&dnb[..dnb.len().min(4096)]);
+        (self.snapshot_signature(), n_crc, d_crc)
+    }
+
     pub fn prepare_in_ram(&self) -> Option<PreparedInRam> {
         if self.ram.is_some() {
             None
         } else {
-            Some(PreparedInRam(InRamData::load(&self.mmap, &self.header)))
+            Some(PreparedInRam {
+                token: self.ram_token(),
+                data: InRamData::load(&self.mmap, &self.header),
+            })
         }
     }
 
@@ -460,10 +475,16 @@ impl HybridEngine {
         match new_mode {
             StorageMode::InMemory => {
                 if self.ram.is_none() {
+                    let cur_tok = self.ram_token();
+                    let matching = prepared.and_then(|p| {
+                        if p.token == cur_tok {
+                            Some(p.data)
+                        } else {
+                            None
+                        }
+                    });
                     self.ram = Some(
-                        prepared
-                            .map(|p| p.0)
-                            .unwrap_or_else(|| InRamData::load(&self.mmap, &self.header)),
+                        matching.unwrap_or_else(|| InRamData::load(&self.mmap, &self.header)),
                     );
                 }
             }
@@ -614,7 +635,7 @@ impl HybridEngine {
             merged.append(&mut v);
         }
         if let Some(ov) = overlay {
-            for de in ov.added.iter() {
+            for de in ov.iter_added() {
                 if !de.deleted {
                     merged.push(RawInputEntry {
                         full_path: de.full_path.clone(),
@@ -626,6 +647,634 @@ impl HybridEngine {
             }
         }
         merged
+    }
+
+    /// Streams compacted `.lthg` v1 output directly from the base mmap/RAM snapshot +
+    /// `DeltaSnapshot` via a zero-string 2-way merge of already-sorted blocks, avoiding the
+    /// multi-gigabyte `export_merged_entries` + full-re-sort heap spike.
+    pub fn compact_with_overlay(
+        &self,
+        overlay: Option<&DeltaSnapshot>,
+        out_path: &Path,
+    ) -> io::Result<BuildSummary> {
+        let base_n = self.header.num_entries();
+        let (base_dp, base_dno, base_dnb) = self.dir_slices();
+        let base_dsz = self.dir_sizes_slice();
+
+        let mut dir_parent = base_dp.to_vec();
+        let mut dir_name_offsets = base_dno.to_vec();
+        let mut dir_name_bytes = base_dnb.to_vec();
+        let mut dir_sizes = base_dsz.to_vec();
+
+        let mut ext_offsets = self.exts.offsets.clone();
+        let mut ext_bytes = self.exts.bytes.clone();
+        let mut ext_map: HashMap<Box<[u8]>, u16> = HashMap::new();
+
+        struct CompactDeltaItem {
+            name: Vec<u8>,
+            parent_and_flags: u32,
+            ext_id: u16,
+            size: Option<u64>,
+            dir_id_for_size: Option<u32>,
+            mtime_sec: u32,
+        }
+
+        let live_deltas: Vec<&crate::overlay::DeltaEntry> = overlay
+            .map(|ov| ov.iter_added().filter(|de| !de.deleted).collect())
+            .unwrap_or_default();
+
+        let mut delta_items: Vec<CompactDeltaItem> = Vec::with_capacity(live_deltas.len());
+        let mut num_dirs_out = 0usize;
+        let mut num_files_out = 0usize;
+
+        if !live_deltas.is_empty() {
+            for eid in 1..ext_offsets.len().saturating_sub(1) {
+                let s = ext_offsets[eid] as usize;
+                let e = ext_offsets[eid + 1] as usize;
+                if s <= e && e <= ext_bytes.len() {
+                    ext_map.insert(ext_bytes[s..e].to_vec().into_boxed_slice(), eid as u16);
+                }
+            }
+            let mut ext_lower_buf: Vec<u8> = Vec::with_capacity(32);
+
+            let base_m = dir_parent.len();
+            let mut base_dir_lookup: Vec<(u32, u64, u32)> = Vec::with_capacity(base_m);
+            for (d, &p) in dir_parent.iter().enumerate() {
+                let s = dir_name_offsets[d] as usize;
+                let e = dir_name_offsets[d + 1] as usize;
+                let seg = &dir_name_bytes[s..e];
+                base_dir_lookup.push((p, fnv_str_lower(FNV_OFFSET, seg), d as u32));
+            }
+            base_dir_lookup.par_sort_unstable_by_key(|&(p, h, d)| (p, h, d));
+
+            struct DirInternCtx {
+                dir_parent: Vec<u32>,
+                dir_name_offsets: Vec<u32>,
+                dir_name_bytes: Vec<u8>,
+                dir_sizes: Vec<u64>,
+                base_dir_lookup: Vec<(u32, u64, u32)>,
+                new_dir_map: HashMap<(u32, Box<[u8]>), u32>,
+                dir_path_cache: HashMap<Box<[u8]>, u32>,
+            }
+
+            impl DirInternCtx {
+                #[inline]
+                fn seg_eq_ci(stored: &[u8], seg: &[u8]) -> bool {
+                    if stored.is_ascii() && seg.is_ascii() {
+                        stored.eq_ignore_ascii_case(seg)
+                    } else {
+                        String::from_utf8_lossy(stored).to_lowercase()
+                            == String::from_utf8_lossy(seg).to_lowercase()
+                    }
+                }
+
+                fn intern(&mut self, full_path_bytes: &[u8], explicit_size: Option<u64>) -> u32 {
+                    if let Some(&cached) = self.dir_path_cache.get(full_path_bytes) {
+                        if let Some(sz) = explicit_size {
+                            if (cached as usize) < self.dir_sizes.len() {
+                                self.dir_sizes[cached as usize] = sz;
+                            }
+                        }
+                        return cached;
+                    }
+                    let mut parent = u32::MAX;
+                    let mut cur_id = u32::MAX;
+                    let mut pos = 0usize;
+                    let mut in_base = true;
+                    while pos <= full_path_bytes.len() {
+                        let rel = full_path_bytes[pos..].iter().position(|&b| b == b'\\');
+                        let end = match rel {
+                            Some(r) => pos + r,
+                            None => full_path_bytes.len(),
+                        };
+                        let seg = &full_path_bytes[pos..end];
+                        let found_base = if in_base {
+                            let h = fnv_str_lower(FNV_OFFSET, seg);
+                            let start_idx = self
+                                .base_dir_lookup
+                                .partition_point(|&(p, bh, _)| (p, bh) < (parent, h));
+                            let mut matched = None;
+                            for &(p, bh, did) in &self.base_dir_lookup[start_idx..] {
+                                if p != parent || bh != h {
+                                    break;
+                                }
+                                let ds = self.dir_name_offsets[did as usize] as usize;
+                                let de = self.dir_name_offsets[did as usize + 1] as usize;
+                                if Self::seg_eq_ci(&self.dir_name_bytes[ds..de], seg) {
+                                    matched = Some(did);
+                                    break;
+                                }
+                            }
+                            matched
+                        } else {
+                            None
+                        };
+
+                        cur_id = if let Some(did) = found_base {
+                            did
+                        } else {
+                            in_base = false;
+                            let key_seg: Box<[u8]> = if seg.is_ascii() {
+                                seg.iter()
+                                    .map(|b| b.to_ascii_lowercase())
+                                    .collect::<Vec<u8>>()
+                                    .into_boxed_slice()
+                            } else {
+                                String::from_utf8_lossy(seg)
+                                    .to_lowercase()
+                                    .into_bytes()
+                                    .into_boxed_slice()
+                            };
+                            if let Some(&nid) = self.new_dir_map.get(&(parent, key_seg.clone())) {
+                                nid
+                            } else {
+                                let nid = self.dir_parent.len() as u32;
+                                self.dir_parent.push(parent);
+                                self.dir_name_bytes.extend_from_slice(seg);
+                                self.dir_name_offsets.push(self.dir_name_bytes.len() as u32);
+                                self.dir_sizes.push(0);
+                                self.new_dir_map.insert((parent, key_seg), nid);
+                                nid
+                            }
+                        };
+                        parent = cur_id;
+                        if rel.is_none() {
+                            break;
+                        }
+                        pos = end + 1;
+                    }
+                    if cur_id != u32::MAX {
+                        if let Some(sz) = explicit_size {
+                            if (cur_id as usize) < self.dir_sizes.len() {
+                                self.dir_sizes[cur_id as usize] = sz;
+                            }
+                        }
+                        self.dir_path_cache
+                            .insert(full_path_bytes.to_vec().into_boxed_slice(), cur_id);
+                    }
+                    cur_id
+                }
+            }
+
+            let mut touched_new_dir_sizes: Vec<(u32, u64)> = Vec::new();
+            let normalize_bytes = |raw: &str| -> String {
+                let clean = normalize_win_path(raw);
+                let b = clean.as_bytes();
+                if b.len() == 3 && b[1] == b':' && b[2] == b'\\' {
+                    clean[..2].to_string()
+                } else {
+                    clean
+                }
+            };
+
+            let mut dctx = DirInternCtx {
+                dir_parent: std::mem::take(&mut dir_parent),
+                dir_name_offsets: std::mem::take(&mut dir_name_offsets),
+                dir_name_bytes: std::mem::take(&mut dir_name_bytes),
+                dir_sizes: std::mem::take(&mut dir_sizes),
+                base_dir_lookup,
+                new_dir_map: HashMap::new(),
+                dir_path_cache: HashMap::new(),
+            };
+
+            for de in live_deltas {
+                let norm = normalize_bytes(&de.full_path);
+                let pbytes = norm.as_bytes();
+                if pbytes.is_empty() {
+                    continue;
+                }
+                if de.is_dir {
+                    let dir_id = dctx.intern(pbytes, de.size);
+                    if dir_id == u32::MAX {
+                        continue;
+                    }
+                    let pid = dctx.dir_parent[dir_id as usize];
+                    let parent_stored = if pid == u32::MAX {
+                        PARENT_MASK
+                    } else {
+                        pid & PARENT_MASK
+                    };
+                    let base = match pbytes.iter().rposition(|&b| b == b'\\') {
+                        Some(p) => &pbytes[p + 1..],
+                        None => pbytes,
+                    };
+                    let name_len = base.len().min(u16::MAX as usize);
+                    let mut flags = FLAG_IS_DIR | parent_stored;
+                    if !base[..name_len].is_ascii() {
+                        flags |= FLAG_NON_ASCII;
+                    }
+                    let sz_opt = de.size;
+                    delta_items.push(CompactDeltaItem {
+                        name: base[..name_len].to_vec(),
+                        parent_and_flags: flags,
+                        ext_id: 0,
+                        size: sz_opt,
+                        dir_id_for_size: if de.size.is_none() { Some(dir_id) } else { None },
+                        mtime_sec: de.mtime_sec,
+                    });
+                } else {
+                    let Some(slash) = pbytes.iter().rposition(|&b| b == b'\\') else {
+                        continue;
+                    };
+                    let parent_path = &pbytes[..slash];
+                    let base = &pbytes[slash + 1..];
+                    if base.is_empty() {
+                        continue;
+                    }
+                    let parent_id = dctx.intern(parent_path, None);
+                    if parent_id == u32::MAX {
+                        continue;
+                    }
+                    if let Some(sz) = de.size {
+                        if (parent_id as usize) >= base_m {
+                            touched_new_dir_sizes.push((parent_id, sz));
+                        }
+                    }
+                    let name_len = base.len().min(u16::MAX as usize);
+                    let mut flags = parent_id & PARENT_MASK;
+                    if !base[..name_len].is_ascii() {
+                        flags |= FLAG_NON_ASCII;
+                    }
+                    if de.size.is_none() {
+                        flags |= FLAG_SIZE_UNKNOWN;
+                    }
+                    let ext_id = match base.iter().rposition(|&b| b == b'.') {
+                        Some(dot)
+                            if dot > 0 && dot + 1 < base.len() && base.len() - dot - 1 <= 24 =>
+                        {
+                            ext_lower_buf.clear();
+                            for &b in &base[dot + 1..] {
+                                ext_lower_buf.push(b.to_ascii_lowercase());
+                            }
+                            if let Some(&id) = ext_map.get(ext_lower_buf.as_slice()) {
+                                id
+                            } else if ext_offsets.len() - 1 < u16::MAX as usize {
+                                let id = (ext_offsets.len() - 1) as u16;
+                                ext_bytes.extend_from_slice(&ext_lower_buf);
+                                ext_offsets.push(ext_bytes.len() as u32);
+                                ext_map.insert(ext_lower_buf.clone().into_boxed_slice(), id);
+                                id
+                            } else {
+                                0
+                            }
+                        }
+                        _ => 0,
+                    };
+                    delta_items.push(CompactDeltaItem {
+                        name: base[..name_len].to_vec(),
+                        parent_and_flags: flags,
+                        ext_id,
+                        size: de.size,
+                        dir_id_for_size: None,
+                        mtime_sec: de.mtime_sec,
+                    });
+                }
+            }
+
+            dir_parent = dctx.dir_parent;
+            dir_name_offsets = dctx.dir_name_offsets;
+            dir_name_bytes = dctx.dir_name_bytes;
+            dir_sizes = dctx.dir_sizes;
+
+            // Propagate newly added file sizes through newly added dirs (stopping before base dirs).
+            for (mut did, sz) in touched_new_dir_sizes {
+                while (did as usize) >= base_m && (did as usize) < dir_parent.len() {
+                    dir_sizes[did as usize] = dir_sizes[did as usize].saturating_add(sz);
+                    let p = dir_parent[did as usize];
+                    if p == u32::MAX || p == did {
+                        break;
+                    }
+                    did = p;
+                }
+            }
+            for item in &mut delta_items {
+                if item.size.is_none() {
+                    if let Some(did) = item.dir_id_for_size {
+                        if let Some(&sz) = dir_sizes.get(did as usize) {
+                            item.size = Some(sz);
+                        }
+                    }
+                }
+            }
+
+            delta_items.sort_unstable_by(|a, b| cmp_ascii_ci(&a.name, &b.name));
+        }
+        drop(ext_map);
+
+        let est_live_base = base_n.saturating_sub(overlay.map_or(0, DeltaSnapshot::deleted_count));
+        let est_total = est_live_base + delta_items.len();
+
+        let mut out_paf: Vec<u32> = Vec::with_capacity(est_total);
+        let mut out_ext_id: Vec<u16> = Vec::with_capacity(est_total);
+        let mut out_size_compact: Vec<u32> = Vec::with_capacity(est_total);
+        let mut out_size_overflow: Vec<u64> = Vec::new();
+        let mut out_mtime_sec: Vec<u32> = Vec::with_capacity(est_total);
+
+        let est_blocks = est_total.div_ceil(BLOCK_SIZE);
+        let mut zstd_offsets: Vec<u64> = Vec::with_capacity(est_blocks + 1);
+        zstd_offsets.push(0);
+        let mut raw_block_lens: Vec<u32> = Vec::with_capacity(est_blocks);
+        let mut zstd_blob: Vec<u8> = Vec::with_capacity(self.header.names_blob_len() as usize + 4096);
+        let mut trig_pairs: Vec<u64> = Vec::with_capacity(est_total * 2);
+        let mut ext_pairs: Vec<u64> = Vec::with_capacity(est_total.min(500_000));
+
+        let mut cur_raw_block: Vec<u8> = Vec::with_capacity(BLOCK_SIZE * 24);
+        let mut cur_block_trigs: Vec<u64> = Vec::with_capacity(4096);
+        let mut cur_block_exts: Vec<u64> = Vec::with_capacity(BLOCK_SIZE);
+        let mut in_block_cnt = 0usize;
+        let mut cur_block_idx = 0u64;
+        let mut raw_total = 0u64;
+        let mut compressor = zstd::bulk::Compressor::new(3)?;
+
+        let mut flush_block = |raw_blk: &mut Vec<u8>,
+                               blk_trigs: &mut Vec<u64>,
+                               blk_exts: &mut Vec<u64>,
+                               blk_idx: &mut u64|
+         -> io::Result<()> {
+            if raw_blk.is_empty() {
+                return Ok(());
+            }
+            blk_trigs.sort_unstable();
+            blk_trigs.dedup();
+            trig_pairs.extend_from_slice(blk_trigs);
+            blk_trigs.clear();
+
+            blk_exts.sort_unstable();
+            blk_exts.dedup();
+            ext_pairs.extend_from_slice(blk_exts);
+            blk_exts.clear();
+
+            let zb = compressor.compress(raw_blk)?;
+            zstd_blob.extend_from_slice(&zb);
+            zstd_offsets.push(zstd_blob.len() as u64);
+            raw_block_lens.push(raw_blk.len() as u32);
+            raw_blk.clear();
+            *blk_idx += 1;
+            Ok(())
+        };
+
+        let mut push_emitted = |name: &[u8],
+                                mut paf: u32,
+                                ext_id: u16,
+                                sc_or_full: (bool, u64, u32),
+                                mtime_sec: u32|
+         -> io::Result<()> {
+            if (paf & FLAG_IS_DIR) != 0 {
+                num_dirs_out += 1;
+            } else {
+                num_files_out += 1;
+            }
+            let size_compact = if (paf & FLAG_SIZE_UNKNOWN) != 0 {
+                0
+            } else if sc_or_full.0 {
+                let sz = sc_or_full.1;
+                if sz <= u32::MAX as u64 {
+                    paf &= !FLAG_SIZE_OVERFLOW;
+                    sz as u32
+                } else {
+                    paf |= FLAG_SIZE_OVERFLOW;
+                    let idx = out_size_overflow.len() as u32;
+                    out_size_overflow.push(sz);
+                    idx
+                }
+            } else {
+                sc_or_full.2
+            };
+
+            out_paf.push(paf);
+            out_ext_id.push(ext_id);
+            out_size_compact.push(size_compact);
+            out_mtime_sec.push(mtime_sec);
+
+            let prev_len = cur_raw_block.len();
+            for &ch in name {
+                if ch != 0 {
+                    cur_raw_block.push(ch);
+                }
+            }
+            cur_raw_block.push(0);
+            raw_total += (cur_raw_block.len() - prev_len) as u64;
+
+            let stored_name = &cur_raw_block[prev_len..cur_raw_block.len() - 1];
+            if stored_name.len() >= 3 {
+                for w in stored_name.windows(3) {
+                    let t = pack_trigram(
+                        w[0].to_ascii_lowercase(),
+                        w[1].to_ascii_lowercase(),
+                        w[2].to_ascii_lowercase(),
+                    );
+                    cur_block_trigs.push(((t as u64) << 16) | cur_block_idx);
+                }
+            }
+            if ext_id != 0 {
+                cur_block_exts.push(((ext_id as u64) << 16) | cur_block_idx);
+            }
+
+            in_block_cnt += 1;
+            if in_block_cnt == BLOCK_SIZE {
+                in_block_cnt = 0;
+                flush_block(
+                    &mut cur_raw_block,
+                    &mut cur_block_trigs,
+                    &mut cur_block_exts,
+                    &mut cur_block_idx,
+                )?;
+            }
+            Ok(())
+        };
+
+        struct BaseCursor<'a> {
+            eng: &'a HybridEngine,
+            overlay: Option<&'a DeltaSnapshot>,
+            nb: usize,
+            base_n: usize,
+            b_idx: usize,
+            pos: usize,
+            local: usize,
+            raw_buf: Vec<u8>,
+            decomp: zstd::bulk::Decompressor<'a>,
+            cur: Option<(usize, usize, usize)>,
+        }
+
+        impl<'a> BaseCursor<'a> {
+            fn new(eng: &'a HybridEngine, overlay: Option<&'a DeltaSnapshot>) -> io::Result<Self> {
+                let mut me = Self {
+                    eng,
+                    overlay,
+                    nb: eng.header.num_blocks(),
+                    base_n: eng.header.num_entries(),
+                    b_idx: 0,
+                    pos: 0,
+                    local: 0,
+                    raw_buf: Vec::with_capacity(32 * 1024),
+                    decomp: zstd::bulk::Decompressor::new()?,
+                    cur: None,
+                };
+                if me.nb > 0 && me.base_n > 0 {
+                    me.eng.decompress_block_into(0, &mut me.decomp, &mut me.raw_buf);
+                    me.advance();
+                }
+                Ok(me)
+            }
+
+            fn advance(&mut self) {
+                self.cur = None;
+                loop {
+                    while self.pos < self.raw_buf.len() {
+                        let start = self.pos;
+                        let end = match memchr::memchr(0, &self.raw_buf[start..]) {
+                            Some(rel) => start + rel,
+                            None => self.raw_buf.len(),
+                        };
+                        self.pos = (end + 1).min(self.raw_buf.len());
+                        let gid = self.b_idx * BLOCK_SIZE + self.local;
+                        self.local += 1;
+                        if gid >= self.base_n {
+                            return;
+                        }
+                        if self.overlay.is_some_and(|ov| ov.is_deleted(gid)) {
+                            continue;
+                        }
+                        self.cur = Some((gid, start, end));
+                        return;
+                    }
+                    self.b_idx += 1;
+                    if self.b_idx >= self.nb {
+                        return;
+                    }
+                    self.eng
+                        .decompress_block_into(self.b_idx, &mut self.decomp, &mut self.raw_buf);
+                    self.pos = 0;
+                    self.local = 0;
+                }
+            }
+
+            #[inline]
+            fn current(&self) -> Option<(usize, &[u8])> {
+                self.cur.map(|(gid, s, e)| (gid, &self.raw_buf[s..e]))
+            }
+        }
+
+        let base_paf = self.paf_slice();
+        let base_ext = self.ext_id_slice();
+        let base_sc = self.size_compact_slice();
+        let base_ov = self.size_overflow_slice();
+        let base_mtimes = self.mtime_sec_slice();
+
+        let mut base_cursor = BaseCursor::new(self, overlay)?;
+        let mut di = 0usize;
+
+        while base_cursor.current().is_some() || di < delta_items.len() {
+            let take_base = match (base_cursor.current(), delta_items.get(di)) {
+                (Some((_, bname)), Some(ditem)) => {
+                    cmp_ascii_ci(bname, &ditem.name) != std::cmp::Ordering::Greater
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+
+            if take_base {
+                let (gid, bname) = base_cursor.current().unwrap();
+                let f = base_paf[gid];
+                let sc_info = if (f & FLAG_SIZE_OVERFLOW) != 0 {
+                    (true, base_ov[base_sc[gid] as usize], 0)
+                } else {
+                    (false, 0, base_sc[gid])
+                };
+                push_emitted(bname, f, base_ext[gid], sc_info, base_mtimes[gid])?;
+                base_cursor.advance();
+            } else {
+                let d = &delta_items[di];
+                let (is_full, full_sz) = match d.size {
+                    Some(sz) => (true, sz),
+                    None => (false, 0),
+                };
+                push_emitted(
+                    &d.name,
+                    d.parent_and_flags,
+                    d.ext_id,
+                    (is_full, full_sz, 0),
+                    d.mtime_sec,
+                )?;
+                di += 1;
+            }
+        }
+        drop(base_cursor);
+        drop(delta_items);
+
+        if in_block_cnt > 0 {
+            flush_block(
+                &mut cur_raw_block,
+                &mut cur_block_trigs,
+                &mut cur_block_exts,
+                &mut cur_block_idx,
+            )?;
+        }
+
+        let out_n = out_paf.len();
+        let num_blocks = out_n.div_ceil(BLOCK_SIZE);
+        assert!(num_blocks <= u16::MAX as usize, "block count exceeds u16");
+        let num_exts = ext_offsets.len() - 1;
+        let inv = encode_inverted_from_pairs(trig_pairs, ext_pairs, num_exts);
+
+        let mut w = AlignedWriter::create(out_path)?;
+        let mut h = FileHeader::default();
+        h.raw[0] = LTHG_MAGIC;
+        h.raw[1] = FORMAT_VERSION;
+        h.raw[2] = out_n as u64;
+        h.raw[3] = dir_parent.len() as u64;
+        h.raw[4] = num_exts as u64;
+        h.raw[5] = num_blocks as u64;
+        h.raw[6] = out_size_overflow.len() as u64;
+        h.raw[7] = inv.trig_keys.len() as u64;
+        h.raw[8] = raw_total;
+
+        w.write_bytes(&[0u8; 4096])?;
+        h.raw[9] = w.write_u32_slice(&ext_offsets)?;
+        h.raw[10] = w.write_bytes(&ext_bytes)?;
+        h.raw[11] = ext_bytes.len() as u64;
+
+        h.raw[12] = w.write_u32_slice(&dir_parent)?;
+        h.raw[13] = w.write_u32_slice(&dir_name_offsets)?;
+        h.raw[14] = w.write_bytes(&dir_name_bytes)?;
+        h.raw[15] = dir_name_bytes.len() as u64;
+        h.raw[16] = w.write_u64_slice(&dir_sizes)?;
+
+        h.raw[17] = w.write_u32_slice(&out_paf)?;
+        h.raw[18] = w.write_u16_slice(&out_ext_id)?;
+        h.raw[19] = w.write_u32_slice(&out_size_compact)?;
+        h.raw[20] = w.write_u64_slice(&out_size_overflow)?;
+        h.raw[21] = w.write_u32_slice(&out_mtime_sec)?;
+
+        let zstd_total = zstd_blob.len() as u64;
+        h.raw[22] = w.write_u64_slice(&zstd_offsets)?;
+        h.raw[23] = w.write_u32_slice(&raw_block_lens)?;
+        let blob_start = w.align()?;
+        h.raw[24] = blob_start;
+        h.raw[25] = zstd_total;
+        w.append_raw(&zstd_blob)?;
+
+        h.raw[26] = w.write_u32_slice(&inv.trig_keys)?;
+        h.raw[27] = w.write_u64_slice(&inv.trig_spans)?;
+        h.raw[28] = w.write_bytes(&inv.trig_blob)?;
+        h.raw[29] = inv.trig_blob.len() as u64;
+        h.raw[30] = w.write_u64_slice(&inv.ext_post_spans)?;
+        h.raw[31] = w.write_bytes(&inv.ext_post_blob)?;
+        h.raw[32] = inv.ext_post_blob.len() as u64;
+        let file_size_bytes = w.finish(&h)?;
+
+        Ok(BuildSummary {
+            total_entries: out_n,
+            num_dirs: num_dirs_out,
+            num_files: num_files_out,
+            num_exts,
+            num_blocks,
+            num_trigrams: inv.trig_keys.len(),
+            raw_names_bytes: raw_total,
+            zstd_names_bytes: zstd_total,
+            file_size_bytes,
+        })
     }
 
     /// Atomically replaces `target_path` from validated `tmp_path` and hot-swaps the active
@@ -1454,6 +2103,15 @@ impl HybridEngine {
         }
     }
 
+    fn dir_sizes_slice(&self) -> &[u64] {
+        match &self.ram {
+            Some(r) => &r.dirs.dir_sizes,
+            None => self
+                .mmap
+                .slice_u64(self.header.dir_sizes_off(), self.header.num_dirs()),
+        }
+    }
+
     fn reconstruct_dir_path(&self, dir_id: u32, out: &mut String) {
         out.clear();
         let (dp, dno, dnb) = self.dir_slices();
@@ -1516,7 +2174,7 @@ impl HybridEngine {
     pub fn materialize_entry(&self, entry_id: u32, overlay: Option<&DeltaSnapshot>) -> SearchHit {
         if (entry_id & DELTA_BIT) != 0 {
             let idx = (entry_id & !DELTA_BIT) as usize;
-            if let Some(de) = overlay.and_then(|ov| ov.added.get(idx)) {
+            if let Some(de) = overlay.and_then(|ov| ov.added_get(idx)) {
                 return SearchHit {
                     name: de.name.clone(),
                     path: de.parent_path.clone(),
@@ -3400,7 +4058,7 @@ impl HybridEngine {
 
         let matcher = CompiledPathMatcher::from_opts(opts);
         let mut delta_hits: Vec<HitKey> = Vec::new();
-        for (idx, de) in ov.added.iter().enumerate() {
+        for (idx, de) in ov.iter_added_enumerated() {
             if de.deleted || is_excluded_future_mtime(de.mtime_sec, opts, max_valid) {
                 continue;
             }
@@ -3435,8 +4093,8 @@ impl HybridEngine {
         };
 
         let cmp_delta = |a: &HitKey, b: &HitKey| -> std::cmp::Ordering {
-            let da = &ov.added[(a.id & !DELTA_BIT) as usize];
-            let db = &ov.added[(b.id & !DELTA_BIT) as usize];
+            let da = ov.added_get((a.id & !DELTA_BIT) as usize).unwrap();
+            let db = ov.added_get((b.id & !DELTA_BIT) as usize).unwrap();
             match opts.sort {
                 SortKey::Name => {
                     let ord = cmp_ascii_ci(da.name.as_bytes(), db.name.as_bytes());
@@ -3491,7 +4149,7 @@ impl HybridEngine {
                 return;
             }
             let mut cmp_base_delta = |bk: &HitKey, dk: &HitKey| -> std::cmp::Ordering {
-                let de = &ov.added[(dk.id & !DELTA_BIT) as usize];
+                let de = ov.added_get((dk.id & !DELTA_BIT) as usize).unwrap();
                 let ord = match opts.sort {
                     SortKey::Name => {
                         let bn = cache.name_of(bk.id as usize);
@@ -3592,7 +4250,8 @@ impl HybridEngine {
 
     fn parent_path_for_key(&self, id: u32, ov: &DeltaSnapshot) -> String {
         if (id & DELTA_BIT) != 0 {
-            ov.added[(id & !DELTA_BIT) as usize].parent_path.clone()
+            ov.added_get((id & !DELTA_BIT) as usize)
+                .map_or_else(String::new, |d| d.parent_path.clone())
         } else {
             let pid = self.paf_slice()[id as usize] & PARENT_MASK;
             let mut s = String::with_capacity(128);
@@ -4708,5 +5367,171 @@ mod tests {
         assert!(bloom.may_contain("C:\\小县城"));
         assert!(!bloom.may_contain(r"C:\Temp\nonexistent_temp_12345.tmp"));
         assert!(!bloom.may_contain(r"D:\Users\Frank"));
+    }
+
+    #[test]
+    fn compact_with_overlay_matches_full_rebuild() {
+        let dir = std::env::temp_dir().join("lighthing_streaming_compact_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.lthg");
+        let stream_path = dir.join("stream.lthg");
+        let full_path = dir.join("full.lthg");
+
+        let mut base_entries = vec![
+            RawInputEntry {
+                full_path: r"C:\Work".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: 100,
+            },
+            RawInputEntry {
+                full_path: r"C:\Work\Sub".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: 101,
+            },
+            RawInputEntry {
+                full_path: r"C:\Work\huge_old.bin".into(),
+                is_dir: false,
+                size: Some(6_000_000_000),
+                mtime_sec: 102,
+            },
+            RawInputEntry {
+                full_path: r"C:\Work\Sub\keep.txt".into(),
+                is_dir: false,
+                size: Some(1234),
+                mtime_sec: 103,
+            },
+            RawInputEntry {
+                full_path: r"C:\Work\unknown_sz.dat".into(),
+                is_dir: false,
+                size: None,
+                mtime_sec: 104,
+            },
+            RawInputEntry {
+                full_path: r"C:\Work\设计文档.md".into(),
+                is_dir: false,
+                size: Some(555),
+                mtime_sec: 105,
+            },
+        ];
+        for i in 0..600u32 {
+            base_entries.push(RawInputEntry {
+                full_path: format!(r"C:\Work\Sub\f_{i:04}.v"),
+                is_dir: false,
+                size: Some(100 + i as u64),
+                mtime_sec: 200 + i,
+            });
+        }
+        IndexBuilder::build(base_entries, &base_path).unwrap();
+
+        let eng = HybridEngine::open(&base_path, StorageMode::SsdMmap).unwrap();
+        let mut ov = DeltaOverlay::new(eng.total_entries());
+        assert!(ov.apply_remove(&eng, r"C:\Work\huge_old.bin"));
+        assert!(ov.apply_remove(&eng, r"C:\Work\Sub\f_0010.v"));
+        assert!(ov.apply_upsert(&eng, r"C:\Work\Sub\keep.txt", false, Some(4321), 500));
+        assert!(ov.apply_upsert(&eng, r"C:\NewRoot\Nested", true, None, 600));
+        assert!(ov.apply_upsert(&eng, r"C:\NewRoot\Nested\new_big.iso", false, Some(7_500_000_000), 601));
+        assert!(ov.apply_upsert(&eng, r"C:\NewRoot\Nested\新文件.sv", false, Some(88), 602));
+
+        let merged = eng.export_merged_entries(Some(&ov));
+        let sum_full = IndexBuilder::build(merged, &full_path).unwrap();
+        let sum_stream = eng.compact_with_overlay(Some(&ov), &stream_path).unwrap();
+        assert_eq!(sum_stream.total_entries, sum_full.total_entries);
+        assert_eq!(sum_stream.num_files, sum_full.num_files);
+        assert_eq!(sum_stream.num_dirs, sum_full.num_dirs);
+        assert_eq!(sum_stream.num_blocks, sum_full.num_blocks);
+
+        let eng_full = HybridEngine::open(&full_path, StorageMode::SsdMmap).unwrap();
+        let eng_stream = HybridEngine::open(&stream_path, StorageMode::SsdMmap).unwrap();
+        assert_eq!(eng_stream.total_entries(), eng_full.total_entries());
+
+        let all_opts = SearchOptions {
+            query: String::new(),
+            limit: 5000,
+            sort: SortKey::Name,
+            ascending: true,
+            ..Default::default()
+        };
+        let r_full = eng_full.search(&all_opts, None);
+        let r_stream = eng_stream.search(&all_opts, None);
+        assert_eq!(r_stream.total_hits, r_full.total_hits);
+        assert_eq!(r_stream.hits.len(), r_full.hits.len());
+        for (a, b) in r_stream.hits.iter().zip(r_full.hits.iter()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.path, b.path);
+            assert_eq!(a.size, b.size);
+            assert_eq!(a.mtime_sec, b.mtime_sec);
+            assert_eq!(a.is_dir, b.is_dir);
+        }
+
+        // Verify inverted indexes (trigram, ext, pinyin, removed item absence)
+        let q_sv = eng_stream.search(
+            &SearchOptions { query: "ext:sv".into(), limit: 10, ..Default::default() },
+            None,
+        );
+        assert_eq!(q_sv.total_hits, 1);
+        assert_eq!(q_sv.hits[0].name, "新文件.sv");
+
+        let q_py = eng_stream.search(
+            &SearchOptions { query: "xwj".into(), limit: 10, pinyin: true, ..Default::default() },
+            None,
+        );
+        assert_eq!(q_py.total_hits, 1);
+
+        let q_gone = eng_stream.search(
+            &SearchOptions { query: "huge_old".into(), limit: 10, ..Default::default() },
+            None,
+        );
+        assert_eq!(q_gone.total_hits, 0);
+
+        drop(eng);
+        drop(eng_full);
+        drop(eng_stream);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_in_ram_rejects_stale_snapshot_after_hot_swap() {
+        let dir = std::env::temp_dir().join("lighthing_stale_prepared_inram_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx1 = dir.join("v1.lthg");
+        let idx2 = dir.join("v2.lthg");
+
+        IndexBuilder::build(
+            vec![RawInputEntry {
+                full_path: r"C:\only_in_v1.txt".into(),
+                is_dir: false,
+                size: Some(10),
+                mtime_sec: 100,
+            }],
+            &idx1,
+        )
+        .unwrap();
+        IndexBuilder::build(
+            vec![RawInputEntry {
+                full_path: r"C:\only_in_v2.txt".into(),
+                is_dir: false,
+                size: Some(20),
+                mtime_sec: 200,
+            }],
+            &idx2,
+        )
+        .unwrap();
+
+        let eng1 = HybridEngine::open(&idx1, StorageMode::SsdMmap).unwrap();
+        let stale_prep = eng1.prepare_in_ram().unwrap();
+        drop(eng1);
+
+        let mut eng2 = HybridEngine::open(&idx2, StorageMode::SsdMmap).unwrap();
+        eng2.apply_mode_switch(StorageMode::InMemory, Some(stale_prep));
+        let hits = eng2.search(&SearchOptions::default(), None);
+        assert_eq!(hits.total_hits, 1);
+        assert_eq!(hits.hits[0].name, "only_in_v2.txt");
+
+        drop(eng2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -73,15 +73,15 @@
   "menu.search.pinyin": "Chinese &Pinyin Search",
   "menu.search.focus_filter": "Select F&ilter",
 
-  "menu.index.info": "&Index Statistics & Health...",
+  "menu.index.info": "&Index Statistics && Health...",
   "menu.index.pause_sync": "&Pause Live Auto-Refresh",
   "menu.index.resume_sync": "&Resume Live Auto-Refresh",
   "menu.index.rescan_folder": "Re&scan Custom Folder into Live Index...",
   "menu.index.compact": "&Compact Live Changes Now",
   "menu.index.rebuild_ntfs": "Force &Rebuild (Fast NTFS MFT - Admin)...",
   "menu.index.rebuild_scan": "Force Rebuild (&Full Scan with Sizes)...",
-  "menu.index.mode.hybrid": "Mode: &Hybrid (RAM+Disk ~12 MiB)",
-  "menu.index.mode.inram": "Mode: &In-RAM (Full Memory ~345 MiB)",
+  "menu.index.mode.hybrid": "Mode: &Hybrid (Low RAM, Disk-Backed)",
+  "menu.index.mode.inram": "Mode: &In-RAM (Full Memory Cache)",
 
   "menu.history.run_history": "&Run History...",
   "menu.history.enter_top": "Enter Selects &Top Run Count",
@@ -140,8 +140,8 @@
   "status.tip.regex": "Regular Expressions ({key})",
   "status.tip.pinyin": "Chinese Pinyin Search ({key})",
   "status.tip.filter": "Active Filter: {name} (click to cycle All → Folder → File; right-click for all filters)",
-  "status.tip.mode_hybrid": "Storage Mode: Hybrid (RAM + Disk mmap, ~12 MiB) — click to switch",
-  "status.tip.mode_inram": "Storage Mode: In-RAM (All Names in RAM, ~345 MiB) — click to switch",
+  "status.tip.mode_hybrid": "Storage Mode: Hybrid (Disk mmap + compact index) — click to switch",
+  "status.tip.mode_inram": "Storage Mode: In-RAM (Full index cached in RAM) — click to switch",
   "status.tip.ram": "Process Private RAM: {mib} MiB (click for Index Stats)",
   "status.sync.live": "Live",
   "status.sync.cool": "Cool",
@@ -152,7 +152,7 @@
   "status.sync.off": "Off",
   "status.tip.sync": "Auto-Refresh: {phase} | {ops} ops/s | Pending: {pending} | Delta: +{added}/-{deleted} (click to Pause/Resume)",
 
-  "tray.tip": "Lighthing v0.3.1 — Hybrid File Search (Alt+Shift+Space)",
+  "tray.tip": "Lighthing v0.3.1 — Fast Hybrid File Search",
   "tray.show": "Show / Hide Window",
   "tray.exit": "Exit Lighthing",
 

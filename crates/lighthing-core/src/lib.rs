@@ -13,7 +13,7 @@ pub use engine::{
     VirtualSearchResult, DELTA_BIT,
 };
 pub use filter::{CompiledExclude, ExcludeConfig};
-pub use format::{crc32c, DirTable, ExtTable, FileHeader, ProcessMem};
+pub use format::{crc32c, trim_process_heap, DirTable, ExtTable, FileHeader, ProcessMem};
 pub use overlay::{DeltaEntry, DeltaOverlay, DeltaSnapshot, SharedOverlay};
 pub use pinyin::{find_pinyin_byte_spans, matches_pinyin};
 pub use query::{

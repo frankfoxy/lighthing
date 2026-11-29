@@ -80,8 +80,8 @@
   "menu.index.compact": "立即合并增量变更到主索引(&C)",
   "menu.index.rebuild_ntfs": "强制重建索引（NTFS MFT 极速，需管理员）(&M)...",
   "menu.index.rebuild_scan": "强制重建索引（全盘扫描含文件大小）(&F)...",
-  "menu.index.mode.hybrid": "模式：Hybrid 内存+磁盘混合 (~12 MiB)(&H)",
-  "menu.index.mode.inram": "模式：In-RAM 全内存极速 (~345 MiB)(&R)",
+  "menu.index.mode.hybrid": "模式：Hybrid 混合模式（低内存，磁盘映射）(&H)",
+  "menu.index.mode.inram": "模式：In-RAM 全内存模式（全量常驻内存）(&R)",
 
   "menu.history.run_history": "运行历史与热度(&R)...",
   "menu.history.enter_top": "未选中时回车选最高 Run Count(&T)",
@@ -140,8 +140,8 @@
   "status.tip.regex": "正则表达式 ({key})",
   "status.tip.pinyin": "中文拼音与中英混搜 ({key})",
   "status.tip.filter": "当前筛选：{name}（左键循环切换 All → Folder → File；右键展开全部筛选）",
-  "status.tip.mode_hybrid": "存储模式：Hybrid（内存+磁盘 mmap 混合，~12 MiB）— 点击切换",
-  "status.tip.mode_inram": "存储模式：In-RAM（全量文件名常驻内存，~345 MiB）— 点击切换",
+  "status.tip.mode_hybrid": "存储模式：Hybrid（磁盘 mmap + 轻量索引）— 点击切换",
+  "status.tip.mode_inram": "存储模式：In-RAM（完整索引常驻内存）— 点击切换",
   "status.tip.ram": "进程私有内存：{mib} MiB（点击查看索引健康状态）",
   "status.sync.live": "实时",
   "status.sync.cool": "冷却",
@@ -152,7 +152,7 @@
   "status.sync.off": "关闭",
   "status.tip.sync": "实时同步：{phase} | 变更速率：{ops}/s | 待落盘：{pending} | 实时增量：+{added}/-{deleted}（点击暂停/恢复）",
 
-  "tray.tip": "Lighthing v0.3.1 — 极速混合索引检索 (Alt+Shift+Space)",
+  "tray.tip": "Lighthing v0.3.1 — 极速混合索引检索",
   "tray.show": "显示 / 隐藏主窗口",
   "tray.exit": "退出 Lighthing",
 

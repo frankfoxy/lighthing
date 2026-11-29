@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -18,9 +18,9 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, HDF_CENTER, HDF_RIGHT, HDI_FORMAT, HDI_TEXT, HDITEMW, HDM_GETITEMW, LVCF_FMT,
-    LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    SetScrollInfo, DRAWITEMSTRUCT, HDF_CENTER, HDF_RIGHT, HDI_FORMAT, HDI_TEXT, HDITEMW,
+    HDM_GETITEMW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_TEXT,
+    LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMTEXTW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
     NMCUSTOMDRAW, NMHDR, NMLVCUSTOMDRAW, WC_LISTVIEWW,
 };
@@ -29,30 +29,38 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
-    IsWindow, KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GA_ROOT,
-    GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW, MSG, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
-    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetAncestor,
+    GetClientRect, GetScrollInfo, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsDialogMessageW, IsWindow, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_READONLY, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HICON, IDC_ARROW, MSG,
+    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
+    SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETFOCUS,
+    WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::config::{AppConfig, HighlightStyle};
 use crate::history::{RunHistory, RunRecord};
 use crate::i18n::I18n;
-use crate::shell::{build_wsl_delete_command_preview, open_in_explorer, open_item, DeleteImpactScan};
+use crate::shell::{
+    build_wsl_delete_command_preview, copy_text_to_clipboard, open_folder, open_in_explorer,
+    open_item, DeleteImpactScan,
+};
 use crate::theme::{
     apply_control_theme, apply_listview_theme, apply_window_dark_mode, create_dialog_title_font,
-    create_micro_font_bold, create_mono_font, create_ui_font, create_ui_font_bold, load_app_icon,
-    rgb, scale, wide, window_dpi, ThemePalette,
+    create_micro_font_bold, create_mono_font, create_ui_font, create_ui_font_bold,
+    create_ui_font_sized, load_app_icon, rgb, scale, wide, window_dpi, ThemePalette,
 };
 use crate::ui_draw::{
-    draw_confirm_dialog_chrome, draw_progress_dialog_chrome, draw_styled_button, ConfirmChromeSpec,
+    draw_card_canvas, draw_card_footer, draw_card_hero, draw_confirm_dialog_chrome,
+    draw_progress_dialog_chrome, draw_styled_button, measure_card_canvas_height, CardBadgeTone,
+    CardIconKind, CardSection, ConfirmChromeSpec, HBarRow, KpiTile, StackedBar, StackedSegment,
     StyledButtonKind,
 };
 
@@ -106,6 +114,12 @@ const COLOR_WINDOW: i32 = 5;
 
 const ID_INFO_EDIT: usize = 101;
 const ID_INFO_OK: usize = 102;
+
+const ID_CARD_OK: usize = 120;
+const ID_CARD_ACTION_BASE: usize = 121;
+const TIMER_CARD_COPIED: usize = 11;
+static REG_CARD_CLS: Once = Once::new();
+static REG_CARD_CANVAS_CLS: Once = Once::new();
 
 const ID_DLG_EDIT: usize = 201;
 const ID_DLG_LIST: usize = 202;
@@ -364,17 +378,18 @@ unsafe extern "system" fn info_wnd_proc(
         apply_window_dark_mode(hwnd, st.dark);
 
         let crlf = normalize_crlf(&st.body_text);
+        let needs_scroll = st.body_text.lines().count() > 10;
+        let edit_style = WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | if needs_scroll { WS_VSCROLL | ES_AUTOVSCROLL as u32 } else { 0 }
+            | ES_MULTILINE as u32
+            | ES_READONLY as u32;
         st.hwnd_edit = CreateWindowExW(
             0,
             wide("EDIT").as_ptr(),
             wide(&crlf).as_ptr(),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_TABSTOP
-                | WS_VSCROLL
-                | ES_MULTILINE as u32
-                | ES_READONLY as u32
-                | ES_AUTOVSCROLL as u32,
+            edit_style,
             0,
             0,
             100,
@@ -575,62 +590,1246 @@ pub fn show_info_window(
     }
 }
 
+#[inline]
+fn bi<'a>(i18n: &I18n, zh: &'a str, en: &'a str) -> &'a str {
+    if i18n.lang_code().starts_with("zh") {
+        zh
+    } else {
+        en
+    }
+}
+
+fn fmt_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn fmt_mib(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MiB", bytes as f64 / 1048576.0)
+    }
+}
+
+fn fmt_mib_val(mib: f64) -> String {
+    if mib < 1.0 && mib > 0.0 {
+        format!("{:.0} KiB", mib * 1024.0)
+    } else {
+        format!("{mib:.2} MiB")
+    }
+}
+
+#[derive(Clone)]
+enum CardFooterAction {
+    OpenUrl(String),
+    OpenFolder(PathBuf),
+    OpenFile(PathBuf),
+    CopyText(String),
+}
+
+struct CardButtonSpec {
+    label: String,
+    action: CardFooterAction,
+}
+
+struct CardPageSpec {
+    title: String,
+    hero_title: String,
+    hero_subtitle: String,
+    hero_badges: Vec<(String, CardBadgeTone)>,
+    sections: Vec<CardSection>,
+    footer_buttons: Vec<CardButtonSpec>,
+    ok_label: String,
+    copied_label: String,
+    default_w: i32,
+    default_h: i32,
+}
+
+struct CardWndState {
+    hwnd: HWND,
+    hwnd_canvas: HWND,
+    hwnd_ok: HWND,
+    action_hwnds: Vec<HWND>,
+    app_icon: HICON,
+    font_title: HFONT,
+    font_body: HFONT,
+    font_bold: HFONT,
+    font_micro: HFONT,
+    font_kpi: HFONT,
+    font_mono: HFONT,
+    brush_bg: HBRUSH,
+    brush_surface: HBRUSH,
+    dark: bool,
+    scroll_y: i32,
+    content_h: i32,
+    copied_btn_idx: Option<usize>,
+    spec: CardPageSpec,
+}
+
+fn card_hero_and_footer_h(dpi: u32) -> (i32, i32) {
+    (scale(64, dpi), scale(48, dpi))
+}
+
+fn sync_card_scrollbar(st: &mut CardWndState, view_h: i32, dpi: u32) {
+    st.content_h = measure_card_canvas_height(&st.spec.sections, dpi);
+    let max_scroll = (st.content_h - view_h).max(0);
+    st.scroll_y = st.scroll_y.clamp(0, max_scroll);
+    unsafe {
+        if st.hwnd_canvas.is_null() {
+            return;
+        }
+        let mut si: SCROLLINFO = std::mem::zeroed();
+        si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        si.nMin = 0;
+        if max_scroll > 0 {
+            si.nMax = (st.content_h - 1).max(0);
+            si.nPage = view_h.max(1) as u32;
+            si.nPos = st.scroll_y;
+        } else {
+            si.nMax = 0;
+            si.nPage = 0;
+            si.nPos = 0;
+        }
+        SetScrollInfo(st.hwnd_canvas, SB_VERT, &si, 1);
+    }
+}
+
+fn layout_card_wnd(st: &mut CardWndState) {
+    unsafe {
+        let dpi = window_dpi(st.hwnd);
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(st.hwnd, &mut rc);
+        let w = (rc.right - rc.left).max(scale(320, dpi));
+        let h = (rc.bottom - rc.top).max(scale(220, dpi));
+        let (hero_h, footer_h) = card_hero_and_footer_h(dpi);
+        let view_h = (h - hero_h - footer_h).max(scale(60, dpi));
+
+        if !st.hwnd_canvas.is_null() {
+            MoveWindow(st.hwnd_canvas, 0, hero_h, w, view_h, 1);
+            sync_card_scrollbar(st, view_h, dpi);
+        }
+
+        let pad = scale(14, dpi);
+        let btn_h = scale(28, dpi);
+        let fy = h - (footer_h + btn_h) / 2;
+        let ok_w = scale(90, dpi);
+        if !st.hwnd_ok.is_null() {
+            MoveWindow(st.hwnd_ok, w - pad - ok_w, fy, ok_w, btn_h, 1);
+        }
+
+        let mut bx = pad;
+        for (i, bh_wnd) in st.action_hwnds.iter().enumerate() {
+            let lbl = &st.spec.footer_buttons[i].label;
+            let bw = scale((lbl.chars().count() as i32 * 8 + 26).clamp(96, 178), dpi);
+            if bx + bw + scale(10, dpi) < w - pad - ok_w {
+                ShowWindow(*bh_wnd, SW_SHOW);
+                MoveWindow(*bh_wnd, bx, fy, bw, btn_h, 1);
+                bx += bw + scale(8, dpi);
+            } else {
+                ShowWindow(*bh_wnd, 0);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn card_canvas_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CardWndState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut cr);
+            let dpi = window_dpi(st.hwnd);
+            draw_card_canvas(
+                hdc,
+                cr.right - cr.left,
+                cr.bottom - cr.top,
+                st.scroll_y,
+                dpi,
+                st.dark,
+                &st.spec.sections,
+                st.font_body,
+                st.font_bold,
+                st.font_micro,
+                st.font_kpi,
+                st.font_mono,
+            );
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut cr);
+            let view_h = (cr.bottom - cr.top).max(1);
+            let max_scroll = (st.content_h - view_h).max(0);
+            if max_scroll > 0 {
+                let delta = (wparam >> 16) as i16 as i32;
+                let dpi = window_dpi(st.hwnd);
+                let step = scale(42, dpi);
+                let new_y = (st.scroll_y - (delta * step) / 120).clamp(0, max_scroll);
+                if new_y != st.scroll_y {
+                    st.scroll_y = new_y;
+                    sync_card_scrollbar(st, view_h, dpi);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
+        WM_VSCROLL => {
+            let mut si: SCROLLINFO = std::mem::zeroed();
+            si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+            si.fMask = SIF_ALL;
+            GetScrollInfo(hwnd, SB_VERT, &mut si);
+            let max_scroll = (si.nMax - si.nPage as i32 + 1).max(0);
+            let dpi = window_dpi(st.hwnd);
+            let line = scale(26, dpi).max(16);
+            let mut new_y = st.scroll_y;
+            match (wparam & 0xFFFF) as i32 {
+                x if x == SB_TOP => new_y = 0,
+                x if x == SB_BOTTOM => new_y = max_scroll,
+                x if x == SB_LINEUP => new_y -= line,
+                x if x == SB_LINEDOWN => new_y += line,
+                x if x == SB_PAGEUP => new_y -= (si.nPage as i32).max(line),
+                x if x == SB_PAGEDOWN => new_y += (si.nPage as i32).max(line),
+                x if x == SB_THUMBTRACK || x == SB_THUMBPOSITION => new_y = si.nTrackPos,
+                _ => {}
+            }
+            new_y = new_y.clamp(0, max_scroll);
+            if new_y != st.scroll_y {
+                st.scroll_y = new_y;
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut cr);
+                sync_card_scrollbar(st, (cr.bottom - cr.top).max(1), dpi);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn card_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        let st_ptr = cs.lpCreateParams as *mut CardWndState;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+        let st = &mut *st_ptr;
+        st.hwnd = hwnd;
+
+        let dpi = window_dpi(hwnd);
+        let hinst = cs.hInstance;
+        st.app_icon = load_app_icon(hinst, scale(32, dpi));
+        st.font_title = create_dialog_title_font(dpi);
+        st.font_body = create_ui_font(dpi);
+        st.font_bold = create_ui_font_bold(dpi);
+        st.font_micro = create_micro_font_bold(dpi);
+        st.font_kpi = create_ui_font_sized(dpi, 16);
+        st.font_mono = create_mono_font(dpi);
+        apply_window_dark_mode(hwnd, st.dark);
+
+        let canvas_cls = wide("LighthingCardCanvas");
+        REG_CARD_CANVAS_CLS.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(card_canvas_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: null_mut(),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: canvas_cls.as_ptr(),
+                hIconSm: null_mut(),
+            };
+            RegisterClassExW(&wc);
+        });
+
+        st.hwnd_canvas = CreateWindowExW(
+            0,
+            canvas_cls.as_ptr(),
+            wide("").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL,
+            0,
+            0,
+            100,
+            100,
+            hwnd,
+            null_mut(),
+            hinst,
+            null(),
+        );
+        SetWindowLongPtrW(st.hwnd_canvas, GWLP_USERDATA, st_ptr as isize);
+
+        for (i, bspec) in st.spec.footer_buttons.iter().enumerate() {
+            let hb = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(&bspec.label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                0,
+                110,
+                28,
+                hwnd,
+                (ID_CARD_ACTION_BASE + i) as _,
+                hinst,
+                null(),
+            );
+            SendMessageW(hb, WM_SETFONT, st.font_body as WPARAM, 1);
+            attach_hover_btn_subclass(hb);
+            st.action_hwnds.push(hb);
+        }
+
+        st.hwnd_ok = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide(&st.spec.ok_label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+            0,
+            0,
+            90,
+            28,
+            hwnd,
+            ID_CARD_OK as _,
+            hinst,
+            null(),
+        );
+        SendMessageW(st.hwnd_ok, WM_SETFONT, st.font_bold as WPARAM, 1);
+        attach_hover_btn_subclass(st.hwnd_ok);
+
+        layout_card_wnd(st);
+        SetFocus(st.hwnd_ok);
+        return 0;
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CardWndState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_SIZE => {
+            layout_card_wnd(st);
+            InvalidateRect(hwnd, null(), 0);
+            if !st.hwnd_canvas.is_null() {
+                InvalidateRect(st.hwnd_canvas, null(), 0);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut cr);
+            let w = (cr.right - cr.left).max(1);
+            let h = (cr.bottom - cr.top).max(1);
+            let dpi = window_dpi(hwnd);
+            let (hero_h, footer_h) = card_hero_and_footer_h(dpi);
+
+            // Paint top Hero header cleanly onto a DC region or directly at (0,0)
+            let mut rc_hero = RECT { left: 0, top: 0, right: w, bottom: hero_h };
+            let _ = &mut rc_hero;
+            draw_card_hero(
+                hdc,
+                w,
+                hero_h,
+                dpi,
+                st.dark,
+                st.app_icon,
+                &st.spec.hero_title,
+                &st.spec.hero_subtitle,
+                &st.spec.hero_badges,
+                st.font_title,
+                st.font_body,
+                st.font_micro,
+            );
+            // Blit elevated footer directly to bottom band via a compatible DC
+            let mem_dc = windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(hdc);
+            if !mem_dc.is_null() {
+                let bmp = windows_sys::Win32::Graphics::Gdi::CreateCompatibleBitmap(hdc, w, footer_h);
+                if !bmp.is_null() {
+                    let old_b = SelectObject(mem_dc, bmp as _);
+                    draw_card_footer(mem_dc, w, footer_h, st.dark);
+                    windows_sys::Win32::Graphics::Gdi::BitBlt(
+                        hdc,
+                        0,
+                        (h - footer_h).max(0),
+                        w,
+                        footer_h,
+                        mem_dc,
+                        0,
+                        0,
+                        windows_sys::Win32::Graphics::Gdi::SRCCOPY,
+                    );
+                    SelectObject(mem_dc, old_b);
+                    DeleteObject(bmp as _);
+                }
+                windows_sys::Win32::Graphics::Gdi::DeleteDC(mem_dc);
+            }
+
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam as *const DRAWITEMSTRUCT);
+            let dpi = window_dpi(hwnd);
+            let id = dis.CtlID as usize;
+            let text_buf = if id == ID_CARD_OK {
+                st.spec.ok_label.clone()
+            } else if id >= ID_CARD_ACTION_BASE {
+                let idx = id - ID_CARD_ACTION_BASE;
+                if st.copied_btn_idx == Some(idx) {
+                    st.spec.copied_label.clone()
+                } else {
+                    st.spec.footer_buttons.get(idx).map_or_else(String::new, |b| b.label.clone())
+                }
+            } else {
+                String::new()
+            };
+            let kind = if id == ID_CARD_OK {
+                StyledButtonKind::Primary
+            } else {
+                StyledButtonKind::Secondary
+            };
+            let is_hot = (dis.itemState & 0x0040) != 0;
+            let font = if id == ID_CARD_OK { st.font_bold } else { st.font_body };
+            draw_styled_button(dis, &text_buf, kind, st.dark, dpi, font, is_hot);
+            1
+        }
+        WM_TIMER => {
+            if wparam == TIMER_CARD_COPIED {
+                let _ = KillTimer(hwnd, TIMER_CARD_COPIED);
+                if let Some(idx) = st.copied_btn_idx.take() {
+                    if let Some(hb) = st.action_hwnds.get(idx) {
+                        InvalidateRect(*hb, null(), 0);
+                    }
+                }
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            if !st.hwnd_canvas.is_null() {
+                SendMessageW(st.hwnd_canvas, WM_MOUSEWHEEL, wparam, lparam);
+            }
+            0
+        }
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            if id == ID_CARD_OK {
+                DestroyWindow(hwnd);
+            } else if id >= ID_CARD_ACTION_BASE {
+                let idx = id - ID_CARD_ACTION_BASE;
+                if let Some(spec_btn) = st.spec.footer_buttons.get(idx) {
+                    match &spec_btn.action {
+                        CardFooterAction::OpenUrl(url) => open_item(hwnd, url),
+                        CardFooterAction::OpenFolder(dir) => open_folder(hwnd, dir),
+                        CardFooterAction::OpenFile(p) => {
+                            open_item(hwnd, &p.to_string_lossy());
+                        }
+                        CardFooterAction::CopyText(txt) => {
+                            copy_text_to_clipboard(hwnd, txt);
+                            st.copied_btn_idx = Some(idx);
+                            if let Some(hb) = st.action_hwnds.get(idx) {
+                                InvalidateRect(*hb, null(), 0);
+                            }
+                            SetTimer(hwnd, TIMER_CARD_COPIED, 1400, None);
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            if wparam as u16 == VK_ESCAPE || wparam as u16 == VK_RETURN {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
+            let _ = KillTimer(hwnd, TIMER_CARD_COPIED);
+            unregister_modeless_hwnd(hwnd);
+            if !st.app_icon.is_null() {
+                let _ = DestroyIcon(st.app_icon);
+            }
+            for f in [
+                st.font_title,
+                st.font_body,
+                st.font_bold,
+                st.font_micro,
+                st.font_kpi,
+                st.font_mono,
+            ] {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
+            if !st.brush_bg.is_null() {
+                DeleteObject(st.brush_bg);
+            }
+            if !st.brush_surface.is_null() {
+                DeleteObject(st.brush_surface);
+            }
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn show_card_page_window(
+    parent: HWND,
+    singleton_key: &str,
+    dark: bool,
+    spec: CardPageSpec,
+) {
+    if let Some(existing) = find_existing_dialog(singleton_key) {
+        unsafe {
+            SetWindowTextW(existing, wide(&spec.title).as_ptr());
+            let ptr = GetWindowLongPtrW(existing, GWLP_USERDATA) as *mut CardWndState;
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.spec = spec;
+                st.copied_btn_idx = None;
+                let _ = KillTimer(existing, TIMER_CARD_COPIED);
+                layout_card_wnd(st);
+                InvalidateRect(existing, null(), 0);
+                if !st.hwnd_canvas.is_null() {
+                    InvalidateRect(st.hwnd_canvas, null(), 0);
+                }
+            }
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+        }
+        return;
+    }
+
+    let cls_name = wide("LighthingCardDlg");
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        REG_CARD_CLS.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(card_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: load_app_icon(hinst, 32),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: cls_name.as_ptr(),
+                hIconSm: load_app_icon(hinst, 16),
+            };
+            RegisterClassExW(&wc);
+        });
+
+        let pal = ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle);
+        let dpi = window_dpi(parent);
+        let w = scale(spec.default_w, dpi);
+        let h = scale(spec.default_h, dpi);
+        let title_w = wide(&spec.title);
+        let state = Box::new(CardWndState {
+            hwnd: null_mut(),
+            hwnd_canvas: null_mut(),
+            hwnd_ok: null_mut(),
+            action_hwnds: Vec::new(),
+            app_icon: null_mut(),
+            font_title: null_mut(),
+            font_body: null_mut(),
+            font_bold: null_mut(),
+            font_micro: null_mut(),
+            font_kpi: null_mut(),
+            font_mono: null_mut(),
+            brush_bg: CreateSolidBrush(pal.win_bg),
+            brush_surface: CreateSolidBrush(pal.edit_bg),
+            dark,
+            scroll_y: 0,
+            content_h: 0,
+            copied_btn_idx: None,
+            spec,
+        });
+        let raw = Box::into_raw(state);
+        let hwnd = CreateWindowExW(
+            0,
+            cls_name.as_ptr(),
+            title_w.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            100,
+            100,
+            w,
+            h,
+            parent,
+            null_mut(),
+            hinst,
+            raw as *const _,
+        );
+        if hwnd.is_null() {
+            let _ = Box::from_raw(raw);
+            return;
+        }
+        register_modeless_hwnd(singleton_key, hwnd);
+        center_on_parent(hwnd, parent, w, h);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_index_info_window(
+    parent: HWND,
+    engine: &HybridEngine,
+    overlay: &DeltaSnapshot,
+    sync_snap: Option<&SyncSnapshot>,
+    wal_frames: u64,
+    wal_bytes: u64,
+    has_bak: bool,
+    recovered_from_bak: bool,
+    index_path: &Path,
+    perf_log_path: &Path,
+    cfg: &AppConfig,
+    dark: bool,
+    i18n: &I18n,
+) {
+    let report_body = format_index_info_body(
+        engine,
+        overlay,
+        sync_snap,
+        wal_frames,
+        wal_bytes,
+        has_bak,
+        recovered_from_bak,
+        index_path,
+        cfg,
+        i18n,
+    );
+
+    let h = engine.header();
+    let mem = ProcessMem::current();
+    let total_entries = h.num_entries();
+    let num_dirs = h.num_dirs();
+    let num_files = total_entries.saturating_sub(num_dirs);
+    let file_bytes = engine.file_len() as u64;
+    let file_mib = file_bytes as f64 / 1048576.0;
+    let raw_mib = h.raw_names_bytes() as f64 / 1048576.0;
+    let comp_mib = h.names_blob_len() as f64 / 1048576.0;
+    let ratio = h.raw_names_bytes() as f64 / h.names_blob_len().max(1) as f64;
+    let savings_pct = ((1.0 - (comp_mib / raw_mib.max(0.001))) * 100.0).clamp(0.0, 99.9);
+
+    let base_heap_mib = engine.private_heap_estimate_bytes() as f64 / 1048576.0;
+    let pinyin_mib = engine.pinyin_memory_bytes() as f64 / 1048576.0;
+    let overlay_mib = overlay.memory_bytes() as f64 / 1048576.0;
+    let priv_mib = mem.private_mib();
+    let ws_mib = mem.working_set_mib();
+    let gui_os_mib = (priv_mib - base_heap_mib - pinyin_mib - overlay_mib).max(0.0);
+
+    let crc_ok = HybridEngine::validate_file(index_path).is_ok();
+    let sync_phase = sync_snap.map_or(
+        if cfg.auto_refresh { SyncPhase::Live } else { SyncPhase::Off },
+        |s| s.phase,
+    );
+    let sync_tone = match sync_phase {
+        SyncPhase::Live => CardBadgeTone::Success,
+        SyncPhase::BurstCooldown | SyncPhase::Throttled => CardBadgeTone::Warn,
+        SyncPhase::DiskBusyDefer | SyncPhase::Paused => CardBadgeTone::Info,
+        SyncPhase::Compacting | SyncPhase::Rebuilding => CardBadgeTone::Accent,
+        SyncPhase::Off => CardBadgeTone::Neutral,
+    };
+    let phase_lbl = i18n.t(match sync_phase {
+        SyncPhase::Live => "status.sync.live",
+        SyncPhase::BurstCooldown => "status.sync.cool",
+        SyncPhase::Throttled => "status.sync.slow",
+        SyncPhase::DiskBusyDefer => "status.sync.io",
+        SyncPhase::Compacting | SyncPhase::Rebuilding => "status.sync.sync",
+        SyncPhase::Paused => "status.sync.pause",
+        SyncPhase::Off => "status.sync.off",
+    });
+
+    let events = sync_snap.map_or(0, |s| s.events_processed);
+    let coalesced = sync_snap.map_or(0, |s| s.coalesced_saved);
+    let coal_ratio = if events > 0 {
+        (coalesced as f64 / events as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ops_sec = sync_snap.map_or(0, |s| s.ops_per_sec);
+    let mod_ops = sync_snap.map_or(0, |s| s.modify_ops_per_sec);
+    let cpu_pct = sync_snap.map_or(0, |s| s.cpu_pct);
+    let burst_thresh = cfg.sync_throttle.burst_ops_per_sec_threshold.max(10);
+    let ops_ratio = (ops_sec as f64 / burst_thresh as f64).clamp(0.0, 1.0);
+    let cpu_tone = if cpu_pct >= 75 {
+        CardBadgeTone::Danger
+    } else if cpu_pct >= 40 {
+        CardBadgeTone::Warn
+    } else {
+        CardBadgeTone::Success
+    };
+
+    let backend_str = sync_snap.map_or("ReadDirectoryChangesW", |s| s.backend.as_str());
+    let roots_str = sync_snap
+        .map(|s| {
+            s.watched_roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("  •  ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("-"));
+
+    let ov_add = overlay.live_added_count();
+    let ov_del = overlay.deleted_count();
+    let mem_bar_scale = priv_mib.max(file_mib * 0.25).max(32.0);
+    let storage_scale = raw_mib.max(file_mib).max(1.0);
+
+    let spec = CardPageSpec {
+        title: i18n.t("dlg.index_info.title").to_string(),
+        hero_title: bi(i18n, "索引统计与健康度", "Index Statistics & Health").to_string(),
+        hero_subtitle: format!("{}  ({backend_str})", index_path.display()),
+        hero_badges: vec![
+            (engine.mode().label().to_string(), CardBadgeTone::Accent),
+            (
+                if crc_ok { "CRC32C OK".into() } else { "CRC WARN".into() },
+                if crc_ok { CardBadgeTone::Success } else { CardBadgeTone::Warn },
+            ),
+            (phase_lbl.to_string(), sync_tone),
+        ],
+        sections: vec![
+            CardSection::KpiStrip {
+                tiles: vec![
+                    KpiTile {
+                        icon: CardIconKind::Database,
+                        label: bi(i18n, "索引总条目", "TOTAL ENTRIES").to_string(),
+                        value: fmt_count(total_entries),
+                        subtext: format!(
+                            "{} {} • {} {}",
+                            fmt_count(num_dirs),
+                            bi(i18n, "目录", "dirs"),
+                            fmt_count(num_files),
+                            bi(i18n, "文件", "files"),
+                        ),
+                        tone: CardBadgeTone::Accent,
+                    },
+                    KpiTile {
+                        icon: CardIconKind::Compression,
+                        label: bi(i18n, "索引文件 (.lthg)", "INDEX FILE").to_string(),
+                        value: fmt_mib(file_bytes),
+                        subtext: format!(
+                            "Zstd-3 {ratio:.2}x • .bak {}",
+                            if has_bak { "OK" } else { "None" }
+                        ),
+                        tone: CardBadgeTone::Info,
+                    },
+                    KpiTile {
+                        icon: CardIconKind::Memory,
+                        label: bi(i18n, "进程私有内存", "PRIVATE RAM").to_string(),
+                        value: fmt_mib_val(priv_mib),
+                        subtext: format!(
+                            "{} {} • WS {}",
+                            bi(i18n, "索引堆", "Index"),
+                            fmt_mib_val(base_heap_mib + overlay_mib + pinyin_mib),
+                            fmt_mib_val(ws_mib),
+                        ),
+                        tone: CardBadgeTone::Success,
+                    },
+                    KpiTile {
+                        icon: CardIconKind::Activity,
+                        label: bi(i18n, "实时增量与 WAL", "LIVE DELTA & WAL").to_string(),
+                        value: format!("+{ov_add} / -{ov_del}"),
+                        subtext: format!(
+                            "{} frames • {:.1} KiB",
+                            fmt_count(wal_frames as usize),
+                            wal_bytes as f64 / 1024.0
+                        ),
+                        tone: sync_tone,
+                    },
+                ],
+            },
+            CardSection::BarChart {
+                icon: CardIconKind::Memory,
+                title: bi(i18n, "内存占用构成分析 (Private RAM vs 磁盘共享缓存)", "Memory Breakdown (Private RAM vs Shared Mmap)").to_string(),
+                label_col_w: 156,
+                stacked: Some(StackedBar {
+                    title: bi(i18n, "进程私有内存构成（任务管理器标准）", "Process Private Commit Composition").to_string(),
+                    total_label: format!("{}: {}", bi(i18n, "合计", "Total"), fmt_mib_val(priv_mib)),
+                    segments: vec![
+                        StackedSegment {
+                            label: bi(i18n, "基础索引", "Base Index").to_string(),
+                            value: base_heap_mib,
+                            value_str: fmt_mib_val(base_heap_mib),
+                            tone: CardBadgeTone::Accent,
+                        },
+                        StackedSegment {
+                            label: bi(i18n, "实时增量", "Delta Overlay").to_string(),
+                            value: overlay_mib,
+                            value_str: fmt_mib_val(overlay_mib),
+                            tone: CardBadgeTone::Info,
+                        },
+                        StackedSegment {
+                            label: bi(i18n, "拼音索引", "Pinyin").to_string(),
+                            value: pinyin_mib,
+                            value_str: fmt_mib_val(pinyin_mib),
+                            tone: CardBadgeTone::Warn,
+                        },
+                        StackedSegment {
+                            label: bi(i18n, "GUI / 系统堆", "GUI & OS").to_string(),
+                            value: gui_os_mib,
+                            value_str: fmt_mib_val(gui_os_mib),
+                            tone: CardBadgeTone::Success,
+                        },
+                    ],
+                }),
+                bars: vec![
+                    HBarRow {
+                        label: bi(i18n, "基础索引常驻堆", "Base Index Heap").to_string(),
+                        value_text: fmt_mib_val(base_heap_mib),
+                        ratio: base_heap_mib / mem_bar_scale,
+                        tone: CardBadgeTone::Accent,
+                        badge: Some(format!("{:.1}%", (base_heap_mib / priv_mib.max(0.1)) * 100.0)),
+                        dimmed: false,
+                    },
+                    HBarRow {
+                        label: bi(i18n, "实时增量 Delta", "Live Delta Overlay").to_string(),
+                        value_text: fmt_mib_val(overlay_mib),
+                        ratio: (overlay_mib / mem_bar_scale).max(if overlay_mib > 0.01 { 0.02 } else { 0.0 }),
+                        tone: CardBadgeTone::Info,
+                        badge: Some(format!("+{ov_add}/-{ov_del}")),
+                        dimmed: false,
+                    },
+                    HBarRow {
+                        label: bi(i18n, "拼音索引 (惰性)", "Pinyin Index").to_string(),
+                        value_text: if engine.pinyin_indexed_entries().is_some() {
+                            fmt_mib_val(pinyin_mib)
+                        } else {
+                            bi(i18n, "0 B（未触发）", "0 B (Lazy)").to_string()
+                        },
+                        ratio: pinyin_mib / mem_bar_scale,
+                        tone: CardBadgeTone::Warn,
+                        badge: engine.pinyin_indexed_entries().map(|c| format!("{c}")),
+                        dimmed: engine.pinyin_indexed_entries().is_none(),
+                    },
+                    HBarRow {
+                        label: bi(i18n, "进程总私有内存", "Total Private RAM").to_string(),
+                        value_text: fmt_mib_val(priv_mib),
+                        ratio: (priv_mib / mem_bar_scale).min(1.0),
+                        tone: CardBadgeTone::Success,
+                        badge: Some(engine.mode().label().to_string()),
+                        dimmed: false,
+                    },
+                    HBarRow {
+                        label: bi(i18n, "mmap 文件缓存 (共享)", "Mmap File Cache (OS)").to_string(),
+                        value_text: fmt_mib(file_bytes),
+                        ratio: (file_mib / (file_mib + priv_mib).max(1.0)).clamp(0.1, 1.0),
+                        tone: CardBadgeTone::Neutral,
+                        badge: Some(bi(i18n, "OS 共享", "Shared").to_string()),
+                        dimmed: true,
+                    },
+                ],
+                kv_rows: Vec::new(),
+            },
+            CardSection::BarChart {
+                icon: CardIconKind::Compression,
+                title: bi(i18n, "索引压缩效率与条目分布", "Index Compression & Entry Composition").to_string(),
+                label_col_w: 156,
+                stacked: Some(StackedBar {
+                    title: bi(i18n, "条目类型占比（文件 vs 文件夹）", "Entry Type Distribution").to_string(),
+                    total_label: format!(
+                        "{:.1}% {}  •  {:.1}% {}",
+                        (num_files as f64 / total_entries.max(1) as f64) * 100.0,
+                        bi(i18n, "文件", "Files"),
+                        (num_dirs as f64 / total_entries.max(1) as f64) * 100.0,
+                        bi(i18n, "文件夹", "Folders"),
+                    ),
+                    segments: vec![
+                        StackedSegment {
+                            label: bi(i18n, "普通文件", "Files").to_string(),
+                            value: num_files as f64,
+                            value_str: fmt_count(num_files),
+                            tone: CardBadgeTone::Info,
+                        },
+                        StackedSegment {
+                            label: bi(i18n, "文件夹", "Folders").to_string(),
+                            value: num_dirs as f64,
+                            value_str: fmt_count(num_dirs),
+                            tone: CardBadgeTone::Accent,
+                        },
+                    ],
+                }),
+                bars: vec![
+                    HBarRow {
+                        label: bi(i18n, "原始文件名体积", "Raw Filename Data").to_string(),
+                        value_text: format!("{raw_mib:.2} MiB"),
+                        ratio: raw_mib / storage_scale,
+                        tone: CardBadgeTone::Neutral,
+                        badge: Some("100%".into()),
+                        dimmed: true,
+                    },
+                    HBarRow {
+                        label: bi(i18n, "Zstd-3 压缩后", "Zstd-3 Compressed").to_string(),
+                        value_text: format!("{comp_mib:.2} MiB"),
+                        ratio: comp_mib / storage_scale,
+                        tone: CardBadgeTone::Success,
+                        badge: Some(format!("-{savings_pct:.0}% ({ratio:.2}x)")),
+                        dimmed: false,
+                    },
+                    HBarRow {
+                        label: bi(i18n, "完整 .lthg 索引盘", "Total .lthg On Disk").to_string(),
+                        value_text: format!("{file_mib:.2} MiB"),
+                        ratio: file_mib / storage_scale,
+                        tone: CardBadgeTone::Info,
+                        badge: Some(format!("{} blk", fmt_count(h.num_blocks()))),
+                        dimmed: false,
+                    },
+                ],
+                kv_rows: vec![
+                    (
+                        bi(i18n, "索引布局细节", "Structure Metrics").to_string(),
+                        format!(
+                            "{} blocks (512/blk)  •  {} exts  •  {} trigrams",
+                            fmt_count(h.num_blocks()),
+                            fmt_count(h.num_exts()),
+                            fmt_count(h.num_trigrams())
+                        ),
+                        None,
+                    ),
+                    (
+                        bi(i18n, "索引文件路径", "Index File Path").to_string(),
+                        format!(
+                            "{}{}",
+                            index_path.display(),
+                            if recovered_from_bak { " (recovered from .bak)" } else { "" }
+                        ),
+                        None,
+                    ),
+                ],
+            },
+            CardSection::BarChart {
+                icon: CardIconKind::Activity,
+                title: bi(i18n, "实时监控与性能指标", "Live Auto-Refresh Telemetry").to_string(),
+                label_col_w: 156,
+                stacked: None,
+                bars: vec![
+                    HBarRow {
+                        label: bi(i18n, "事件折叠去重率", "Coalescing Saved").to_string(),
+                        value_text: format!("{} / {}", fmt_count(coalesced as usize), fmt_count(events as usize)),
+                        ratio: coal_ratio,
+                        tone: CardBadgeTone::Success,
+                        badge: Some(format!("{:.1}%", coal_ratio * 100.0)),
+                        dimmed: false,
+                    },
+                    HBarRow {
+                        label: bi(i18n, "结构变更速率", "Struct Mutation Rate").to_string(),
+                        value_text: format!("{ops_sec} / {burst_thresh} ops/s"),
+                        ratio: ops_ratio,
+                        tone: CardBadgeTone::Info,
+                        badge: Some(format!("mod {mod_ops}/s")),
+                        dimmed: false,
+                    },
+                    HBarRow {
+                        label: bi(i18n, "系统 CPU 负载", "System CPU Load").to_string(),
+                        value_text: format!("{cpu_pct}%"),
+                        ratio: (cpu_pct as f64 / 100.0).clamp(0.0, 1.0),
+                        tone: cpu_tone,
+                        badge: Some(phase_lbl.to_string()),
+                        dimmed: false,
+                    },
+                ],
+                kv_rows: vec![
+                    (
+                        bi(i18n, "实时监听根目录", "Watched Roots").to_string(),
+                        roots_str,
+                        None,
+                    ),
+                    (
+                        bi(i18n, "同步引擎后端", "Sync Backend").to_string(),
+                        format!("{phase_lbl}  •  {backend_str}"),
+                        Some(sync_tone),
+                    ),
+                ],
+            },
+            CardSection::KeyValue {
+                icon: CardIconKind::Shield,
+                title: bi(i18n, "I/O 节流与排除策略 (lighthing.ini)", "Sync & Exclude Policy (lighthing.ini)").to_string(),
+                label_col_w: 156,
+                rows: vec![
+                    (
+                        bi(i18n, "高频增删改名冷却", "Burst Cooldown").to_string(),
+                        format!(
+                            "{}  (>{} ops/s -> {}s / max {}s)",
+                            if cfg.sync_throttle.enable_burst_cooldown { "ON" } else { "OFF" },
+                            cfg.sync_throttle.burst_ops_per_sec_threshold,
+                            cfg.sync_throttle.burst_settle_secs,
+                            cfg.sync_throttle.burst_max_wait_secs
+                        ),
+                        None,
+                    ),
+                    (
+                        bi(i18n, "Size 防抖与生命折叠", "Modify Debounce & FRN").to_string(),
+                        format!(
+                            "Size {} ({} ms)  •  FRN Coalescing {}",
+                            if cfg.sync_throttle.track_size_updates { "ON" } else { "OFF" },
+                            cfg.sync_throttle.modify_debounce_ms,
+                            if cfg.sync_throttle.enable_frn_coalescing { "ON" } else { "OFF" }
+                        ),
+                        None,
+                    ),
+                    (
+                        bi(i18n, "文件排除规则", "Exclude Rules").to_string(),
+                        format!(
+                            "{}  ({})",
+                            if cfg.exclude.enable_exclude { "ON" } else { "OFF" },
+                            cfg.exclude.exclude_files
+                        ),
+                        None,
+                    ),
+                ],
+            },
+        ],
+        footer_buttons: vec![
+            CardButtonSpec {
+                label: bi(i18n, "复制报告", "Copy Report").to_string(),
+                action: CardFooterAction::CopyText(report_body),
+            },
+            CardButtonSpec {
+                label: bi(i18n, "打开性能日志", "Open Perf Log").to_string(),
+                action: CardFooterAction::OpenFile(perf_log_path.to_path_buf()),
+            },
+        ],
+        ok_label: i18n.t("dlg.btn.ok").to_string(),
+        copied_label: bi(i18n, "已复制!", "Copied!").to_string(),
+        default_w: 700,
+        default_h: 650,
+    };
+
+    show_card_page_window(parent, "index_info", dark, spec);
+}
+
 pub fn show_shortcuts_window(parent: HWND, cfg: &AppConfig, dark: bool, i18n: &I18n) {
     let sc = &cfg.shortcuts;
     let sort_keys = format!(
-        "{}/{}/{}/{}",
+        "{} / {} / {} / {}",
         sc.sort_name, sc.sort_path, sc.sort_size, sc.sort_modified
     );
-    let pad = |s: &str| format!("{s:<19}");
-    let text = i18n.tf(
-        "dlg.shortcuts.body",
-        &[
-            ("open_path", &pad(&sc.open_path)),
-            ("properties", &pad(&sc.properties)),
-            ("open_terminal", &pad(&sc.open_terminal)),
-            ("copy_file", &pad(&sc.copy_file)),
-            ("copy_path", &pad(&sc.copy_path)),
-            ("copy_name", &pad(&sc.copy_name)),
-            ("copy_wsl_path", &pad(&sc.copy_wsl_path)),
-            ("toggle_pinyin", &pad(&sc.toggle_pinyin)),
-            ("focus_filter", &pad(&sc.focus_filter)),
-            ("toggle_folder_only", &pad(&sc.toggle_folder_only)),
-            ("toggle_match_path", &pad(&sc.toggle_match_path)),
-            ("toggle_whole_word", &pad(&sc.toggle_whole_word)),
-            ("toggle_match_case", &pad(&sc.toggle_match_case)),
-            ("toggle_regex", &pad(&sc.toggle_regex)),
-            ("new_window", &sc.new_window),
-            ("export_results", &sc.export_results),
-            ("close_window", &sc.close_window),
-            ("exit_app", &sc.exit_app),
-            ("sort_keys", &sort_keys),
-            ("run_history", &sc.run_history),
-            ("index_info", &sc.index_info),
-            ("open_index", &sc.open_index),
-            ("focus_search", &sc.focus_search),
-            ("refresh", &sc.refresh),
-            ("global_hotkey", &pad(&cfg.global_hotkey)),
+    let hk_global = if cfg.global_hotkey.eq_ignore_ascii_case("none") || cfg.global_hotkey.is_empty() {
+        bi(i18n, "未绑定", "Disabled").to_string()
+    } else {
+        cfg.global_hotkey.clone()
+    };
+
+    let spec = CardPageSpec {
+        title: i18n.t("dlg.shortcuts.title").to_string(),
+        hero_title: bi(i18n, "快捷键与全局热键一览", "Keyboard Shortcuts").to_string(),
+        hero_subtitle: bi(
+            i18n,
+            "所有快捷方式均可在 工具 -> 选项设置 或 lighthing.ini 中自由定制",
+            "All shortcuts are customizable in Tools -> Options or lighthing.ini",
+        )
+        .to_string(),
+        hero_badges: vec![(
+            bi(i18n, "可在选项中自定义", "Customizable").to_string(),
+            CardBadgeTone::Info,
+        )],
+        sections: vec![
+            CardSection::KeyTable {
+                icon: CardIconKind::Sparkle,
+                title: bi(i18n, "列表导航与两段回车", "Navigation & Two-Step Enter").to_string(),
+                key_col_w: 205,
+                rows: vec![
+                    ("Up / Down".into(), bi(i18n, "上下移动高亮选区", "Move highlighted selection").into()),
+                    ("Enter".into(), bi(i18n, "未选中时定位 Run Count 最高项；已选中直接打开", "Unselected: select highest Run Count; Selected: open").into()),
+                    ("Alt+1..9 / Alt+0".into(), bi(i18n, "快选并立即打开前 1..10 项", "Quick-select & open top 1..10 items").into()),
+                    (sc.open_path.clone(), bi(i18n, "在资源管理器中打开并定位所在目录", "Open folder in Windows Explorer").into()),
+                    (sc.properties.clone(), bi(i18n, "打开文件/目录系统属性页", "Show Windows file properties").into()),
+                    (sc.open_terminal.clone(), bi(i18n, "在所在目录打开终端", "Open terminal in directory").into()),
+                ],
+            },
+            CardSection::KeyTable {
+                icon: CardIconKind::Keyboard,
+                title: bi(i18n, "剪贴板复制（左手快捷键）", "Clipboard Copy").to_string(),
+                key_col_w: 205,
+                rows: vec![
+                    (sc.copy_file.clone(), bi(i18n, "复制文件实体 (CF_HDROP)", "Copy file(s) to clipboard (CF_HDROP)").into()),
+                    (sc.copy_path.clone(), bi(i18n, "复制完整 Windows 路径", "Copy full Windows path(s)").into()),
+                    (sc.copy_name.clone(), bi(i18n, "仅复制文件名", "Copy file name(s) only").into()),
+                    (sc.copy_wsl_path.clone(), bi(i18n, "复制 WSL Linux 路径 (/mnt/...)", "Copy WSL path(s) (/mnt/...)").into()),
+                ],
+            },
+            CardSection::KeyTable {
+                icon: CardIconKind::Shield,
+                title: bi(i18n, "筛选器与检索修饰符", "Filters & Search Modifiers").to_string(),
+                key_col_w: 205,
+                rows: vec![
+                    (sc.toggle_pinyin.clone(), bi(i18n, "切换中文拼音混搜", "Toggle Chinese Pinyin search").into()),
+                    (sc.focus_filter.clone(), bi(i18n, "聚焦并展开筛选下拉框", "Focus Filter dropdown").into()),
+                    (sc.toggle_folder_only.clone(), bi(i18n, "切换仅搜索文件夹", "Toggle Folder-only filter").into()),
+                    (sc.toggle_match_path.clone(), bi(i18n, "切换匹配完整路径", "Toggle Match Full Path").into()),
+                    (sc.toggle_whole_word.clone(), bi(i18n, "切换全词匹配", "Toggle Match Whole Words").into()),
+                    (sc.toggle_match_case.clone(), bi(i18n, "切换区分大小写", "Toggle Match Case").into()),
+                    (sc.toggle_regex.clone(), bi(i18n, "切换正则表达式", "Toggle Regular Expressions").into()),
+                ],
+            },
+            CardSection::KeyTable {
+                icon: CardIconKind::Database,
+                title: bi(i18n, "窗口、面板与全局热键", "Window, Panels & Tools").to_string(),
+                key_col_w: 205,
+                rows: vec![
+                    (sc.toggle_preview.clone(), bi(i18n, "展开/收起右侧文件预览面板", "Toggle right Preview Panel").into()),
+                    (sc.open_options.clone(), bi(i18n, "打开选项设置窗口", "Open Options dialog").into()),
+                    (format!("{} / {}", sc.new_window, sc.export_results), bi(i18n, "新建窗口 / 导出搜索结果", "New Window / Export Search Results").into()),
+                    (format!("{} / {}", sc.close_window, sc.exit_app), bi(i18n, "隐藏窗口 / 彻底退出程序", "Close Window / Exit App").into()),
+                    (sort_keys, bi(i18n, "按 名称 / 路径 / 大小 / 修改日期 排序", "Sort Name / Path / Size / Modified").into()),
+                    (format!("{} / Ctrl+J", sc.run_history), bi(i18n, "运行历史与热度管理器", "Open Run History Manager").into()),
+                    (format!("{} / Ctrl+Shift+I", sc.index_info), bi(i18n, "查看索引统计与实时监控健康度", "Index Statistics & Health").into()),
+                    (format!("{} / {} / {}", sc.open_index, sc.focus_search, sc.refresh), bi(i18n, "打开索引 / 聚焦搜框 / 刷新列表", "Open Index / Focus Search / Refresh").into()),
+                    (hk_global, bi(i18n, "全局呼出 / 隐藏主窗口热键", "Global Show/Hide Window Hotkey").into()),
+                ],
+            },
         ],
-    );
-    show_info_window(
-        parent,
-        "shortcuts",
-        i18n.t("dlg.shortcuts.title"),
-        &text,
-        dark,
-        i18n.t("dlg.btn.ok"),
-    );
+        footer_buttons: vec![CardButtonSpec {
+            label: bi(i18n, "编辑 lighthing.ini", "Edit lighthing.ini").to_string(),
+            action: CardFooterAction::OpenFile(AppConfig::ini_path()),
+        }],
+        ok_label: i18n.t("dlg.btn.ok").to_string(),
+        copied_label: bi(i18n, "已复制!", "Copied!").to_string(),
+        default_w: 660,
+        default_h: 610,
+    };
+
+    show_card_page_window(parent, "shortcuts", dark, spec);
 }
 
 pub fn show_about_window(parent: HWND, dark: bool, i18n: &I18n) {
-    show_info_window(
-        parent,
-        "about",
-        i18n.t("dlg.about.title"),
-        i18n.t("dlg.about.body"),
-        dark,
-        i18n.t("dlg.btn.ok"),
-    );
+    let ver = env!("CARGO_PKG_VERSION");
+    let sha = option_env!("LIGHTHING_GIT_SHA").unwrap_or("dev");
+    let spec = CardPageSpec {
+        title: i18n.t("dlg.about.title").to_string(),
+        hero_title: String::from("Lighthing"),
+        hero_subtitle: bi(
+            i18n,
+            "纯 Win32 + Rust 打造的高并发实时混合文件检索引擎",
+            "Ultra-lightweight live NTFS/file search engine in pure Win32 + Rust",
+        )
+        .to_string(),
+        hero_badges: vec![
+            (format!("v{ver}"), CardBadgeTone::Accent),
+            (format!("git {sha}"), CardBadgeTone::Info),
+            ("Win32 + Rust".into(), CardBadgeTone::Neutral),
+        ],
+        sections: vec![
+            CardSection::Highlights {
+                icon: CardIconKind::Sparkle,
+                title: bi(i18n, "核心特性", "Core Architecture Highlights").to_string(),
+                items: vec![
+                    (
+                        bi(i18n, "零管理员权限实时增量更新", "Zero-Admin Live Auto-Refresh").to_string(),
+                        bi(
+                            i18n,
+                            "内置变更频率自适应冷却、Size 写入防抖与 CRC32C 增量 WAL 日志",
+                            "Mutation-rate burst cooldown, size-write debounce & CRC32C WAL journal",
+                        )
+                        .to_string(),
+                    ),
+                    (
+                        bi(i18n, "原子增量压缩与安全回滚", "Atomic Compaction & Rollback").to_string(),
+                        bi(
+                            i18n,
+                            "单遍流式 Zstd-3 块压缩合并、.bak 断电自动恢复与全局排除规则",
+                            "Streaming Zstd-3 block compaction, .bak crash recovery & glob exclusions",
+                        )
+                        .to_string(),
+                    ),
+                    (
+                        bi(i18n, "双引擎存储 + 原生工作流体验", "Hybrid / In-RAM + Native UX").to_string(),
+                        bi(
+                            i18n,
+                            "支持 Hybrid / In-RAM 切换、全局热键、Run Count 排序与文件预览面板",
+                            "Hybrid & In-RAM modes, customizable Global Hotkey, Run History & Preview",
+                        )
+                        .to_string(),
+                    ),
+                ],
+            },
+            CardSection::KeyValue {
+                icon: CardIconKind::Info,
+                title: bi(i18n, "项目与配置信息", "Project & Environment").to_string(),
+                label_col_w: 138,
+                rows: vec![
+                    (
+                        bi(i18n, "项目主页", "Repository").to_string(),
+                        String::from("https://github.com/frankfoxy/lighthing"),
+                        None,
+                    ),
+                    (
+                        bi(i18n, "配置文件", "Config File").to_string(),
+                        AppConfig::ini_path().display().to_string(),
+                        None,
+                    ),
+                    (
+                        bi(i18n, "配置与数据目录", "Data Directory").to_string(),
+                        AppConfig::config_dir().display().to_string(),
+                        None,
+                    ),
+                    (
+                        bi(i18n, "版本与构建", "Version & Commit").to_string(),
+                        format!("Lighthing v{ver} ({sha})"),
+                        None,
+                    ),
+                ],
+            },
+        ],
+        footer_buttons: vec![
+            CardButtonSpec {
+                label: String::from("GitHub"),
+                action: CardFooterAction::OpenUrl(String::from("https://github.com/frankfoxy/lighthing")),
+            },
+            CardButtonSpec {
+                label: bi(i18n, "打开配置目录", "Open Config Folder").to_string(),
+                action: CardFooterAction::OpenFolder(AppConfig::config_dir()),
+            },
+        ],
+        ok_label: i18n.t("dlg.btn.ok").to_string(),
+        copied_label: bi(i18n, "已复制!", "Copied!").to_string(),
+        default_w: 556,
+        default_h: 410,
+    };
+
+    show_card_page_window(parent, "about", dark, spec);
 }
 
 // =========================================================================
@@ -2872,7 +4071,6 @@ pub fn open_rename_window(
     let cls_name = wide("LighthingRenameDlg");
     let hinst = unsafe { GetModuleHandleW(null()) };
     REG_RENAME_CLS.call_once(|| unsafe {
-        let icon = load_app_icon(hinst, 16);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -2880,12 +4078,12 @@ pub fn open_rename_window(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: icon,
+            hIcon: load_app_icon(hinst, 32),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: (COLOR_WINDOW + 1) as _,
             lpszMenuName: null(),
             lpszClassName: cls_name.as_ptr(),
-            hIconSm: icon,
+            hIconSm: load_app_icon(hinst, 16),
         };
         RegisterClassExW(&wc);
     });

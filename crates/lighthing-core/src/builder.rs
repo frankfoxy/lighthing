@@ -474,12 +474,69 @@ impl IndexBuilder {
     }
 }
 
-struct InvertedIndexes {
-    trig_keys: Vec<u32>,
-    trig_spans: Vec<u64>,
-    trig_blob: Vec<u8>,
-    ext_post_spans: Vec<u64>,
-    ext_post_blob: Vec<u8>,
+pub(crate) struct InvertedIndexes {
+    pub(crate) trig_keys: Vec<u32>,
+    pub(crate) trig_spans: Vec<u64>,
+    pub(crate) trig_blob: Vec<u8>,
+    pub(crate) ext_post_spans: Vec<u64>,
+    pub(crate) ext_post_blob: Vec<u8>,
+}
+
+pub(crate) fn encode_inverted_from_pairs(
+    mut trig_pairs: Vec<u64>,
+    mut ext_pairs: Vec<u64>,
+    num_exts: usize,
+) -> InvertedIndexes {
+    trig_pairs.par_sort_unstable();
+
+    let mut trig_keys = Vec::new();
+    let mut trig_spans = Vec::new();
+    let mut trig_blob = Vec::new();
+    let mut block_ids_buf: Vec<u16> = Vec::with_capacity(1024);
+
+    let mut i = 0usize;
+    while i < trig_pairs.len() {
+        let t = (trig_pairs[i] >> 16) as u32;
+        block_ids_buf.clear();
+        while i < trig_pairs.len() && ((trig_pairs[i] >> 16) as u32) == t {
+            block_ids_buf.push((trig_pairs[i] & 0xFFFF) as u16);
+            i += 1;
+        }
+        let off = trig_blob.len();
+        encode_delta_u16(&block_ids_buf, &mut trig_blob);
+        let len = trig_blob.len() - off;
+        trig_keys.push(t);
+        trig_spans.push((off as u64) | ((len as u64) << 32));
+    }
+    drop(trig_pairs);
+
+    ext_pairs.par_sort_unstable();
+
+    let mut ext_post_spans = vec![0u64; num_exts + 1];
+    let mut ext_post_blob = Vec::new();
+    let mut j = 0usize;
+    while j < ext_pairs.len() {
+        let eid = (ext_pairs[j] >> 16) as usize;
+        block_ids_buf.clear();
+        while j < ext_pairs.len() && ((ext_pairs[j] >> 16) as usize) == eid {
+            block_ids_buf.push((ext_pairs[j] & 0xFFFF) as u16);
+            j += 1;
+        }
+        if eid < ext_post_spans.len() {
+            let off = ext_post_blob.len();
+            encode_delta_u16(&block_ids_buf, &mut ext_post_blob);
+            let len = ext_post_blob.len() - off;
+            ext_post_spans[eid] = (off as u64) | ((len as u64) << 32);
+        }
+    }
+
+    InvertedIndexes {
+        trig_keys,
+        trig_spans,
+        trig_blob,
+        ext_post_spans,
+        ext_post_blob,
+    }
 }
 
 fn build_inverted_indexes(
@@ -521,28 +578,6 @@ fn build_inverted_indexes(
     for v in per_block_trigs {
         all_pairs.extend_from_slice(&v);
     }
-    all_pairs.par_sort_unstable();
-
-    let mut trig_keys = Vec::new();
-    let mut trig_spans = Vec::new();
-    let mut trig_blob = Vec::new();
-    let mut block_ids_buf: Vec<u16> = Vec::with_capacity(1024);
-
-    let mut i = 0usize;
-    while i < all_pairs.len() {
-        let t = (all_pairs[i] >> 16) as u32;
-        block_ids_buf.clear();
-        while i < all_pairs.len() && ((all_pairs[i] >> 16) as u32) == t {
-            block_ids_buf.push((all_pairs[i] & 0xFFFF) as u16);
-            i += 1;
-        }
-        let off = trig_blob.len();
-        encode_delta_u16(&block_ids_buf, &mut trig_blob);
-        let len = trig_blob.len() - off;
-        trig_keys.push(t);
-        trig_spans.push((off as u64) | ((len as u64) << 32));
-    }
-    drop(all_pairs);
 
     let per_block_exts: Vec<Vec<u64>> = (0..raw_blocks.len())
         .into_par_iter()
@@ -566,31 +601,6 @@ fn build_inverted_indexes(
     for v in per_block_exts {
         ext_pairs.extend_from_slice(&v);
     }
-    ext_pairs.par_sort_unstable();
 
-    let mut ext_post_spans = vec![0u64; num_exts + 1];
-    let mut ext_post_blob = Vec::new();
-    let mut j = 0usize;
-    while j < ext_pairs.len() {
-        let eid = (ext_pairs[j] >> 16) as usize;
-        block_ids_buf.clear();
-        while j < ext_pairs.len() && ((ext_pairs[j] >> 16) as usize) == eid {
-            block_ids_buf.push((ext_pairs[j] & 0xFFFF) as u16);
-            j += 1;
-        }
-        if eid < ext_post_spans.len() {
-            let off = ext_post_blob.len();
-            encode_delta_u16(&block_ids_buf, &mut ext_post_blob);
-            let len = ext_post_blob.len() - off;
-            ext_post_spans[eid] = (off as u64) | ((len as u64) << 32);
-        }
-    }
-
-    InvertedIndexes {
-        trig_keys,
-        trig_spans,
-        trig_blob,
-        ext_post_spans,
-        ext_post_blob,
-    }
+    encode_inverted_from_pairs(all_pairs, ext_pairs, num_exts)
 }

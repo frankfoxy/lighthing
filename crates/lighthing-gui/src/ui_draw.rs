@@ -6,9 +6,9 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
     DeleteObject, DrawTextW, FillRect, GetWindowDC, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
-    DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    HBITMAP, HDC, HFONT, HGDIOBJ, SRCCOPY, TRANSPARENT,
+    SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT, HGDIOBJ, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -724,7 +724,7 @@ pub struct StatusDrawContext<'a> {
 }
 
 pub fn status_bar_height(dpi: u32) -> i32 {
-    scale(26, dpi)
+    scale(23, dpi)
 }
 
 pub fn status_grip_width(dpi: u32) -> i32 {
@@ -1646,6 +1646,7 @@ pub unsafe fn fix_dark_menu_bar_bottom_line(hwnd: HWND, dark: bool) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StyledButtonKind {
+    Primary,
     Danger,
     Warning,
     Secondary,
@@ -1678,6 +1679,21 @@ pub fn draw_styled_button(
     };
 
     let (fill_col, border_col, fg_col) = match kind {
+        StyledButtonKind::Primary => {
+            if disabled {
+                if dark {
+                    (rgb(36, 48, 72), rgb(56, 74, 108), rgb(128, 140, 162))
+                } else {
+                    (rgb(206, 220, 245), rgb(184, 202, 232), rgb(138, 152, 178))
+                }
+            } else if pressed {
+                (rgb(29, 78, 216), rgb(96, 165, 250), rgb(255, 255, 255))
+            } else if is_hot {
+                (rgb(59, 130, 246), rgb(147, 197, 253), rgb(255, 255, 255))
+            } else {
+                (rgb(37, 99, 235), rgb(96, 165, 250), rgb(255, 255, 255))
+            }
+        }
         StyledButtonKind::Danger => {
             if disabled {
                 if dark {
@@ -2251,6 +2267,954 @@ pub unsafe fn draw_progress_dialog_chrome(
         &mut rc_sub,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
+
+    if !old_f.is_null() {
+        SelectObject(canvas.mem_dc, old_f);
+    }
+    SetBkMode(canvas.mem_dc, old_mode);
+    canvas.blit_to(hdc, 0, 0);
+}
+
+// =========================================================================
+// Page/Card Dialog Renderer (KPI Strip, Stacked Bars, H-Bar Charts, Keycaps)
+// =========================================================================
+
+#[derive(Clone, Copy)]
+pub enum CardBadgeTone {
+    Accent,
+    Success,
+    Info,
+    Warn,
+    Danger,
+    Neutral,
+}
+
+#[derive(Clone, Copy)]
+pub enum CardIconKind {
+    Database,
+    Memory,
+    Compression,
+    Activity,
+    Shield,
+    Keyboard,
+    Sparkle,
+    Info,
+}
+
+pub struct KpiTile {
+    pub icon: CardIconKind,
+    pub label: String,
+    pub value: String,
+    pub subtext: String,
+    pub tone: CardBadgeTone,
+}
+
+pub struct StackedSegment {
+    pub label: String,
+    pub value: f64,
+    pub value_str: String,
+    pub tone: CardBadgeTone,
+}
+
+pub struct StackedBar {
+    pub title: String,
+    pub total_label: String,
+    pub segments: Vec<StackedSegment>,
+}
+
+pub struct HBarRow {
+    pub label: String,
+    pub value_text: String,
+    pub ratio: f64,
+    pub tone: CardBadgeTone,
+    pub badge: Option<String>,
+    pub dimmed: bool,
+}
+
+pub enum CardSection {
+    KpiStrip {
+        tiles: Vec<KpiTile>,
+    },
+    BarChart {
+        icon: CardIconKind,
+        title: String,
+        label_col_w: i32,
+        stacked: Option<StackedBar>,
+        bars: Vec<HBarRow>,
+        kv_rows: Vec<(String, String, Option<CardBadgeTone>)>,
+    },
+    KeyValue {
+        icon: CardIconKind,
+        title: String,
+        label_col_w: i32,
+        rows: Vec<(String, String, Option<CardBadgeTone>)>,
+    },
+    KeyTable {
+        icon: CardIconKind,
+        title: String,
+        key_col_w: i32,
+        rows: Vec<(String, String)>,
+    },
+    Highlights {
+        icon: CardIconKind,
+        title: String,
+        items: Vec<(String, String)>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct CardColors {
+    win_bg: u32,
+    surface_bg: u32,
+    card_bg: u32,
+    card_border: u32,
+    row_sep: u32,
+    track_bg: u32,
+    fg_main: u32,
+    fg_sub: u32,
+    fg_muted: u32,
+    keycap_bg: u32,
+    keycap_border: u32,
+    keycap_fg: u32,
+    accent: u32,
+    success: u32,
+    info: u32,
+    warn: u32,
+    danger: u32,
+}
+
+impl CardColors {
+    fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                win_bg: rgb(24, 24, 27),
+                surface_bg: rgb(31, 32, 37),
+                card_bg: rgb(34, 35, 41),
+                card_border: rgb(52, 54, 64),
+                row_sep: rgb(44, 46, 54),
+                track_bg: rgb(46, 48, 58),
+                fg_main: rgb(242, 244, 248),
+                fg_sub: rgb(186, 192, 204),
+                fg_muted: rgb(146, 152, 166),
+                keycap_bg: rgb(44, 46, 56),
+                keycap_border: rgb(74, 78, 92),
+                keycap_fg: rgb(247, 191, 82),
+                accent: rgb(245, 158, 11),
+                success: rgb(34, 197, 94),
+                info: rgb(56, 189, 248),
+                warn: rgb(251, 191, 36),
+                danger: rgb(239, 68, 68),
+            }
+        } else {
+            Self {
+                win_bg: rgb(243, 244, 247),
+                surface_bg: rgb(255, 255, 255),
+                card_bg: rgb(255, 255, 255),
+                card_border: rgb(218, 222, 230),
+                row_sep: rgb(236, 238, 244),
+                track_bg: rgb(230, 234, 242),
+                fg_main: rgb(24, 24, 28),
+                fg_sub: rgb(72, 78, 90),
+                fg_muted: rgb(104, 112, 126),
+                keycap_bg: rgb(242, 244, 248),
+                keycap_border: rgb(200, 206, 218),
+                keycap_fg: rgb(180, 83, 9),
+                accent: rgb(217, 119, 6),
+                success: rgb(22, 163, 74),
+                info: rgb(2, 132, 199),
+                warn: rgb(202, 138, 4),
+                danger: rgb(220, 38, 38),
+            }
+        }
+    }
+
+    fn tone_color(&self, tone: CardBadgeTone) -> u32 {
+        match tone {
+            CardBadgeTone::Accent => self.accent,
+            CardBadgeTone::Success => self.success,
+            CardBadgeTone::Info => self.info,
+            CardBadgeTone::Warn => self.warn,
+            CardBadgeTone::Danger => self.danger,
+            CardBadgeTone::Neutral => self.fg_muted,
+        }
+    }
+}
+
+fn draw_vector_icon(canvas: &mut Canvas, kind: CardIconKind, cx: f32, cy: f32, r: f32, color: u32) {
+    let sw = (r * 0.22).max(1.3);
+    match kind {
+        CardIconKind::Database => {
+            canvas.stroke_round_rect_aa(cx - r * 0.72, cy - r * 0.78, cx + r * 0.72, cy + r * 0.78, r * 0.25, sw, color, 0.95);
+            canvas.stroke_line_aa(cx - r * 0.68, cy - r * 0.25, cx + r * 0.68, cy - r * 0.25, sw * 0.9, color, 0.85);
+            canvas.stroke_line_aa(cx - r * 0.68, cy + r * 0.26, cx + r * 0.68, cy + r * 0.26, sw * 0.9, color, 0.85);
+        }
+        CardIconKind::Memory => {
+            canvas.stroke_round_rect_aa(cx - r * 0.58, cy - r * 0.58, cx + r * 0.58, cy + r * 0.58, r * 0.18, sw, color, 0.95);
+            canvas.fill_round_rect_aa(cx - r * 0.26, cy - r * 0.26, cx + r * 0.26, cy + r * 0.26, r * 0.08, color, 0.9);
+            for d in [-0.32f32, 0.32] {
+                canvas.stroke_line_aa(cx - r * 0.85, cy + r * d, cx - r * 0.60, cy + r * d, sw * 0.9, color, 0.85);
+                canvas.stroke_line_aa(cx + r * 0.60, cy + r * d, cx + r * 0.85, cy + r * d, sw * 0.9, color, 0.85);
+                canvas.stroke_line_aa(cx + r * d, cy - r * 0.85, cx + r * d, cy - r * 0.60, sw * 0.9, color, 0.85);
+                canvas.stroke_line_aa(cx + r * d, cy + r * 0.60, cx + r * d, cy + r * 0.85, sw * 0.9, color, 0.85);
+            }
+        }
+        CardIconKind::Compression => {
+            canvas.fill_round_rect_aa(cx - r * 0.78, cy - r * 0.62, cx - r * 0.30, cy + r * 0.62, r * 0.12, color, 0.45);
+            canvas.fill_round_rect_aa(cx - r * 0.22, cy - r * 0.20, cx + r * 0.26, cy + r * 0.62, r * 0.12, color, 0.80);
+            canvas.fill_round_rect_aa(cx + r * 0.34, cy - r * 0.42, cx + r * 0.82, cy + r * 0.62, r * 0.12, color, 1.0);
+        }
+        CardIconKind::Activity => {
+            let pts = [
+                (cx - r * 0.85, cy + r * 0.05),
+                (cx - r * 0.40, cy + r * 0.05),
+                (cx - r * 0.14, cy - r * 0.68),
+                (cx + r * 0.18, cy + r * 0.65),
+                (cx + r * 0.44, cy - r * 0.05),
+                (cx + r * 0.85, cy - r * 0.05),
+            ];
+            canvas.stroke_polyline_aa(&pts, false, sw, color, 0.98);
+        }
+        CardIconKind::Shield => {
+            let poly = [
+                (cx, cy - r * 0.82),
+                (cx + r * 0.68, cy - r * 0.48),
+                (cx + r * 0.54, cy + r * 0.32),
+                (cx, cy + r * 0.84),
+                (cx - r * 0.54, cy + r * 0.32),
+                (cx - r * 0.68, cy - r * 0.48),
+            ];
+            canvas.stroke_polyline_aa(&poly, true, sw, color, 0.95);
+            let chk = [
+                (cx - r * 0.26, cy + r * 0.02),
+                (cx - r * 0.04, cy + r * 0.26),
+                (cx + r * 0.30, cy - r * 0.20),
+            ];
+            canvas.stroke_polyline_aa(&chk, false, sw, color, 0.95);
+        }
+        CardIconKind::Keyboard => {
+            canvas.stroke_round_rect_aa(cx - r * 0.86, cy - r * 0.52, cx + r * 0.86, cy + r * 0.52, r * 0.18, sw, color, 0.95);
+            for dx in [-0.46f32, -0.15, 0.15, 0.46] {
+                canvas.fill_circle_aa(cx + r * dx, cy - r * 0.14, (r * 0.10).max(1.1), color, 0.9);
+            }
+            canvas.fill_round_rect_aa(cx - r * 0.44, cy + r * 0.14, cx + r * 0.44, cy + r * 0.30, r * 0.06, color, 0.9);
+        }
+        CardIconKind::Sparkle => {
+            let star = [
+                (cx, cy - r * 0.86),
+                (cx + r * 0.24, cy - r * 0.24),
+                (cx + r * 0.86, cy),
+                (cx + r * 0.24, cy + r * 0.24),
+                (cx, cy + r * 0.86),
+                (cx - r * 0.24, cy + r * 0.24),
+                (cx - r * 0.86, cy),
+                (cx - r * 0.24, cy - r * 0.24),
+            ];
+            canvas.fill_poly_aa(&star, color, 0.92);
+        }
+        CardIconKind::Info => {
+            canvas.stroke_round_rect_aa(cx - r * 0.78, cy - r * 0.78, cx + r * 0.78, cy + r * 0.78, r * 0.78, sw, color, 0.95);
+            canvas.fill_circle_aa(cx, cy - r * 0.36, (r * 0.13).max(1.2), color, 0.95);
+            canvas.stroke_line_aa(cx, cy - r * 0.08, cx, cy + r * 0.42, sw * 1.05, color, 0.95);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_pill_badge(
+    canvas: &mut Canvas,
+    dark: bool,
+    c: &CardColors,
+    x: i32,
+    y: i32,
+    h: i32,
+    max_w: i32,
+    text: &str,
+    tone: CardBadgeTone,
+    font: HFONT,
+    dpi: u32,
+) -> i32 {
+    let tone_col = c.tone_color(tone);
+    let old_f = if !font.is_null() {
+        SelectObject(canvas.mem_dc, font as _)
+    } else {
+        null_mut()
+    };
+    let wtxt = wide(text);
+    let mut calc = RECT {
+        left: 0,
+        top: 0,
+        right: max_w.max(scale(40, dpi)),
+        bottom: h,
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wtxt.as_ptr(),
+        -1,
+        &mut calc,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let pad_x = scale(8, dpi);
+    let pw = ((calc.right - calc.left) + pad_x * 2).min(max_w.max(scale(28, dpi)));
+    let rad = (h as f32 * 0.42).max(4.0);
+    canvas.fill_round_rect_aa(
+        x as f32,
+        y as f32,
+        (x + pw) as f32,
+        (y + h) as f32,
+        rad,
+        tone_col,
+        if dark { 0.18 } else { 0.12 },
+    );
+    canvas.stroke_round_rect_aa(
+        x as f32,
+        y as f32,
+        (x + pw) as f32,
+        (y + h) as f32,
+        rad,
+        1.0,
+        tone_col,
+        if dark { 0.55 } else { 0.45 },
+    );
+    let text_col = if matches!(tone, CardBadgeTone::Neutral) {
+        c.fg_sub
+    } else {
+        tone_col
+    };
+    SetTextColor(canvas.mem_dc, text_col);
+    let mut tr = RECT {
+        left: x + pad_x / 2,
+        top: y,
+        right: x + pw - pad_x / 2,
+        bottom: y + h,
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wtxt.as_ptr(),
+        -1,
+        &mut tr,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    if !old_f.is_null() {
+        SelectObject(canvas.mem_dc, old_f);
+    }
+    pw
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_card_hero(
+    hdc: HDC,
+    client_w: i32,
+    hero_h: i32,
+    dpi: u32,
+    dark: bool,
+    app_icon: HICON,
+    title: &str,
+    subtitle: &str,
+    badges: &[(String, CardBadgeTone)],
+    font_title: HFONT,
+    font_body: HFONT,
+    font_micro: HFONT,
+) {
+    let w = client_w.max(1);
+    let h = hero_h.max(1);
+    let Some(mut canvas) = Canvas::new(hdc, w, h) else {
+        return;
+    };
+    let c = CardColors::for_mode(dark);
+    canvas.fill_solid(c.surface_bg);
+    canvas.fill_rect_alpha(0, h - 1, w, h, c.card_border, 1.0);
+
+    let pad = scale(16, dpi);
+    let icon_sz = scale(32, dpi);
+    if !app_icon.is_null() {
+        let iy = (h - icon_sz) / 2;
+        DrawIconEx(
+            canvas.mem_dc,
+            pad,
+            iy,
+            app_icon,
+            icon_sz,
+            icon_sz,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        );
+    }
+
+    let old_mode = SetBkMode(canvas.mem_dc, TRANSPARENT as i32);
+    let tx_left = pad + icon_sz + scale(12, dpi);
+    let old_f = if !font_title.is_null() {
+        SelectObject(canvas.mem_dc, font_title as _)
+    } else {
+        null_mut()
+    };
+    let wt = wide(title);
+    let mut calc = RECT {
+        left: 0,
+        top: 0,
+        right: (w - tx_left - pad).max(60),
+        bottom: scale(26, dpi),
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wt.as_ptr(),
+        -1,
+        &mut calc,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let title_w = (calc.right - calc.left).min((w - tx_left - pad).max(60));
+    SetTextColor(canvas.mem_dc, c.fg_main);
+    let mut rc_t = RECT {
+        left: tx_left,
+        top: scale(11, dpi),
+        right: tx_left + title_w + 4,
+        bottom: scale(35, dpi),
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wt.as_ptr(),
+        -1,
+        &mut rc_t,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    let mut bx = rc_t.right + scale(10, dpi);
+    let bh = scale(18, dpi);
+    let by = scale(14, dpi);
+    for (btxt, btone) in badges {
+        let avail = w - pad - bx;
+        if avail < scale(42, dpi) {
+            break;
+        }
+        let bw = draw_pill_badge(&mut canvas, dark, &c, bx, by, bh, avail, btxt, *btone, font_micro, dpi);
+        bx += bw + scale(6, dpi);
+    }
+
+    if !font_body.is_null() {
+        SelectObject(canvas.mem_dc, font_body as _);
+    }
+    SetTextColor(canvas.mem_dc, c.fg_muted);
+    let mut rc_sub = RECT {
+        left: tx_left,
+        top: scale(36, dpi),
+        right: w - pad,
+        bottom: h - scale(8, dpi),
+    };
+    DrawTextW(
+        canvas.mem_dc,
+        wide(subtitle).as_ptr(),
+        -1,
+        &mut rc_sub,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    if !old_f.is_null() {
+        SelectObject(canvas.mem_dc, old_f);
+    }
+    SetBkMode(canvas.mem_dc, old_mode);
+    canvas.blit_to(hdc, 0, 0);
+}
+
+pub unsafe fn draw_card_footer(hdc: HDC, client_w: i32, footer_h: i32, dark: bool) {
+    let w = client_w.max(1);
+    let h = footer_h.max(1);
+    let Some(mut canvas) = Canvas::new(hdc, w, h) else {
+        return;
+    };
+    let c = CardColors::for_mode(dark);
+    canvas.fill_solid(c.surface_bg);
+    canvas.fill_rect_alpha(0, 0, w, 1, c.card_border, 1.0);
+    canvas.blit_to(hdc, 0, 0);
+}
+
+pub fn measure_card_canvas_height(sections: &[CardSection], dpi: u32) -> i32 {
+    let outer_pad = scale(12, dpi);
+    let card_gap = scale(10, dpi);
+    let card_pad = scale(12, dpi);
+    let hdr_h = scale(28, dpi);
+    let row_h = scale(24, dpi);
+    let bar_row_h = scale(26, dpi);
+
+    let mut y = outer_pad;
+    for (idx, sec) in sections.iter().enumerate() {
+        if idx > 0 {
+            y += card_gap;
+        }
+        let sh = match sec {
+            CardSection::KpiStrip { .. } => scale(68, dpi),
+            CardSection::BarChart { stacked, bars, kv_rows, .. } => {
+                let mut h = card_pad * 2 + hdr_h;
+                if stacked.is_some() {
+                    h += scale(58, dpi);
+                }
+                if !bars.is_empty() {
+                    h += (bars.len() as i32) * bar_row_h + scale(4, dpi);
+                }
+                if !kv_rows.is_empty() {
+                    h += scale(8, dpi) + (kv_rows.len() as i32) * row_h;
+                }
+                h
+            }
+            CardSection::KeyValue { rows, .. } => {
+                card_pad * 2 + hdr_h + (rows.len() as i32) * row_h
+            }
+            CardSection::KeyTable { rows, .. } => {
+                card_pad * 2 + hdr_h + (rows.len() as i32) * scale(25, dpi)
+            }
+            CardSection::Highlights { items, .. } => {
+                card_pad * 2 + hdr_h + (items.len() as i32) * scale(36, dpi)
+            }
+        };
+        y += sh;
+    }
+    y + outer_pad
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_card_canvas(
+    hdc: HDC,
+    client_w: i32,
+    client_h: i32,
+    scroll_y: i32,
+    dpi: u32,
+    dark: bool,
+    sections: &[CardSection],
+    font_body: HFONT,
+    font_bold: HFONT,
+    font_micro: HFONT,
+    font_kpi: HFONT,
+    font_mono: HFONT,
+) {
+    let w = client_w.max(1);
+    let h = client_h.max(1);
+    let Some(mut canvas) = Canvas::new(hdc, w, h) else {
+        return;
+    };
+    let c = CardColors::for_mode(dark);
+    canvas.fill_solid(c.win_bg);
+
+    let outer_pad = scale(12, dpi);
+    let card_gap = scale(10, dpi);
+    let card_pad = scale(12, dpi);
+    let hdr_h = scale(28, dpi);
+    let row_h = scale(24, dpi);
+    let bar_row_h = scale(26, dpi);
+    let crad = (scale(7, dpi) as f32).max(5.0);
+    let card_x0 = outer_pad;
+    let card_x1 = (w - outer_pad).max(card_x0 + 80);
+
+    let old_mode = SetBkMode(canvas.mem_dc, TRANSPARENT as i32);
+    let old_f = if !font_body.is_null() {
+        SelectObject(canvas.mem_dc, font_body as _)
+    } else {
+        null_mut()
+    };
+
+    let draw_sec_header = |cv: &mut Canvas, icon: CardIconKind, title: &str, top_y: i32| {
+        let icon_r = scale(6, dpi) as f32;
+        draw_vector_icon(
+            cv,
+            icon,
+            (card_x0 + card_pad + scale(7, dpi)) as f32,
+            (top_y + card_pad + scale(9, dpi)) as f32,
+            icon_r,
+            c.accent,
+        );
+        if !font_bold.is_null() {
+            SelectObject(cv.mem_dc, font_bold as _);
+        }
+        SetTextColor(cv.mem_dc, c.fg_main);
+        let mut r_hdr = RECT {
+            left: card_x0 + card_pad + scale(20, dpi),
+            top: top_y + card_pad - scale(1, dpi),
+            right: card_x1 - card_pad,
+            bottom: top_y + card_pad + scale(19, dpi),
+        };
+        DrawTextW(
+            cv.mem_dc,
+            wide(title).as_ptr(),
+            -1,
+            &mut r_hdr,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        let div_y = top_y + card_pad + hdr_h - scale(4, dpi);
+        cv.fill_rect_alpha(card_x0 + card_pad, div_y, card_x1 - card_pad, div_y + 1, c.row_sep, 1.0);
+    };
+
+    let mut cy = outer_pad - scroll_y;
+    for sec in sections {
+        let sec_h = match sec {
+            CardSection::KpiStrip { .. } => scale(68, dpi),
+            CardSection::BarChart { stacked, bars, kv_rows, .. } => {
+                let mut ch = card_pad * 2 + hdr_h;
+                if stacked.is_some() {
+                    ch += scale(58, dpi);
+                }
+                if !bars.is_empty() {
+                    ch += (bars.len() as i32) * bar_row_h + scale(4, dpi);
+                }
+                if !kv_rows.is_empty() {
+                    ch += scale(8, dpi) + (kv_rows.len() as i32) * row_h;
+                }
+                ch
+            }
+            CardSection::KeyValue { rows, .. } => card_pad * 2 + hdr_h + (rows.len() as i32) * row_h,
+            CardSection::KeyTable { rows, .. } => {
+                card_pad * 2 + hdr_h + (rows.len() as i32) * scale(25, dpi)
+            }
+            CardSection::Highlights { items, .. } => {
+                card_pad * 2 + hdr_h + (items.len() as i32) * scale(36, dpi)
+            }
+        };
+
+        if cy + sec_h < -8 || cy > h + 8 {
+            cy += sec_h + card_gap;
+            continue;
+        }
+
+        match sec {
+            CardSection::KpiStrip { tiles } if !tiles.is_empty() => {
+                let n = tiles.len() as i32;
+                let tile_gap = scale(8, dpi);
+                let avail_w = card_x1 - card_x0;
+                let tile_w = ((avail_w - tile_gap * (n - 1)) / n).max(40);
+                for (i, tile) in tiles.iter().enumerate() {
+                    let tx0 = card_x0 + (i as i32) * (tile_w + tile_gap);
+                    let tx1 = if i + 1 == tiles.len() { card_x1 } else { tx0 + tile_w };
+                    canvas.fill_round_rect_aa(tx0 as f32, cy as f32, tx1 as f32, (cy + sec_h) as f32, crad, c.card_bg, 1.0);
+                    canvas.stroke_round_rect_aa(tx0 as f32, cy as f32, tx1 as f32, (cy + sec_h) as f32, crad, 1.0, c.card_border, 1.0);
+                    let tcol = c.tone_color(tile.tone);
+                    canvas.fill_round_rect_aa(
+                        (tx0 + scale(8, dpi)) as f32,
+                        (cy + 1) as f32,
+                        (tx1 - scale(8, dpi)) as f32,
+                        (cy + 4) as f32,
+                        1.5,
+                        tcol,
+                        0.95,
+                    );
+                    draw_vector_icon(
+                        &mut canvas,
+                        tile.icon,
+                        (tx1 - scale(14, dpi)) as f32,
+                        (cy + scale(15, dpi)) as f32,
+                        scale(5, dpi) as f32,
+                        tcol,
+                    );
+
+                    let tpad = scale(10, dpi);
+                    if !font_micro.is_null() {
+                        SelectObject(canvas.mem_dc, font_micro as _);
+                    }
+                    SetTextColor(canvas.mem_dc, c.fg_muted);
+                    let mut rl = RECT {
+                        left: tx0 + tpad,
+                        top: cy + scale(7, dpi),
+                        right: tx1 - scale(22, dpi),
+                        bottom: cy + scale(23, dpi),
+                    };
+                    DrawTextW(canvas.mem_dc, wide(&tile.label).as_ptr(), -1, &mut rl, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                    if !font_kpi.is_null() {
+                        SelectObject(canvas.mem_dc, font_kpi as _);
+                    }
+                    SetTextColor(canvas.mem_dc, c.fg_main);
+                    let mut rv = RECT {
+                        left: tx0 + tpad,
+                        top: cy + scale(23, dpi),
+                        right: tx1 - tpad,
+                        bottom: cy + scale(46, dpi),
+                    };
+                    DrawTextW(canvas.mem_dc, wide(&tile.value).as_ptr(), -1, &mut rv, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                    if !font_micro.is_null() {
+                        SelectObject(canvas.mem_dc, font_micro as _);
+                    }
+                    SetTextColor(canvas.mem_dc, c.fg_muted);
+                    let mut rs = RECT {
+                        left: tx0 + tpad,
+                        top: cy + scale(46, dpi),
+                        right: tx1 - tpad,
+                        bottom: cy + scale(62, dpi),
+                    };
+                    DrawTextW(canvas.mem_dc, wide(&tile.subtext).as_ptr(), -1, &mut rs, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                }
+            }
+            CardSection::BarChart { icon, title, label_col_w, stacked, bars, kv_rows } => {
+                canvas.fill_round_rect_aa(card_x0 as f32, cy as f32, card_x1 as f32, (cy + sec_h) as f32, crad, c.card_bg, 1.0);
+                canvas.stroke_round_rect_aa(card_x0 as f32, cy as f32, card_x1 as f32, (cy + sec_h) as f32, crad, 1.0, c.card_border, 1.0);
+                draw_sec_header(&mut canvas, *icon, title, cy);
+
+                let mut ry = cy + card_pad + hdr_h + scale(2, dpi);
+                let inner_x0 = card_x0 + card_pad;
+                let inner_x1 = card_x1 - card_pad;
+
+                if let Some(st) = stacked {
+                    if !font_micro.is_null() {
+                        SelectObject(canvas.mem_dc, font_micro as _);
+                    }
+                    SetTextColor(canvas.mem_dc, c.fg_sub);
+                    let mut r_st = RECT { left: inner_x0, top: ry, right: (inner_x0 + inner_x1) / 2 + scale(40, dpi), bottom: ry + scale(16, dpi) };
+                    DrawTextW(canvas.mem_dc, wide(&st.title).as_ptr(), -1, &mut r_st, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    SetTextColor(canvas.mem_dc, c.fg_muted);
+                    let mut r_tot = RECT { left: (inner_x0 + inner_x1) / 2 - scale(40, dpi), top: ry, right: inner_x1, bottom: ry + scale(16, dpi) };
+                    DrawTextW(canvas.mem_dc, wide(&st.total_label).as_ptr(), -1, &mut r_tot, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                    let bar_y0 = ry + scale(19, dpi);
+                    let bar_h = scale(12, dpi).max(9);
+                    canvas.fill_round_rect_aa(inner_x0 as f32, bar_y0 as f32, inner_x1 as f32, (bar_y0 + bar_h) as f32, (bar_h as f32) * 0.45, c.track_bg, 1.0);
+
+                    let total_v: f64 = st.segments.iter().map(|s| s.value.max(0.0)).sum::<f64>().max(1e-9);
+                    let track_w = (inner_x1 - inner_x0 - 2) as f32;
+                    let mut sx = (inner_x0 + 1) as f32;
+                    let visible_segs: Vec<&StackedSegment> = st.segments.iter().filter(|s| s.value > 0.0).collect();
+                    for (si, seg) in visible_segs.iter().enumerate() {
+                        let frac = (seg.value / total_v).clamp(0.0, 1.0) as f32;
+                        let seg_w = if si + 1 == visible_segs.len() {
+                            ((inner_x1 - 1) as f32 - sx).max(0.0)
+                        } else {
+                            (track_w * frac - 1.5).max(3.0).min((inner_x1 - 1) as f32 - sx)
+                        };
+                        if seg_w >= 2.0 {
+                            canvas.fill_round_rect_aa(
+                                sx,
+                                (bar_y0 + 1) as f32,
+                                sx + seg_w,
+                                (bar_y0 + bar_h - 1) as f32,
+                                ((bar_h - 2) as f32 * 0.4).min(seg_w * 0.45),
+                                c.tone_color(seg.tone),
+                                0.95,
+                            );
+                        }
+                        sx += seg_w + 1.5;
+                    }
+
+                    // Compact horizontal legend below stacked bar
+                    let leg_y = bar_y0 + bar_h + scale(5, dpi);
+                    let mut lx = inner_x0;
+                    for seg in &st.segments {
+                        let txt = format!("{}: {}", seg.label, seg.value_str);
+                        let wt = wide(&txt);
+                        let mut c_rc = RECT { left: 0, top: 0, right: scale(260, dpi), bottom: scale(16, dpi) };
+                        DrawTextW(canvas.mem_dc, wt.as_ptr(), -1, &mut c_rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                        let need = scale(12, dpi) + (c_rc.right - c_rc.left) + scale(12, dpi);
+                        if lx + need > inner_x1 && lx > inner_x0 {
+                            break;
+                        }
+                        canvas.fill_circle_aa((lx + scale(4, dpi)) as f32, (leg_y + scale(8, dpi)) as f32, scale(3, dpi).max(3) as f32, c.tone_color(seg.tone), 1.0);
+                        SetTextColor(canvas.mem_dc, c.fg_sub);
+                        let mut r_leg = RECT { left: lx + scale(10, dpi), top: leg_y, right: (lx + need).min(inner_x1), bottom: leg_y + scale(16, dpi) };
+                        DrawTextW(canvas.mem_dc, wt.as_ptr(), -1, &mut r_leg, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        lx += need;
+                    }
+                    ry += scale(58, dpi);
+                }
+
+                let lcol_w = scale(*label_col_w, dpi).min((inner_x1 - inner_x0) / 3);
+                let val_col_w = scale(128, dpi);
+                let track_x0 = inner_x0 + lcol_w + scale(10, dpi);
+                let track_x1 = (inner_x1 - val_col_w - scale(10, dpi)).max(track_x0 + scale(60, dpi));
+
+                for (bi, bar) in bars.iter().enumerate() {
+                    if bi > 0 {
+                        canvas.fill_rect_alpha(inner_x0, ry - 1, inner_x1, ry, c.row_sep, 0.7);
+                    }
+                    if !font_body.is_null() {
+                        SelectObject(canvas.mem_dc, font_body as _);
+                    }
+                    SetTextColor(canvas.mem_dc, if bar.dimmed { c.fg_muted } else { c.fg_sub });
+                    let mut rl = RECT { left: inner_x0, top: ry, right: inner_x0 + lcol_w, bottom: ry + bar_row_h };
+                    DrawTextW(canvas.mem_dc, wide(&bar.label).as_ptr(), -1, &mut rl, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                    let bar_h = scale(9, dpi).max(7);
+                    let by0 = ry + (bar_row_h - bar_h) / 2;
+                    canvas.fill_round_rect_aa(track_x0 as f32, by0 as f32, track_x1 as f32, (by0 + bar_h) as f32, (bar_h as f32) * 0.5, c.track_bg, 1.0);
+                    let r_clamped = bar.ratio.clamp(0.0, 1.0) as f32;
+                    if r_clamped > 0.001 {
+                        let span = ((track_x1 - track_x0 - 2) as f32 * r_clamped).max((bar_h - 2) as f32);
+                        canvas.fill_round_rect_aa(
+                            (track_x0 + 1) as f32,
+                            (by0 + 1) as f32,
+                            ((track_x0 + 1) as f32 + span).min((track_x1 - 1) as f32),
+                            (by0 + bar_h - 1) as f32,
+                            ((bar_h - 2) as f32) * 0.5,
+                            c.tone_color(bar.tone),
+                            if bar.dimmed { 0.55 } else { 0.95 },
+                        );
+                    }
+
+                    let mut val_right = inner_x1;
+                    if let Some(btxt) = &bar.badge {
+                        let bw = draw_pill_badge(&mut canvas, dark, &c, inner_x1 - scale(58, dpi), ry + scale(4, dpi), scale(17, dpi), scale(58, dpi), btxt, bar.tone, font_micro, dpi);
+                        val_right = inner_x1 - bw - scale(6, dpi);
+                    }
+                    if !font_bold.is_null() {
+                        SelectObject(canvas.mem_dc, font_bold as _);
+                    }
+                    SetTextColor(canvas.mem_dc, if bar.dimmed { c.fg_muted } else { c.fg_main });
+                    let mut rv = RECT { left: track_x1 + scale(6, dpi), top: ry, right: val_right, bottom: ry + bar_row_h };
+                    DrawTextW(canvas.mem_dc, wide(&bar.value_text).as_ptr(), -1, &mut rv, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                    ry += bar_row_h;
+                }
+
+                if !kv_rows.is_empty() {
+                    ry += scale(6, dpi);
+                    for (ki, (k, v, btone)) in kv_rows.iter().enumerate() {
+                        if ki > 0 || !bars.is_empty() {
+                            canvas.fill_rect_alpha(inner_x0, ry, inner_x1, ry + 1, c.row_sep, 0.85);
+                        }
+                        if !font_body.is_null() {
+                            SelectObject(canvas.mem_dc, font_body as _);
+                        }
+                        SetTextColor(canvas.mem_dc, c.fg_muted);
+                        let mut rk = RECT { left: inner_x0, top: ry, right: inner_x0 + lcol_w, bottom: ry + row_h };
+                        DrawTextW(canvas.mem_dc, wide(k).as_ptr(), -1, &mut rk, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        let vx = inner_x0 + lcol_w + scale(12, dpi);
+                        if let Some(bt) = btone {
+                            draw_pill_badge(&mut canvas, dark, &c, vx, ry + scale(3, dpi), row_h - scale(6, dpi), inner_x1 - vx, v, *bt, font_micro, dpi);
+                        } else {
+                            SetTextColor(canvas.mem_dc, c.fg_main);
+                            let mut rv = RECT { left: vx, top: ry, right: inner_x1, bottom: ry + row_h };
+                            let fmt = if v.contains('\\') || v.contains("://") { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS };
+                            DrawTextW(canvas.mem_dc, wide(v).as_ptr(), -1, &mut rv, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | fmt);
+                        }
+                        ry += row_h;
+                    }
+                }
+            }
+            CardSection::KeyValue { icon, title, label_col_w, rows } => {
+                canvas.fill_round_rect_aa(card_x0 as f32, cy as f32, card_x1 as f32, (cy + sec_h) as f32, crad, c.card_bg, 1.0);
+                canvas.stroke_round_rect_aa(card_x0 as f32, cy as f32, card_x1 as f32, (cy + sec_h) as f32, crad, 1.0, c.card_border, 1.0);
+                draw_sec_header(&mut canvas, *icon, title, cy);
+
+                let inner_x0 = card_x0 + card_pad;
+                let inner_x1 = card_x1 - card_pad;
+                let lcol_w = scale(*label_col_w, dpi).min((inner_x1 - inner_x0) / 2);
+                let mut ry = cy + card_pad + hdr_h;
+
+                for (ri, (k, v, btone)) in rows.iter().enumerate() {
+                    if ri > 0 {
+                        canvas.fill_rect_alpha(inner_x0, ry, inner_x1, ry + 1, c.row_sep, 0.85);
+                    }
+                    if !font_body.is_null() {
+                        SelectObject(canvas.mem_dc, font_body as _);
+                    }
+                    SetTextColor(canvas.mem_dc, c.fg_muted);
+                    let mut rk = RECT { left: inner_x0, top: ry, right: inner_x0 + lcol_w, bottom: ry + row_h };
+                    DrawTextW(canvas.mem_dc, wide(k).as_ptr(), -1, &mut rk, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    let vx = inner_x0 + lcol_w + scale(12, dpi);
+                    if let Some(bt) = btone {
+                        draw_pill_badge(&mut canvas, dark, &c, vx, ry + scale(3, dpi), row_h - scale(6, dpi), inner_x1 - vx, v, *bt, font_micro, dpi);
+                    } else {
+                        SetTextColor(canvas.mem_dc, c.fg_main);
+                        let mut rv = RECT { left: vx, top: ry, right: inner_x1, bottom: ry + row_h };
+                        let fmt = if v.contains('\\') || v.contains("://") { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS };
+                        DrawTextW(canvas.mem_dc, wide(v).as_ptr(), -1, &mut rv, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | fmt);
+                    }
+                    ry += row_h;
+                }
+            }
+            CardSection::KeyTable { icon, title, key_col_w, rows } => {
+                canvas.fill_round_rect_aa(card_x0 as f32, cy as f32, card_x1 as f32, (cy + sec_h) as f32, crad, c.card_bg, 1.0);
+                canvas.stroke_round_rect_aa(card_x0 as f32, cy as f32, card_x1 as f32, (cy + sec_h) as f32, crad, 1.0, c.card_border, 1.0);
+                draw_sec_header(&mut canvas, *icon, title, cy);
+
+                let inner_x0 = card_x0 + card_pad;
+                let inner_x1 = card_x1 - card_pad;
+                let kcol_w = scale(*key_col_w, dpi).min((inner_x1 - inner_x0) / 2);
+                let kh = scale(25, dpi);
+                let cap_h = scale(19, dpi);
+                let mut ry = cy + card_pad + hdr_h;
+
+                for (ri, (keys_str, desc)) in rows.iter().enumerate() {
+                    if ri > 0 {
+                        canvas.fill_rect_alpha(inner_x0, ry, inner_x1, ry + 1, c.row_sep, 0.75);
+                    }
+                    let mut kx = inner_x0;
+                    let key_max_x = inner_x0 + kcol_w;
+                    let parts: Vec<&str> = keys_str.split(" / ").collect();
+                    for (pi, part) in parts.iter().enumerate() {
+                        let ptrim = part.trim();
+                        if ptrim.is_empty() || kx + scale(20, dpi) > key_max_x {
+                            continue;
+                        }
+                        if pi > 0 {
+                            if !font_micro.is_null() {
+                                SelectObject(canvas.mem_dc, font_micro as _);
+                            }
+                            SetTextColor(canvas.mem_dc, c.fg_muted);
+                            let mut rsl = RECT { left: kx + 1, top: ry, right: kx + scale(9, dpi), bottom: ry + kh };
+                            DrawTextW(canvas.mem_dc, wide("/").as_ptr(), -1, &mut rsl, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                            kx += scale(10, dpi);
+                        }
+                        if !font_mono.is_null() {
+                            SelectObject(canvas.mem_dc, font_mono as _);
+                        }
+                        let wp = wide(ptrim);
+                        let mut cr = RECT { left: 0, top: 0, right: (key_max_x - kx).max(24), bottom: cap_h };
+                        DrawTextW(canvas.mem_dc, wp.as_ptr(), -1, &mut cr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                        let pw = ((cr.right - cr.left) + scale(12, dpi)).min(key_max_x - kx).max(scale(22, dpi));
+                        let cap_y = ry + (kh - cap_h) / 2;
+                        canvas.fill_round_rect_aa(kx as f32, cap_y as f32, (kx + pw) as f32, (cap_y + cap_h) as f32, 4.0, c.keycap_bg, 1.0);
+                        canvas.stroke_round_rect_aa(kx as f32, cap_y as f32, (kx + pw) as f32, (cap_y + cap_h) as f32, 4.0, 1.0, c.keycap_border, 1.0);
+                        SetTextColor(canvas.mem_dc, c.keycap_fg);
+                        let mut rc_cap = RECT { left: kx + 3, top: cap_y, right: kx + pw - 3, bottom: cap_y + cap_h };
+                        DrawTextW(canvas.mem_dc, wp.as_ptr(), -1, &mut rc_cap, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        kx += pw + scale(2, dpi);
+                    }
+
+                    if !font_body.is_null() {
+                        SelectObject(canvas.mem_dc, font_body as _);
+                    }
+                    SetTextColor(canvas.mem_dc, c.fg_main);
+                    let mut rd = RECT { left: inner_x0 + kcol_w + scale(14, dpi), top: ry, right: inner_x1, bottom: ry + kh };
+                    DrawTextW(canvas.mem_dc, wide(desc).as_ptr(), -1, &mut rd, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    ry += kh;
+                }
+            }
+            CardSection::Highlights { icon, title, items } => {
+                canvas.fill_round_rect_aa(card_x0 as f32, cy as f32, card_x1 as f32, (cy + sec_h) as f32, crad, c.card_bg, 1.0);
+                canvas.stroke_round_rect_aa(card_x0 as f32, cy as f32, card_x1 as f32, (cy + sec_h) as f32, crad, 1.0, c.card_border, 1.0);
+                draw_sec_header(&mut canvas, *icon, title, cy);
+
+                let inner_x0 = card_x0 + card_pad;
+                let inner_x1 = card_x1 - card_pad;
+                let ih = scale(36, dpi);
+                let mut ry = cy + card_pad + hdr_h;
+
+                for (ii, (lead, desc)) in items.iter().enumerate() {
+                    if ii > 0 {
+                        canvas.fill_rect_alpha(inner_x0, ry, inner_x1, ry + 1, c.row_sep, 0.75);
+                    }
+                    canvas.fill_circle_aa(
+                        (inner_x0 + scale(5, dpi)) as f32,
+                        (ry + scale(11, dpi)) as f32,
+                        scale(3, dpi).max(3) as f32,
+                        c.accent,
+                        1.0,
+                    );
+                    if !font_bold.is_null() {
+                        SelectObject(canvas.mem_dc, font_bold as _);
+                    }
+                    SetTextColor(canvas.mem_dc, c.fg_main);
+                    let mut rl = RECT { left: inner_x0 + scale(14, dpi), top: ry + scale(2, dpi), right: inner_x1, bottom: ry + scale(18, dpi) };
+                    DrawTextW(canvas.mem_dc, wide(lead).as_ptr(), -1, &mut rl, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+                    if !font_body.is_null() {
+                        SelectObject(canvas.mem_dc, font_body as _);
+                    }
+                    SetTextColor(canvas.mem_dc, c.fg_muted);
+                    let mut rd = RECT { left: inner_x0 + scale(14, dpi), top: ry + scale(17, dpi), right: inner_x1, bottom: ry + ih - scale(2, dpi) };
+                    DrawTextW(canvas.mem_dc, wide(desc).as_ptr(), -1, &mut rd, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    ry += ih;
+                }
+            }
+            _ => {}
+        }
+
+        cy += sec_h + card_gap;
+    }
 
     if !old_f.is_null() {
         SelectObject(canvas.mem_dc, old_f);

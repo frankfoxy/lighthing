@@ -215,9 +215,9 @@ pub fn apply_listview_theme(hwnd_list: HWND, dark: bool, pal: &ThemePalette) {
     }
 }
 
-fn create_font_with_weight(dpi: u32, weight: i32) -> HFONT {
-    // Standard Windows 9 pt Segoe UI = -12 px @ 96 DPI (matches Everything at 100% scale).
-    let height = -((12 * dpi as i32 + 48) / 96);
+fn create_font_with_weight(dpi: u32, px: i32, weight: i32) -> HFONT {
+    let clamped = px.clamp(9, 16);
+    let height = -((clamped * dpi as i32 + 48) / 96);
     let face = wide("Segoe UI");
     unsafe {
         CreateFontW(
@@ -239,12 +239,20 @@ fn create_font_with_weight(dpi: u32, weight: i32) -> HFONT {
     }
 }
 
+pub fn create_ui_font_sized(dpi: u32, px: i32) -> HFONT {
+    create_font_with_weight(dpi, px, FW_NORMAL as i32)
+}
+
+pub fn create_ui_font_bold_sized(dpi: u32, px: i32) -> HFONT {
+    create_font_with_weight(dpi, px, FW_BOLD as i32)
+}
+
 pub fn create_ui_font(dpi: u32) -> HFONT {
-    create_font_with_weight(dpi, FW_NORMAL as i32)
+    create_ui_font_sized(dpi, 11)
 }
 
 pub fn create_ui_font_bold(dpi: u32) -> HFONT {
-    create_font_with_weight(dpi, FW_BOLD as i32)
+    create_ui_font_bold_sized(dpi, 11)
 }
 
 fn create_font_custom(dpi: u32, pt_px: i32, weight: i32, face_name: &str) -> HFONT {
@@ -279,11 +287,11 @@ pub fn create_pinyin_font(dpi: u32) -> HFONT {
 }
 
 pub fn create_dialog_title_font(dpi: u32) -> HFONT {
-    create_font_custom(dpi, 15, FW_BOLD as i32, "Segoe UI")
+    create_font_custom(dpi, 14, FW_BOLD as i32, "Segoe UI")
 }
 
 pub fn create_mono_font(dpi: u32) -> HFONT {
-    create_font_custom(dpi, 12, FW_NORMAL as i32, "Consolas")
+    create_font_custom(dpi, 11, FW_NORMAL as i32, "Consolas")
 }
 
 pub fn set_header_sort_arrow(hwnd_list: HWND, active_col: i32, ascending: bool, num_cols: i32) {

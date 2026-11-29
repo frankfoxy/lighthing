@@ -156,6 +156,9 @@ pub struct AppConfig {
     pub preview_shell_handler: bool,
     pub preview_max_text_kb: usize,
     pub preview_auto_fit_path: bool,
+    pub ui_font_size: i32,
+    pub window_width: i32,
+    pub window_height: i32,
     pub auto_refresh: bool,
     pub watched_drives: String,
     pub custom_folders: Vec<String>,
@@ -487,6 +490,9 @@ impl Default for AppConfig {
             preview_shell_handler: true,
             preview_max_text_kb: 128,
             preview_auto_fit_path: true,
+            ui_font_size: 11,
+            window_width: 1050,
+            window_height: 640,
             auto_refresh: true,
             watched_drives: String::from("auto"),
             custom_folders: Vec::new(),
@@ -799,6 +805,21 @@ impl AppConfig {
                     self.preview_auto_fit_path = b;
                 }
             }
+            "font_size" => {
+                if let Ok(n) = val.parse::<i32>() {
+                    self.ui_font_size = n.clamp(9, 16);
+                }
+            }
+            "window_width" => {
+                if let Ok(n) = val.parse::<i32>() {
+                    self.window_width = n.clamp(640, 3840);
+                }
+            }
+            "window_height" => {
+                if let Ok(n) = val.parse::<i32>() {
+                    self.window_height = n.clamp(400, 2160);
+                }
+            }
             "auto_refresh" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.auto_refresh = b;
@@ -1080,6 +1101,9 @@ preview_panel_width = {}
 preview_shell_handler = {}
 preview_max_text_kb = {}
 preview_auto_fit_path = {}
+font_size = {}
+window_width = {}
+window_height = {}
 auto_refresh = {}
 ; auto (all fixed local NTFS/non-removable drives) or comma-separated letters e.g. C,D,E
 watched_drives = {}
@@ -1165,6 +1189,9 @@ include_only_files = {}
             self.preview_shell_handler,
             self.preview_max_text_kb.clamp(16, 1024),
             self.preview_auto_fit_path,
+            self.ui_font_size.clamp(9, 16),
+            self.window_width.clamp(640, 3840),
+            self.window_height.clamp(400, 2160),
             self.auto_refresh,
             self.watched_drives,
             self.global_hotkey,
@@ -1227,6 +1254,147 @@ include_only_files = {}
             let _ = fs::remove_file(path);
         }
         fs::rename(&tmp, path)
+    }
+
+    pub fn decode_everything_hotkey(code: u32) -> Option<String> {
+        let vk = (code & 0xFF) as u16;
+        if vk == 0 {
+            return None;
+        }
+        let mods = (code >> 8) & 0xFF;
+        Some(
+            KeyChord {
+                ctrl: (mods & 0x01) != 0,
+                alt: (mods & 0x02) != 0,
+                shift: (mods & 0x04) != 0,
+                win: (mods & 0x08) != 0,
+                vk,
+            }
+            .format(),
+        )
+    }
+
+    pub fn looks_like_everything_ini(text: &str) -> bool {
+        let clean = text.trim_start_matches('\u{FEFF}');
+        clean.lines().any(|raw| {
+            let t = raw.trim();
+            t.eq_ignore_ascii_case("[Everything]")
+                || t.starts_with("toggle_window_key=")
+                || t.starts_with("show_window_key=")
+                || t.starts_with("exclude_hidden_files_and_folders=")
+        })
+    }
+
+    pub fn import_everything_ini(&mut self, text: &str) -> usize {
+        let mut applied = 0usize;
+        for raw_line in text.trim_start_matches('\u{FEFF}').lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with(';') || line.starts_with('[') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "toggle_window_key" => {
+                    if let Ok(code) = val.parse::<u32>() {
+                        self.global_hotkey = Self::decode_everything_hotkey(code)
+                            .unwrap_or_else(|| String::from("none"));
+                        applied += 1;
+                    }
+                }
+                "show_window_key" => {
+                    if let Ok(code) = val.parse::<u32>() {
+                        self.global_hotkey_show = Self::decode_everything_hotkey(code)
+                            .unwrap_or_else(|| String::from("none"));
+                        applied += 1;
+                    }
+                }
+                "new_window_key" => {
+                    if let Ok(code) = val.parse::<u32>() {
+                        self.global_hotkey_new = Self::decode_everything_hotkey(code)
+                            .unwrap_or_else(|| String::from("none"));
+                        applied += 1;
+                    }
+                }
+                "match_case" => {
+                    if let Some(b) = parse_ini_bool(val) {
+                        self.match_case = b;
+                        applied += 1;
+                    }
+                }
+                "match_path" => {
+                    if let Some(b) = parse_ini_bool(val) {
+                        self.match_path = b;
+                        applied += 1;
+                    }
+                }
+                "match_whole_word" => {
+                    if let Some(b) = parse_ini_bool(val) {
+                        self.whole_word = b;
+                        applied += 1;
+                    }
+                }
+                "match_regex" => {
+                    if let Some(b) = parse_ini_bool(val) {
+                        self.regex = b;
+                        applied += 1;
+                    }
+                }
+                "hide_on_close" => {
+                    if let Some(b) = parse_ini_bool(val) {
+                        self.close_window_on_execute = b;
+                        applied += 1;
+                    }
+                }
+                "exclude_list_enabled" => {
+                    if let Some(b) = parse_ini_bool(val) {
+                        self.exclude.enable_exclude = b;
+                        applied += 1;
+                    }
+                }
+                "exclude_hidden_files_and_folders" => {
+                    if let Some(b) = parse_ini_bool(val) {
+                        self.exclude.exclude_hidden_and_system = b;
+                        applied += 1;
+                    }
+                }
+                "exclude_files" => {
+                    if !val.is_empty() {
+                        self.exclude.exclude_files = val.to_string();
+                        applied += 1;
+                    }
+                }
+                "exclude_folders" => {
+                    let folders: Vec<String> = val
+                        .split([';', '|'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !folders.is_empty() {
+                        self.exclude.exclude_folders = folders;
+                        applied += 1;
+                    }
+                }
+                "window_wide" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        self.window_width = n.clamp(640, 3840);
+                        applied += 1;
+                    }
+                }
+                "window_high" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        self.window_height = n.clamp(400, 2160);
+                        applied += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        applied
     }
 }
 
@@ -1328,6 +1496,9 @@ mod tests {
             preview_shell_handler: false,
             preview_max_text_kb: 256,
             preview_auto_fit_path: false,
+            ui_font_size: 12,
+            window_width: 1120,
+            window_height: 700,
             auto_refresh: false,
             watched_drives: "C,D".into(),
             custom_folders: vec![r"E:\Work".into(), r"F:\Media".into()],
@@ -1403,5 +1574,28 @@ mod tests {
         let win_grave = KeyChord::parse("Win+`").unwrap();
         assert!(win_grave.matches_full(false, false, false, true, 0xC0));
         assert_eq!(win_grave.format(), "Win+`");
+    }
+
+    #[test]
+    fn everything_ini_import_and_hotkey_decoding() {
+        assert_eq!(AppConfig::decode_everything_hotkey(2240).as_deref(), Some("Win+`"));
+        assert_eq!(AppConfig::decode_everything_hotkey(1350).as_deref(), Some("Ctrl+Shift+F"));
+        assert_eq!(AppConfig::decode_everything_hotkey(2118).as_deref(), Some("Win+F"));
+        assert_eq!(AppConfig::decode_everything_hotkey(0), None);
+
+        let sample = "[Everything]\ntoggle_window_key=2240\nshow_window_key=1350\nnew_window_key=0\nmatch_case=1\nexclude_hidden_files_and_folders=1\nexclude_files=*.tmp;*.bak\nexclude_folders=C:\\Temp;D:\\Cache\nwindow_wide=1040\nwindow_high=630\n";
+        assert!(AppConfig::looks_like_everything_ini(sample));
+        let mut cfg = AppConfig::default();
+        let count = cfg.import_everything_ini(sample);
+        assert!(count >= 8);
+        assert_eq!(cfg.global_hotkey, "Win+`");
+        assert_eq!(cfg.global_hotkey_show, "Ctrl+Shift+F");
+        assert_eq!(cfg.global_hotkey_new, "none");
+        assert!(cfg.match_case);
+        assert!(cfg.exclude.exclude_hidden_and_system);
+        assert_eq!(cfg.exclude.exclude_files, "*.tmp;*.bak");
+        assert_eq!(cfg.exclude.exclude_folders, vec![r"C:\Temp", r"D:\Cache"]);
+        assert_eq!(cfg.window_width, 1040);
+        assert_eq!(cfg.window_height, 630);
     }
 }

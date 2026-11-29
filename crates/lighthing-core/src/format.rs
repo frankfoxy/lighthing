@@ -12,8 +12,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
-    PAGE_READONLY,
+    CreateFileMappingW, GetProcessHeap, HeapCompact, MapViewOfFile, UnmapViewOfFile,
+    FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
@@ -864,6 +864,17 @@ impl ProcessMem {
 
     pub fn working_set_mib(&self) -> f64 {
         self.working_set_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+/// Coalesces free blocks in the default Windows NT process heap and returns
+/// decommittable pages back to the OS.
+pub fn trim_process_heap() {
+    unsafe {
+        let h = GetProcessHeap();
+        if !h.is_null() {
+            let _ = HeapCompact(h, 0);
+        }
     }
 }
 

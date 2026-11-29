@@ -1,3 +1,5 @@
+use std::fs;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
@@ -8,6 +10,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Controls::{
     LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_PARAM, LVIF_STATE, LVIF_TEXT,
     LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
@@ -21,17 +27,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW,
+    GetWindowLongPtrW, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CREATESTRUCTW, DLGC_WANTALLKEYS, EN_CHANGE, EN_SETFOCUS,
     ES_AUTOHSCROLL, ES_CENTER, ES_NUMBER, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW,
     LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
-    SW_HIDE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
-    WM_GETDLGCODE, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_HIDE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY,
+    WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::config::{
@@ -45,7 +52,7 @@ use crate::dialogs::{
 use crate::i18n::I18n;
 use crate::theme::{
     apply_combobox_theme, apply_control_theme, apply_listview_theme, apply_window_dark_mode,
-    create_ui_font, create_ui_font_bold, scale, wide, ThemePalette,
+    create_ui_font, create_ui_font_bold, load_app_icon, scale, wide, ThemePalette,
 };
 
 const BST_UNCHECKED: WPARAM = 0;
@@ -76,6 +83,8 @@ const ID_BTN_DEFAULTS: usize = 1002;
 const ID_BTN_OK: usize = 1003;
 const ID_BTN_CANCEL: usize = 1004;
 const ID_BTN_APPLY: usize = 1005;
+const ID_BTN_IMPORT: usize = 1006;
+const ID_BTN_EXPORT: usize = 1007;
 
 // General tab
 const ID_GEN_LANG: usize = 1101;
@@ -83,6 +92,7 @@ const ID_GEN_THEME: usize = 1102;
 const ID_GEN_HL: usize = 1103;
 const ID_GEN_SB: usize = 1104;
 const ID_GEN_SCROLL: usize = 1105;
+const ID_GEN_FONT_SIZE: usize = 1112;
 const ID_GEN_STARTUP: usize = 1106;
 const ID_GEN_IME: usize = 1107;
 const ID_GEN_CLOSE_EXEC: usize = 1108;
@@ -194,6 +204,7 @@ struct OptionsState {
     hwnd_hl: HWND,
     hwnd_sb: HWND,
     hwnd_scroll: HWND,
+    hwnd_font_size: HWND,
     hwnd_startup: HWND,
     hwnd_ime: HWND,
     hwnd_close_exec: HWND,
@@ -361,6 +372,8 @@ unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
         EnterScrollAlign::Bottom => 2,
     };
     SendMessageW(st.hwnd_scroll, CB_SETCURSEL, sc_idx, 0);
+    let fs_idx = (st.cfg.ui_font_size - 10).clamp(0, 4) as usize;
+    SendMessageW(st.hwnd_font_size, CB_SETCURSEL, fs_idx, 0);
 
     let set_chk = |h: HWND, b: bool| {
         SendMessageW(h, BM_SETCHECK, if b { BST_CHECKED } else { BST_UNCHECKED }, 0);
@@ -423,6 +436,10 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         2 => EnterScrollAlign::Bottom,
         _ => EnterScrollAlign::Center,
     };
+    let fs_sel = SendMessageW(st.hwnd_font_size, CB_GETCURSEL, 0, 0);
+    if (0..=4).contains(&fs_sel) {
+        st.cfg.ui_font_size = 10 + fs_sel as i32;
+    }
 
     let get_chk = |h: HWND| SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
     st.run_at_startup = get_chk(st.hwnd_startup);
@@ -760,19 +777,23 @@ unsafe extern "system" fn options_wnd_proc(
 
         let mut ctrls: [Vec<HWND>; 4] = Default::default();
         let top_y = pad + scale(30, dpi);
-        let lbl_w = scale(170, dpi);
+        let lbl_w = scale(180, dpi);
         let ctrl_x = px + lbl_w + scale(8, dpi);
         let ctrl_w = (pw - lbl_w - scale(8, dpi)).max(scale(180, dpi));
 
         // --- Page 0: General ---
         let mut gy = top_y;
-        let row_h = scale(30, dpi);
+        let row_h = scale(28, dpi);
         make_lbl(px, gy + scale(3, dpi), lbl_w, scale(20, dpi), "Language:", 0, &mut ctrls);
         st.hwnd_lang = make_combo(ID_GEN_LANG, ctrl_x, gy, scale(220, dpi), &["System Default (Auto)", "English (en-US)", "简体中文 (zh-CN)"], 0, &mut ctrls);
         gy += row_h;
 
         make_lbl(px, gy + scale(3, dpi), lbl_w, scale(20, dpi), "Theme:", 0, &mut ctrls);
         st.hwnd_theme = make_combo(ID_GEN_THEME, ctrl_x, gy, scale(220, dpi), &["Follow System", "Dark", "Light"], 0, &mut ctrls);
+        gy += row_h;
+
+        make_lbl(px, gy + scale(3, dpi), lbl_w, scale(20, dpi), "UI Font Size:", 0, &mut ctrls);
+        st.hwnd_font_size = make_combo(ID_GEN_FONT_SIZE, ctrl_x, gy, scale(220, dpi), &["10 px (Extra Compact)", "11 px (Compact / Everything)", "12 px (Standard)", "13 px (Medium)", "14 px (Large)"], 0, &mut ctrls);
         gy += row_h;
 
         make_lbl(px, gy + scale(3, dpi), lbl_w, scale(20, dpi), "Match Highlight Style:", 0, &mut ctrls);
@@ -785,18 +806,18 @@ unsafe extern "system" fn options_wnd_proc(
 
         make_lbl(px, gy + scale(3, dpi), lbl_w, scale(20, dpi), "Enter Select Scroll:", 0, &mut ctrls);
         st.hwnd_scroll = make_combo(ID_GEN_SCROLL, ctrl_x, gy, scale(220, dpi), &["Top", "Center (Default)", "Bottom"], 0, &mut ctrls);
-        gy += row_h + scale(6, dpi);
+        gy += row_h + scale(4, dpi);
 
         st.hwnd_startup = make_chk(ID_GEN_STARTUP, px, gy, pw, "Start Lighthing on Windows startup (minimized to tray)", 0, &mut ctrls);
-        gy += scale(26, dpi);
+        gy += scale(24, dpi);
         st.hwnd_ime = make_chk(ID_GEN_IME, px, gy, pw, "Disable IME by default in search box", 0, &mut ctrls);
-        gy += scale(26, dpi);
+        gy += scale(24, dpi);
         st.hwnd_close_exec = make_chk(ID_GEN_CLOSE_EXEC, px, gy, pw, "Hide window after opening an item", 0, &mut ctrls);
-        gy += scale(26, dpi);
+        gy += scale(24, dpi);
         st.hwnd_enter_top = make_chk(ID_GEN_ENTER_TOP, px, gy, pw, "Enter jumps to highest Run Count match when unselected", 0, &mut ctrls);
-        gy += scale(26, dpi);
+        gy += scale(24, dpi);
         st.hwnd_quote_path = make_chk(ID_GEN_QUOTE_PATH, px, gy, pw, "Wrap copied paths in double quotes", 0, &mut ctrls);
-        gy += scale(26, dpi);
+        gy += scale(24, dpi);
         st.hwnd_folders_first = make_chk(ID_GEN_FOLDERS_FIRST, px, gy, pw, "Always sort folders before files", 0, &mut ctrls);
 
         // --- Page 1: Keyboard (Everything-style) ---
@@ -925,7 +946,7 @@ unsafe extern "system" fn options_wnd_proc(
         // --- Page 3: Indexes & Exclude ---
         let mut iy = top_y;
         make_lbl(px, iy + scale(3, dpi), lbl_w, scale(20, dpi), "Storage Mode:", 3, &mut ctrls);
-        st.hwnd_idx_mode = make_combo(ID_IDX_MODE, ctrl_x, iy, scale(220, dpi), &["Hybrid (RAM + mmap, ~30 MiB)", "In-RAM (All names in RAM)"], 3, &mut ctrls);
+        st.hwnd_idx_mode = make_combo(ID_IDX_MODE, ctrl_x, iy, scale(220, dpi), &["Hybrid (Low RAM, Disk-Backed)", "In-RAM (Full Memory Cache)"], 3, &mut ctrls);
         iy += row_h + scale(2, dpi);
 
         st.hwnd_idx_live = make_chk(ID_IDX_LIVE, px, iy, pw, "Enable live NTFS / USN auto-refresh", 3, &mut ctrls);
@@ -951,9 +972,12 @@ unsafe extern "system" fn options_wnd_proc(
 
         // --- Bottom Bar ---
         let by = ch - pad - scale(28, dpi);
-        let bw = scale(84, dpi);
+        let bw = scale(80, dpi);
         let bh = scale(28, dpi);
-        make_btn(ID_BTN_DEFAULTS, pad, by, scale(120, dpi), bh, "Restore Defaults", None, false, &mut st.page_ctrls);
+        let ibw = scale(84, dpi);
+        make_btn(ID_BTN_IMPORT, pad, by, ibw, bh, "Import...", None, false, &mut st.page_ctrls);
+        make_btn(ID_BTN_EXPORT, pad + ibw + scale(6, dpi), by, ibw, bh, "Export...", None, false, &mut st.page_ctrls);
+        make_btn(ID_BTN_DEFAULTS, pad + (ibw + scale(6, dpi)) * 2, by, scale(96, dpi), bh, "Defaults", None, false, &mut st.page_ctrls);
         st.hwnd_apply = make_btn(ID_BTN_APPLY, cw - pad - bw, by, bw, bh, "Apply", None, false, &mut st.page_ctrls);
         EnableWindow(st.hwnd_apply, 0);
         make_btn(ID_BTN_CANCEL, cw - pad - bw * 2 - scale(8, dpi), by, bw, bh, "Cancel", None, false, &mut st.page_ctrls);
@@ -1089,6 +1113,71 @@ unsafe extern "system" fn options_wnd_proc(
                         }
                     }
                 }
+                ID_BTN_IMPORT => {
+                    if let Some(p) = pick_settings_import_file(hwnd) {
+                        match fs::read_to_string(&p) {
+                            Ok(text) => {
+                                let msg = if AppConfig::looks_like_everything_ini(&text) {
+                                    let n = st.cfg.import_everything_ini(&text);
+                                    format!(
+                                        "Imported {n} compatible settings from Everything.ini:\n{}\n\nClick Apply or OK to keep.",
+                                        p.display()
+                                    )
+                                } else {
+                                    st.cfg = AppConfig::load_from(&p);
+                                    format!(
+                                        "Imported Lighthing settings from:\n{}\n\nClick Apply or OK to keep.",
+                                        p.display()
+                                    )
+                                };
+                                st.syncing_ui = true;
+                                sync_all_controls_from_cfg(st);
+                                st.syncing_ui = false;
+                                mark_dirty(st);
+                                MessageBoxW(
+                                    hwnd,
+                                    wide(&msg).as_ptr(),
+                                    wide("Import Settings — Lighthing").as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            Err(e) => {
+                                let msg = format!("Failed to read {}:\n{e}", p.display());
+                                MessageBoxW(
+                                    hwnd,
+                                    wide(&msg).as_ptr(),
+                                    wide("Import Settings — Lighthing").as_ptr(),
+                                    MB_OK | MB_ICONERROR,
+                                );
+                            }
+                        }
+                    }
+                }
+                ID_BTN_EXPORT => {
+                    read_controls_into_cfg(st);
+                    if let Some(p) = pick_settings_export_file(hwnd) {
+                        match st.cfg.save_to(&p) {
+                            Ok(()) => {
+                                let msg = format!("Exported Lighthing settings to:\n{}", p.display());
+                                MessageBoxW(
+                                    hwnd,
+                                    wide(&msg).as_ptr(),
+                                    wide("Export Settings — Lighthing").as_ptr(),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            Err(e) => {
+                                let msg = format!("Failed to export {}:\n{e}", p.display());
+                                MessageBoxW(
+                                    hwnd,
+                                    wide(&msg).as_ptr(),
+                                    wide("Export Settings — Lighthing").as_ptr(),
+                                    MB_OK | MB_ICONERROR,
+                                );
+                            }
+                        }
+                    }
+                }
                 ID_BTN_DEFAULTS => {
                     st.cfg = AppConfig::default();
                     st.run_at_startup = false;
@@ -1154,6 +1243,54 @@ unsafe extern "system" fn options_wnd_proc(
 
 use windows_sys::Win32::Foundation::RECT as RECT_ALIAS;
 
+unsafe fn pick_settings_import_file(owner: HWND) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    let filter: Vec<u16> = "Settings (*.ini;*.json)\0*.ini;*.json\0Everything Config (Everything.ini)\0Everything.ini\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Import Settings — Lighthing\0".encode_utf16().collect();
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if GetOpenFileNameW(&mut ofn) != 0 {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    } else {
+        None
+    }
+}
+
+unsafe fn pick_settings_export_file(owner: HWND) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    let def_name: Vec<u16> = "lighthing-settings.ini".encode_utf16().collect();
+    buf[..def_name.len()].copy_from_slice(&def_name);
+    let filter: Vec<u16> = "Lighthing Settings (*.ini)\0*.ini\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Export Settings — Lighthing\0".encode_utf16().collect();
+    let def_ext: Vec<u16> = "ini\0".encode_utf16().collect();
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrDefExt = def_ext.as_ptr();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if GetSaveFileNameW(&mut ofn) != 0 {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    } else {
+        None
+    }
+}
+
 pub fn open_options_window(
     parent: HWND,
     cfg: &AppConfig,
@@ -1183,20 +1320,20 @@ pub fn open_options_window(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: null_mut(),
+            hIcon: load_app_icon(hinst, 32),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
             lpszClassName: cls_name.as_ptr(),
-            hIconSm: null_mut(),
+            hIconSm: load_app_icon(hinst, 16),
         };
         RegisterClassExW(&wc);
     });
 
     let pal = ThemePalette::for_mode(dark, cfg.highlight_style);
     let dpi = crate::theme::window_dpi(parent);
-    let win_w = scale(700, dpi);
-    let win_h = scale(540, dpi);
+    let win_w = scale(720, dpi);
+    let win_h = scale(560, dpi);
 
     let tab_titles = [
         i18n.t("opt.tab.general").to_string(),
@@ -1232,6 +1369,7 @@ pub fn open_options_window(
         hwnd_hl: null_mut(),
         hwnd_sb: null_mut(),
         hwnd_scroll: null_mut(),
+        hwnd_font_size: null_mut(),
         hwnd_startup: null_mut(),
         hwnd_ime: null_mut(),
         hwnd_close_exec: null_mut(),

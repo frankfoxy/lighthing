@@ -1730,7 +1730,7 @@ struct PaneState {
 }
 
 fn create_mono_font(dpi: u32) -> HFONT {
-    let height = -((12 * dpi as i32 + 48) / 96);
+    let height = -((11 * dpi as i32 + 48) / 96);
     let face = wide("Consolas");
     unsafe {
         CreateFontW(
@@ -2651,7 +2651,7 @@ impl PreviewPane {
                 font_bold: create_ui_font_bold(dpi),
                 font_micro: create_micro_font_bold(dpi),
                 font_mono: create_mono_font(dpi),
-                line_height: scale(17, dpi),
+                line_height: scale(16, dpi),
                 scroll_line: 0,
                 max_scroll: 0,
                 current_path: None,
@@ -2755,7 +2755,7 @@ impl PreviewPane {
             st.font_bold = create_ui_font_bold(dpi);
             st.font_micro = create_micro_font_bold(dpi);
             st.font_mono = create_mono_font(dpi);
-            st.line_height = scale(17, dpi);
+            st.line_height = scale(16, dpi);
             st.txt_empty = i18n.t("preview.empty").to_string();
             st.txt_loading = i18n.t("preview.loading").to_string();
             st.txt_truncated = i18n.t("preview.truncated").to_string();
