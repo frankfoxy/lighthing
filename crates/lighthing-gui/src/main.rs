@@ -17,6 +17,7 @@ mod ui_draw;
 mod updater;
 mod video;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr::{null, null_mut};
@@ -41,13 +42,14 @@ use windows_sys::Win32::Foundation::{
     WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetMonitorInfoW, GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MapWindowPoints,
-    MonitorFromRect, MonitorFromWindow, RedrawWindow, RestoreDC, SaveDC, ScreenToClient,
-    SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
+    GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MapWindowPoints, MonitorFromRect,
+    MonitorFromWindow, RedrawWindow, RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{
@@ -56,8 +58,8 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{DROPEFFECT_MOVE, OleInitialize, OleUninitialize};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThread, GetExitCodeProcess, SetThreadPriority, WaitForSingleObject,
-    INFINITE,
+    CreateMutexW, GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, SetThreadPriority,
+    WaitForSingleObject, INFINITE,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
@@ -91,30 +93,31 @@ use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteExW, BROWSEINFOW, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CallWindowProcW, CheckMenuItem, CheckMenuRadioItem, CreateMenu,
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    DispatchMessageW, DrawMenuBar, FindWindowW, GetAncestor, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    AppendMenuW, BringWindowToTop, CallNextHookEx, CallWindowProcW, CheckMenuItem,
+    CheckMenuRadioItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, FindWindowW, GetAncestor,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemInfoW,
+    GetMessageW, GetSubMenu, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, InsertMenuItemW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
     MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, WindowFromPoint, CBS_DROPDOWNLIST,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC,
-    HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE, IDYES,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MENUITEMINFOW, MFT_RIGHTJUSTIFY, MFT_STRING,
-    MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MIIM_FTYPE, MIIM_ID, MIIM_STRING, MSG, SIZE_MAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    SetWindowsHookExW, ShowWindow, TrackPopupMenu, TrackPopupMenuEx, TranslateMessage,
+    UnhookWindowsHookEx, WindowFromPoint, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
+    ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HHOOK, HICON, HMENU, HTBOTTOMRIGHT,
+    HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE, IDYES, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MB_YESNO, MENUITEMINFOW, MFT_RIGHTJUSTIFY, MFT_STRING, MF_BYCOMMAND,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_FTYPE, MIIM_ID,
+    MIIM_STRING, MIIM_SUBMENU, MSG, MSGF_MENU, SIZE_MAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWMAXIMIZED, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NOTIFY, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WNDCLASSEXW, WNDPROC,
-    WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SW_SHOWMAXIMIZED, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+    WH_MSGFILTER, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCLBUTTONDOWN, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use config::{
@@ -141,7 +144,7 @@ use theme::{
     apply_combobox_theme, apply_control_theme, apply_listview_theme, apply_window_dark_mode,
     create_micro_font_bold, create_pinyin_font, create_ui_font_family_bold_sized,
     create_ui_font_family_sized, disable_ime_for_window, enable_dark_menus,
-    enable_dpi_awareness, is_system_dark_mode, load_app_icon, load_mono_icon, scale,
+    enable_dpi_awareness, is_system_dark_mode, load_app_icon, load_mono_icon, rgb, scale,
     set_header_sort_arrow, set_window_topmost, wide, window_dpi, ThemePalette,
 };
 use tray::{
@@ -150,10 +153,9 @@ use tray::{
 };
 use ui_draw::{
     draw_filter_chip, draw_filter_combo_item, draw_search_hist_button, draw_update_badge_pill,
-    fit_search_tags_to_width, fix_dark_menu_bar_bottom_line, handle_dark_menu_bar,
-    paint_preview_edge_bar, paint_search_tag_strip, paint_status_bar, status_bar_height,
-    status_grip_width, status_part_rects, SearchTagItem, SearchTagKind, StatusDrawContext,
-    WM_UAHDRAWMENU, WM_UAHDRAWMENUITEM,
+    fit_search_tags_to_width, paint_preview_edge_bar, paint_search_tag_strip, paint_status_bar,
+    status_bar_height, status_grip_width, status_part_rects, SearchTagItem, SearchTagKind,
+    StatusDrawContext,
 };
 
 const ID_EDIT: usize = 101;
@@ -166,6 +168,7 @@ const ID_SPLITTER: usize = 109;
 const ID_PREVIEW: usize = 110;
 const ID_SEARCH_TAGS: usize = 111;
 const ID_UPDATE_BTN: usize = 112;
+const ID_MENUBAR: usize = 113;
 
 // Menu & Accelerator Command IDs
 const CMD_FILE_OPEN_ITEM: usize = 2001;
@@ -533,6 +536,12 @@ struct RebuildOutcome {
 
 struct GuiState {
     hwnd_main: HWND,
+    hwnd_menubar: HWND,
+    menubar_items: Vec<MenuBarItem>,
+    menubar_hot_idx: Option<usize>,
+    menubar_open_idx: Option<usize>,
+    menubar_tracking: bool,
+    menubar_show_accel: bool,
     hwnd_edit: HWND,
     hwnd_tag_strip: HWND,
     hwnd_hist_btn: HWND,
@@ -733,7 +742,10 @@ impl GuiState {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
-            DrawMenuBar(self.hwnd_main);
+            layout_menubar_items(self);
+            if !self.hwnd_menubar.is_null() {
+                InvalidateRect(self.hwnd_menubar, null(), 0);
+            }
             InvalidateRect(self.hwnd_main, null(), 1);
             if !self.hwnd_edit.is_null() {
                 InvalidateRect(self.hwnd_edit, null(), 1);
@@ -802,6 +814,12 @@ impl GuiState {
         }
         self.font = new_font;
         self.font_bold = new_bold;
+        unsafe {
+            layout_menubar_items(self);
+            if !self.hwnd_menubar.is_null() {
+                InvalidateRect(self.hwnd_menubar, null(), 0);
+            }
+        }
         layout_children(self);
         unsafe {
             if !self.hwnd_list.is_null() {
@@ -2199,6 +2217,597 @@ fn build_active_search_tags(
     out
 }
 
+#[derive(Clone)]
+struct MenuBarItem {
+    label: String,
+    display: String,
+    mnemonic: Option<u16>,
+    popup_index: Option<i32>,
+    cmd_id: Option<usize>,
+    right_aligned: bool,
+    rect: RECT,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DockLayout {
+    main_x: i32,
+    main_w: i32,
+    splitter_rect: (i32, i32, i32, i32),
+    preview_rect: Option<(i32, i32, i32, i32)>,
+}
+
+fn parse_menu_mnemonic(label: &str) -> (String, Option<u16>) {
+    let mut display = String::with_capacity(label.len());
+    let mut mnemonic: Option<u16> = None;
+    let mut chars = label.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if let Some(&next) = chars.peek() {
+                if next == '&' {
+                    display.push('&');
+                    chars.next();
+                    continue;
+                }
+                if next.is_ascii_alphanumeric() && mnemonic.is_none() {
+                    mnemonic = Some(next.to_ascii_uppercase() as u16);
+                }
+                display.push(next);
+                chars.next();
+                continue;
+            }
+        }
+        display.push(ch);
+    }
+    (display, mnemonic)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_dock_rects(
+    w: i32,
+    content_h: i32,
+    list_y: i32,
+    list_h: i32,
+    strip: i32,
+    dock: PreviewDock,
+    show_preview: bool,
+    preview_w_px: i32,
+    preview_h_px: i32,
+    min_main_w: i32,
+    min_preview_w: i32,
+    min_preview_h: i32,
+) -> DockLayout {
+    match (dock, show_preview) {
+        (PreviewDock::Left, true) => {
+            let max_preview = (w - min_main_w - strip).max(min_preview_w);
+            let preview_w = preview_w_px.clamp(min_preview_w, max_preview);
+            let main_x = preview_w + strip;
+            let main_w = (w - main_x).max(min_preview_w);
+            DockLayout {
+                main_x,
+                main_w,
+                splitter_rect: (preview_w, 0, strip, content_h),
+                preview_rect: Some((0, 0, preview_w, content_h)),
+            }
+        }
+        (PreviewDock::Left, false) => {
+            let main_x = strip;
+            let main_w = (w - strip).max(min_preview_w);
+            DockLayout {
+                main_x,
+                main_w,
+                splitter_rect: (0, 0, strip, content_h),
+                preview_rect: None,
+            }
+        }
+        (PreviewDock::Right, true) => {
+            let max_preview = (w - min_main_w - strip).max(min_preview_w);
+            let preview_w = preview_w_px.clamp(min_preview_w, max_preview);
+            let main_w = (w - preview_w - strip).max(min_preview_w);
+            DockLayout {
+                main_x: 0,
+                main_w,
+                splitter_rect: (main_w, 0, strip, content_h),
+                preview_rect: Some((main_w + strip, 0, preview_w, content_h)),
+            }
+        }
+        (PreviewDock::Right, false) => {
+            let main_w = (w - strip).max(min_preview_w);
+            DockLayout {
+                main_x: 0,
+                main_w,
+                splitter_rect: (main_w, 0, strip, content_h),
+                preview_rect: None,
+            }
+        }
+        (PreviewDock::Bottom, true) => {
+            let max_prev_h = (list_h - min_preview_h - strip).max(min_preview_h);
+            let preview_h = preview_h_px.clamp(min_preview_h, max_prev_h);
+            let top_list_h = (list_h - preview_h - strip).max(60);
+            DockLayout {
+                main_x: 0,
+                main_w: w,
+                splitter_rect: (0, list_y + top_list_h, w, strip),
+                preview_rect: Some((0, list_y + top_list_h + strip, w, preview_h)),
+            }
+        }
+        (PreviewDock::Bottom, false) => {
+            let top_list_h = (list_h - strip).max(60);
+            DockLayout {
+                main_x: 0,
+                main_w: w,
+                splitter_rect: (0, list_y + top_list_h, w, strip),
+                preview_rect: None,
+            }
+        }
+    }
+}
+
+unsafe fn layout_menubar_items(st: &mut GuiState) {
+    if st.hwnd_menubar.is_null() {
+        return;
+    }
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(st.hwnd_menubar, &mut rc);
+    let bar_w = rc.right - rc.left;
+    let bar_h = rc.bottom - rc.top;
+    if bar_w <= 0 || bar_h <= 0 {
+        for it in &mut st.menubar_items {
+            it.rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        }
+        return;
+    }
+    let dpi = window_dpi(st.hwnd_main);
+    let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(st.hwnd_menubar);
+    let old_f = if !hdc.is_null() && !st.font.is_null() {
+        SelectObject(hdc, st.font as _)
+    } else {
+        null_mut()
+    };
+
+    let item_top = 0;
+    let item_bottom = (bar_h - 1).max(1);
+    let mut left_cursor = scale(2, dpi);
+    let mut right_items: Vec<usize> = Vec::new();
+
+    for (idx, it) in st.menubar_items.iter_mut().enumerate() {
+        if it.right_aligned {
+            right_items.push(idx);
+            continue;
+        }
+        let text_w = if !hdc.is_null() && !it.display.is_empty() {
+            let mut sz: SIZE = std::mem::zeroed();
+            let ws = wide(&it.display);
+            GetTextExtentPoint32W(hdc, ws.as_ptr(), (ws.len() - 1) as i32, &mut sz);
+            sz.cx
+        } else {
+            scale(32, dpi)
+        };
+        let item_w = (text_w + scale(16, dpi)).max(scale(28, dpi));
+        it.rect = RECT {
+            left: left_cursor,
+            top: item_top,
+            right: (left_cursor + item_w).min(bar_w),
+            bottom: item_bottom,
+        };
+        left_cursor += item_w;
+    }
+
+    let mut right_cursor = bar_w - scale(4, dpi);
+    for &idx in right_items.iter().rev() {
+        let it = &mut st.menubar_items[idx];
+        let label = it.display.trim();
+        let text_w = if !hdc.is_null() && !label.is_empty() {
+            let mut sz: SIZE = std::mem::zeroed();
+            let ws = wide(label);
+            GetTextExtentPoint32W(hdc, ws.as_ptr(), (ws.len() - 1) as i32, &mut sz);
+            sz.cx
+        } else {
+            scale(48, dpi)
+        };
+        let badge_w = (text_w + scale(18, dpi)).max(scale(64, dpi));
+        let left = (right_cursor - badge_w).max(left_cursor + scale(4, dpi));
+        let right = right_cursor;
+        if right - left >= scale(40, dpi) {
+            it.rect = RECT {
+                left,
+                top: item_top,
+                right,
+                bottom: item_bottom,
+            };
+            right_cursor = left - scale(4, dpi);
+        } else {
+            it.rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        }
+    }
+
+    if !hdc.is_null() {
+        if !old_f.is_null() {
+            SelectObject(hdc, old_f);
+        }
+        windows_sys::Win32::Graphics::Gdi::ReleaseDC(st.hwnd_menubar, hdc);
+    }
+}
+
+unsafe fn sync_menubar_items_from_hmenu(st: &mut GuiState) {
+    st.menubar_items.clear();
+    st.menubar_hot_idx = None;
+    st.menubar_open_idx = None;
+    if st.hmenu_main.is_null() {
+        return;
+    }
+    let count = GetMenuItemCount(st.hmenu_main).max(0);
+    for i in 0..count {
+        let mut buf = [0u16; 128];
+        let mut mii: MENUITEMINFOW = std::mem::zeroed();
+        mii.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+        mii.fMask = MIIM_STRING | MIIM_ID | MIIM_FTYPE | MIIM_SUBMENU;
+        mii.dwTypeData = buf.as_mut_ptr();
+        mii.cch = (buf.len() - 1) as u32;
+        if GetMenuItemInfoW(st.hmenu_main, i as u32, 1, &mut mii) != 0 {
+            let label = String::from_utf16_lossy(&buf[..mii.cch as usize]);
+            let (display, mnemonic) = parse_menu_mnemonic(&label);
+            let right_aligned = (mii.fType & MFT_RIGHTJUSTIFY) != 0;
+            let has_sub = !mii.hSubMenu.is_null();
+            st.menubar_items.push(MenuBarItem {
+                label,
+                display,
+                mnemonic,
+                popup_index: if has_sub { Some(i) } else { None },
+                cmd_id: if has_sub { None } else { Some(mii.wID as usize) },
+                right_aligned,
+                rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            });
+        }
+    }
+    layout_menubar_items(st);
+    if !st.hwnd_menubar.is_null() {
+        InvalidateRect(st.hwnd_menubar, null(), 0);
+    }
+}
+
+fn menubar_hit_test(items: &[MenuBarItem], x: i32, y: i32) -> Option<usize> {
+    items.iter().position(|it| {
+        it.rect.right > it.rect.left
+            && x >= it.rect.left
+            && x < it.rect.right
+            && y >= it.rect.top
+            && y < it.rect.bottom
+    })
+}
+
+struct MenuBarHookState {
+    hwnd_menubar: HWND,
+    current_idx: usize,
+    popup_rects: Vec<(usize, RECT)>,
+    next_idx: Option<usize>,
+    last_mouse: POINT,
+}
+
+thread_local! {
+    static MENUBAR_HOOK: RefCell<Option<MenuBarHookState>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn menubar_msg_filter_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == MSGF_MENU as i32 && lparam != 0 {
+        let msg = &*(lparam as *const MSG);
+        match msg.message {
+            WM_MOUSEMOVE => {
+                let mut screen_pt = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut screen_pt) != 0 {
+                    let switch_to = MENUBAR_HOOK.with(|cell| {
+                        let mut guard = cell.borrow_mut();
+                        let Some(hs) = guard.as_mut() else {
+                            return false;
+                        };
+                        if screen_pt.x == hs.last_mouse.x && screen_pt.y == hs.last_mouse.y {
+                            return false;
+                        }
+                        hs.last_mouse = screen_pt;
+                        let mut pt = screen_pt;
+                        if ScreenToClient(hs.hwnd_menubar, &mut pt) == 0 {
+                            return false;
+                        }
+                        for &(idx, rc) in &hs.popup_rects {
+                            if idx != hs.current_idx
+                                && pt.x >= rc.left
+                                && pt.x < rc.right
+                                && pt.y >= rc.top
+                                && pt.y < rc.bottom
+                            {
+                                hs.next_idx = Some(idx);
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if switch_to {
+                        EndMenu();
+                    }
+                }
+            }
+            WM_LBUTTONDOWN => {
+                let mut screen_pt = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut screen_pt) != 0 {
+                    let close_same = MENUBAR_HOOK.with(|cell| {
+                        let guard = cell.borrow();
+                        let Some(hs) = guard.as_ref() else {
+                            return false;
+                        };
+                        let mut pt = screen_pt;
+                        if ScreenToClient(hs.hwnd_menubar, &mut pt) == 0 {
+                            return false;
+                        }
+                        hs.popup_rects.iter().any(|&(idx, rc)| {
+                            idx == hs.current_idx
+                                && pt.x >= rc.left
+                                && pt.x < rc.right
+                                && pt.y >= rc.top
+                                && pt.y < rc.bottom
+                        })
+                    });
+                    if close_same {
+                        EndMenu();
+                        return 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+
+unsafe fn open_menubar_popup(st: &mut GuiState, start_idx: usize) {
+    if st.hmenu_main.is_null() || st.hwnd_menubar.is_null() {
+        return;
+    }
+    let mut cur = start_idx;
+    loop {
+        let Some((popup_idx, anchor)) = st
+            .menubar_items
+            .get(cur)
+            .and_then(|it| it.popup_index.map(|pi| (pi, it.rect)))
+        else {
+            break;
+        };
+        let sub = GetSubMenu(st.hmenu_main, popup_idx);
+        if sub.is_null() {
+            break;
+        }
+        sync_menu_checks(st);
+        st.osd_shown_for_alt = false;
+        dismiss_shortcut_osd(st);
+        hide_search_tip(st);
+
+        st.menubar_open_idx = Some(cur);
+        InvalidateRect(st.hwnd_menubar, null(), 0);
+        UpdateWindow(st.hwnd_menubar);
+
+        let popup_rects: Vec<(usize, RECT)> = st
+            .menubar_items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| {
+                if it.popup_index.is_some() && it.rect.right > it.rect.left {
+                    Some((i, it.rect))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut init_pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut init_pt);
+        MENUBAR_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(MenuBarHookState {
+                hwnd_menubar: st.hwnd_menubar,
+                current_idx: cur,
+                popup_rects,
+                next_idx: None,
+                last_mouse: init_pt,
+            });
+        });
+
+        let hook: HHOOK = SetWindowsHookExW(
+            WH_MSGFILTER,
+            Some(menubar_msg_filter_proc),
+            null_mut(),
+            GetCurrentThreadId(),
+        );
+
+        let mut pt = POINT {
+            x: anchor.left,
+            y: anchor.bottom + 1,
+        };
+        ClientToScreen(st.hwnd_menubar, &mut pt);
+        let cmd = TrackPopupMenuEx(
+            sub,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            st.hwnd_main,
+            null(),
+        ) as u32;
+
+        if !hook.is_null() {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        let next_idx = MENUBAR_HOOK.with(|cell| cell.borrow_mut().take().and_then(|h| h.next_idx));
+
+        st.menubar_open_idx = None;
+        st.menubar_hot_idx = None;
+        InvalidateRect(st.hwnd_menubar, null(), 0);
+
+        if cmd != 0 {
+            handle_command(st, cmd as usize);
+            break;
+        }
+        if let Some(nx) = next_idx {
+            cur = nx;
+            continue;
+        }
+        break;
+    }
+}
+
+unsafe extern "system" fn menubar_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut GuiState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_SIZE => {
+            layout_menubar_items(st);
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut cr);
+            let w = (cr.right - cr.left).max(1);
+            let h = (cr.bottom - cr.top).max(1);
+
+            let mem_dc = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old_bmp = SelectObject(mem_dc, bmp as _);
+
+            let menu_bg = if st.dark { rgb(32, 32, 32) } else { rgb(243, 243, 243) };
+            let hot_bg = if st.dark { rgb(56, 60, 68) } else { rgb(224, 232, 242) };
+            let open_bg = if st.dark { rgb(66, 72, 82) } else { rgb(204, 228, 247) };
+            let border_col = if st.dark { rgb(48, 48, 48) } else { rgb(218, 222, 228) };
+            let fg_active = if st.dark { rgb(240, 240, 240) } else { rgb(24, 24, 24) };
+            let fg_inactive = if st.dark { rgb(156, 163, 175) } else { rgb(120, 124, 130) };
+
+            let br_bg = CreateSolidBrush(menu_bg);
+            FillRect(mem_dc, &cr, br_bg);
+            DeleteObject(br_bg as _);
+
+            let br_line = CreateSolidBrush(border_col);
+            let line_rc = RECT {
+                left: 0,
+                top: (h - 1).max(0),
+                right: w,
+                bottom: h,
+            };
+            FillRect(mem_dc, &line_rc, br_line);
+            DeleteObject(br_line as _);
+
+            let dpi = window_dpi(st.hwnd_main);
+            for (idx, it) in st.menubar_items.iter().enumerate() {
+                if it.rect.right <= it.rect.left {
+                    continue;
+                }
+                let is_open = st.menubar_open_idx == Some(idx);
+                let is_hot = st.menubar_hot_idx == Some(idx);
+                if it.cmd_id == Some(CMD_HELP_UPDATE_BADGE) {
+                    draw_update_badge_pill(
+                        mem_dc,
+                        &it.rect,
+                        it.display.trim(),
+                        menu_bg,
+                        st.dark,
+                        is_hot || is_open,
+                        dpi,
+                        st.font,
+                    );
+                    continue;
+                }
+                if is_open || is_hot {
+                    let br = CreateSolidBrush(if is_open { open_bg } else { hot_bg });
+                    FillRect(mem_dc, &it.rect, br);
+                    DeleteObject(br as _);
+                }
+                let fg_col = if !st.window_active && !is_open {
+                    fg_inactive
+                } else {
+                    fg_active
+                };
+                let old_mode = SetBkMode(mem_dc, TRANSPARENT as i32);
+                let old_col = SetTextColor(mem_dc, fg_col);
+                let old_f = if !st.font.is_null() {
+                    SelectObject(mem_dc, st.font as _)
+                } else {
+                    null_mut()
+                };
+                let mut tr = it.rect;
+                let ws = wide(&it.label);
+                let mut flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+                if !st.menubar_show_accel && !is_open {
+                    flags |= DT_HIDEPREFIX;
+                }
+                DrawTextW(mem_dc, ws.as_ptr(), (ws.len() - 1) as i32, &mut tr, flags);
+                if !old_f.is_null() {
+                    SelectObject(mem_dc, old_f);
+                }
+                SetTextColor(mem_dc, old_col);
+                SetBkMode(mem_dc, old_mode);
+            }
+
+            BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(bmp as _);
+            DeleteDC(mem_dc);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if !st.menubar_tracking {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme) != 0 {
+                    st.menubar_tracking = true;
+                }
+            }
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let hit = menubar_hit_test(&st.menubar_items, x, y);
+            if hit != st.menubar_hot_idx {
+                st.menubar_hot_idx = hit;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            st.menubar_tracking = false;
+            if st.menubar_hot_idx.is_some() {
+                st.menubar_hot_idx = None;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(idx) = menubar_hit_test(&st.menubar_items, x, y) {
+                if let Some(cmd) = st.menubar_items[idx].cmd_id {
+                    handle_command(st, cmd);
+                } else if st.menubar_items[idx].popup_index.is_some() {
+                    open_menubar_popup(st, idx);
+                }
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 fn layout_children(st: &mut GuiState) {
     unsafe {
         let dpi = window_dpi(st.hwnd_main);
@@ -2209,7 +2818,48 @@ fn layout_children(st: &mut GuiState) {
 
         let pad = scale(4, dpi);
         let top_h = scale(21, dpi);
+        let menu_h = if st.cfg.show_menu_bar { scale(23, dpi) } else { 0 };
         let status_h = if st.cfg.show_status_bar { status_bar_height(dpi) } else { 0 };
+        let content_h = (h - status_h).max(scale(100, dpi));
+        let strip = if st.hwnd_splitter.is_null() {
+            0
+        } else {
+            scale(10, dpi)
+        };
+        let show_preview = st.cfg.show_preview_panel && st.preview.is_some();
+
+        let search_y = menu_h + pad;
+        let list_y = menu_h + top_h + pad * 2;
+        let list_h = (content_h - list_y).max(scale(60, dpi));
+
+        let dock = compute_dock_rects(
+            w,
+            content_h,
+            list_y,
+            list_h,
+            strip,
+            st.cfg.preview_side,
+            show_preview,
+            scale(st.cfg.preview_panel_width, dpi),
+            scale(st.cfg.preview_panel_height, dpi),
+            scale(260, dpi),
+            scale(200, dpi),
+            scale(140, dpi),
+        );
+        let main_x = dock.main_x;
+        let main_w = dock.main_w;
+
+        if !st.hwnd_menubar.is_null() {
+            if st.cfg.show_menu_bar {
+                ShowWindow(st.hwnd_menubar, SW_SHOW);
+                MoveWindow(st.hwnd_menubar, main_x, 0, main_w, menu_h, 1);
+                layout_menubar_items(st);
+                InvalidateRect(st.hwnd_menubar, null(), 0);
+            } else {
+                ShowWindow(st.hwnd_menubar, SW_HIDE);
+            }
+        }
+
         let filter_w = if st.cfg.show_filter_bar {
             scale(120, dpi)
         } else {
@@ -2221,19 +2871,17 @@ fn layout_children(st: &mut GuiState) {
 
         let edit_x = if !st.cfg.show_filter_bar {
             ShowWindow(st.hwnd_filter, SW_HIDE);
-            pad
+            main_x + pad
         } else if st.cfg.filter_position == SidePos::Left {
             ShowWindow(st.hwnd_filter, SW_SHOW);
-            MoveWindow(st.hwnd_filter, pad, pad, filter_w, scale(260, dpi), 1);
-            pad * 2 + filter_w
+            MoveWindow(st.hwnd_filter, main_x + pad, search_y, filter_w, scale(260, dpi), 1);
+            main_x + pad * 2 + filter_w
         } else {
-            pad
+            main_x + pad
         };
 
         let reserved_other = if !st.cfg.show_filter_bar {
             pad * 2
-        } else if st.cfg.filter_position == SidePos::Left {
-            edit_x + pad
         } else {
             filter_w + pad * 3
         };
@@ -2262,7 +2910,7 @@ fn layout_children(st: &mut GuiState) {
             0
         };
         let update_gap = if update_btn_w > 0 { pad } else { 0 };
-        let total_edit_w = (w - reserved_other - update_btn_w - update_gap).max(scale(160, dpi));
+        let total_edit_w = (main_w - reserved_other - update_btn_w - update_gap).max(scale(140, dpi));
 
         st.all_search_tags = build_active_search_tags(
             st.filter_idx,
@@ -2290,12 +2938,12 @@ fn layout_children(st: &mut GuiState) {
         }
 
         let edit_w = (total_edit_w - hist_w - tags_w).max(scale(100, dpi));
-        MoveWindow(st.hwnd_edit, edit_x, pad, edit_w, top_h, 1);
+        MoveWindow(st.hwnd_edit, edit_x, search_y, edit_w, top_h, 1);
 
         if !st.hwnd_tag_strip.is_null() {
             if tags_w > 0 {
                 ShowWindow(st.hwnd_tag_strip, SW_SHOW);
-                MoveWindow(st.hwnd_tag_strip, edit_x + edit_w, pad, tags_w, top_h, 1);
+                MoveWindow(st.hwnd_tag_strip, edit_x + edit_w, search_y, tags_w, top_h, 1);
                 InvalidateRect(st.hwnd_tag_strip, null(), 0);
             } else {
                 ShowWindow(st.hwnd_tag_strip, SW_HIDE);
@@ -2303,14 +2951,14 @@ fn layout_children(st: &mut GuiState) {
         }
         if !st.hwnd_hist_btn.is_null() {
             ShowWindow(st.hwnd_hist_btn, SW_SHOW);
-            MoveWindow(st.hwnd_hist_btn, edit_x + edit_w + tags_w, pad, hist_w, top_h, 1);
+            MoveWindow(st.hwnd_hist_btn, edit_x + edit_w + tags_w, search_y, hist_w, top_h, 1);
             InvalidateRect(st.hwnd_hist_btn, null(), 0);
         }
         if !st.hwnd_update_btn.is_null() {
             if update_btn_w > 0 {
                 let ux = edit_x + edit_w + tags_w + hist_w + update_gap;
                 ShowWindow(st.hwnd_update_btn, SW_SHOW);
-                MoveWindow(st.hwnd_update_btn, ux, pad, update_btn_w, top_h, 1);
+                MoveWindow(st.hwnd_update_btn, ux, search_y, update_btn_w, top_h, 1);
                 InvalidateRect(st.hwnd_update_btn, null(), 0);
             } else {
                 ShowWindow(st.hwnd_update_btn, SW_HIDE);
@@ -2319,17 +2967,9 @@ fn layout_children(st: &mut GuiState) {
         if st.cfg.show_filter_bar && st.cfg.filter_position == SidePos::Right {
             let right_edge_x = edit_x + edit_w + tags_w + hist_w + update_gap + update_btn_w;
             ShowWindow(st.hwnd_filter, SW_SHOW);
-            MoveWindow(st.hwnd_filter, pad + right_edge_x, pad, filter_w, scale(260, dpi), 1);
+            MoveWindow(st.hwnd_filter, pad + right_edge_x, search_y, filter_w, scale(260, dpi), 1);
         }
 
-        let list_y = top_h + pad * 2;
-        let list_h = (h - list_y - status_h).max(scale(60, dpi));
-        let strip = if st.hwnd_splitter.is_null() {
-            0
-        } else {
-            scale(10, dpi)
-        };
-        let show_preview = st.cfg.show_preview_panel && st.preview.is_some();
         if !st.hwnd_splitter.is_null() {
             ShowWindow(st.hwnd_splitter, SW_SHOW);
         }
@@ -2344,82 +2984,28 @@ fn layout_children(st: &mut GuiState) {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
             );
         };
-        match (st.cfg.preview_side, show_preview) {
-            (PreviewDock::Left, true) => {
-                let max_preview = (w - scale(260, dpi) - strip).max(scale(200, dpi));
-                let preview_w =
-                    scale(st.cfg.preview_panel_width, dpi).clamp(scale(200, dpi), max_preview);
-                let list_w = (w - preview_w - strip).max(scale(200, dpi));
-                if let Some(p) = &st.preview {
-                    p.set_visible(true);
-                    p.resize(0, list_y, preview_w, list_h);
-                }
-                if !st.hwnd_splitter.is_null() {
-                    move_nocopy(st.hwnd_splitter, preview_w, list_y, strip, list_h);
-                }
-                move_nocopy(st.hwnd_list, preview_w + strip, list_y, list_w, list_h);
+
+        if let Some((px, py, pw, ph)) = dock.preview_rect {
+            if let Some(p) = &st.preview {
+                p.set_visible(true);
+                p.resize(px, py, pw, ph);
             }
-            (PreviewDock::Left, false) => {
-                if let Some(p) = &st.preview {
-                    p.set_visible(false);
-                }
-                if !st.hwnd_splitter.is_null() {
-                    move_nocopy(st.hwnd_splitter, 0, list_y, strip, list_h);
-                }
-                move_nocopy(st.hwnd_list, strip, list_y, (w - strip).max(scale(200, dpi)), list_h);
-            }
-            (PreviewDock::Right, true) => {
-                let max_preview = (w - scale(260, dpi) - strip).max(scale(200, dpi));
-                let preview_w =
-                    scale(st.cfg.preview_panel_width, dpi).clamp(scale(200, dpi), max_preview);
-                let list_w = (w - preview_w - strip).max(scale(200, dpi));
-                move_nocopy(st.hwnd_list, 0, list_y, list_w, list_h);
-                if !st.hwnd_splitter.is_null() {
-                    move_nocopy(st.hwnd_splitter, list_w, list_y, strip, list_h);
-                }
-                if let Some(p) = &st.preview {
-                    p.set_visible(true);
-                    p.resize(list_w + strip, list_y, preview_w, list_h);
-                }
-            }
-            (PreviewDock::Right, false) => {
-                if let Some(p) = &st.preview {
-                    p.set_visible(false);
-                }
-                let list_w = (w - strip).max(scale(200, dpi));
-                move_nocopy(st.hwnd_list, 0, list_y, list_w, list_h);
-                if !st.hwnd_splitter.is_null() {
-                    move_nocopy(st.hwnd_splitter, list_w, list_y, strip, list_h);
-                }
-            }
-            (PreviewDock::Bottom, true) => {
-                let max_prev_h = (list_h - scale(100, dpi) - strip).max(scale(140, dpi));
-                let preview_h =
-                    scale(st.cfg.preview_panel_height, dpi).clamp(scale(140, dpi), max_prev_h);
-                let top_list_h = (list_h - preview_h - strip).max(scale(80, dpi));
-                move_nocopy(st.hwnd_list, 0, list_y, w, top_list_h);
-                if !st.hwnd_splitter.is_null() {
-                    move_nocopy(st.hwnd_splitter, 0, list_y + top_list_h, w, strip);
-                }
-                if let Some(p) = &st.preview {
-                    p.set_visible(true);
-                    p.resize(0, list_y + top_list_h + strip, w, preview_h);
-                }
-            }
-            (PreviewDock::Bottom, false) => {
-                if let Some(p) = &st.preview {
-                    p.set_visible(false);
-                }
-                let top_list_h = (list_h - strip).max(scale(60, dpi));
-                move_nocopy(st.hwnd_list, 0, list_y, w, top_list_h);
-                if !st.hwnd_splitter.is_null() {
-                    move_nocopy(st.hwnd_splitter, 0, list_y + top_list_h, w, strip);
-                }
-            }
+        } else if let Some(p) = &st.preview {
+            p.set_visible(false);
         }
+
         if !st.hwnd_splitter.is_null() {
+            let (sx, sy, sw, sh) = dock.splitter_rect;
+            move_nocopy(st.hwnd_splitter, sx, sy, sw, sh);
             InvalidateRect(st.hwnd_splitter, null(), 0);
         }
+
+        let target_list_h = if st.cfg.preview_side == PreviewDock::Bottom {
+            (dock.splitter_rect.1 - list_y).max(scale(60, dpi))
+        } else {
+            list_h
+        };
+        move_nocopy(st.hwnd_list, main_x, list_y, main_w, target_list_h);
         auto_fit_path_column(st);
 
         if st.cfg.show_status_bar {
@@ -2629,6 +3215,55 @@ fn set_preview_panel_visible(st: &mut GuiState, show: bool) {
                         oh.max(scale(260, dpi)),
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                } else {
+                    match st.cfg.preview_side {
+                        PreviewDock::Left => {
+                            let rem_w = (cur_w - scale(st.cfg.preview_panel_width, dpi))
+                                .max(scale(420, dpi));
+                            let delta = cur_w - rem_w;
+                            if delta > 0 {
+                                SetWindowPos(
+                                    st.hwnd_main,
+                                    null_mut(),
+                                    wr.left + delta,
+                                    wr.top,
+                                    rem_w,
+                                    cur_h,
+                                    SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        PreviewDock::Right => {
+                            let rem_w = (cur_w - scale(st.cfg.preview_panel_width, dpi))
+                                .max(scale(420, dpi));
+                            if rem_w < cur_w {
+                                SetWindowPos(
+                                    st.hwnd_main,
+                                    null_mut(),
+                                    0,
+                                    0,
+                                    rem_w,
+                                    cur_h,
+                                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        PreviewDock::Bottom => {
+                            let rem_h = (cur_h - scale(st.cfg.preview_panel_height, dpi))
+                                .max(scale(260, dpi));
+                            if rem_h < cur_h {
+                                SetWindowPos(
+                                    st.hwnd_main,
+                                    null_mut(),
+                                    0,
+                                    0,
+                                    cur_w,
+                                    rem_h,
+                                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         } else if !show {
@@ -2890,10 +3525,7 @@ fn rebuild_and_apply_menu(st: &mut GuiState) {
     let badge_tag = st.available_update.as_ref().map(|u| u.tag_name.as_str());
     st.hmenu_main = build_main_menu(&st.cfg, paused, &st.i18n, badge_tag);
     unsafe {
-        if st.cfg.show_menu_bar {
-            SetMenu(st.hwnd_main, st.hmenu_main);
-            DrawMenuBar(st.hwnd_main);
-        }
+        sync_menubar_items_from_hmenu(st);
         if !old.is_null() {
             DestroyMenu(old);
         }
@@ -4625,13 +5257,6 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         }
         CMD_VIEW_MENU_BAR => {
             st.cfg.show_menu_bar = !st.cfg.show_menu_bar;
-            unsafe {
-                SetMenu(
-                    st.hwnd_main,
-                    if st.cfg.show_menu_bar { st.hmenu_main } else { null_mut() },
-                );
-                DrawMenuBar(st.hwnd_main);
-            }
             st.save_config();
             layout_children(st);
             unsafe {
@@ -5615,6 +6240,19 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
             _ => {}
         }
     }
+    // 5. Menu bar Alt+<mnemonic>
+    if alt && !ctrl && !shift && st.cfg.show_menu_bar {
+        if let Some(idx) = st
+            .menubar_items
+            .iter()
+            .position(|it| it.popup_index.is_some() && it.mnemonic == Some(vk))
+        {
+            st.osd_shown_for_alt = false;
+            dismiss_shortcut_osd(st);
+            open_menubar_popup(st, idx);
+            return true;
+        }
+    }
     false
 }
 
@@ -6565,38 +7203,15 @@ unsafe extern "system" fn wnd_proc(
         return res;
     }
 
-    if !ptr.is_null() && matches!(msg, WM_UAHDRAWMENU | WM_UAHDRAWMENUITEM) {
-        let st = &*ptr;
-        let badge_id = st.available_update.as_ref().map(|_| CMD_HELP_UPDATE_BADGE as u32);
-        if let Some(res) = handle_dark_menu_bar(
-            hwnd,
-            msg,
-            lparam,
-            st.dark,
-            st.font,
-            window_dpi(hwnd),
-            badge_id,
-        ) {
-            return res;
-        }
-    }
-
     match msg {
-        WM_NCPAINT | WM_NCACTIVATE => {
-            let res = DefWindowProcW(hwnd, msg, wparam, lparam);
-            if !ptr.is_null() {
-                let st = &*ptr;
-                if st.dark && st.cfg.show_menu_bar {
-                    fix_dark_menu_bar_bottom_line(hwnd, true);
-                }
-            }
-            res
-        }
         WM_ACTIVATE => {
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 let active = (wparam & 0xFFFF) != 0;
                 st.window_active = active;
+                if !st.hwnd_menubar.is_null() {
+                    InvalidateRect(st.hwnd_menubar, null(), 0);
+                }
                 if active {
                     st.inactive_since = None;
                     if !st.smoke_test
@@ -6654,9 +7269,24 @@ unsafe extern "system" fn wnd_proc(
                 || !st.cfg.auto_refresh;
             let badge_tag = st.available_update.as_ref().map(|u| u.tag_name.as_str());
             st.hmenu_main = build_main_menu(&st.cfg, sync_paused, &st.i18n, badge_tag);
-            if st.cfg.show_menu_bar {
-                SetMenu(hwnd, st.hmenu_main);
+            st.hwnd_menubar = CreateWindowExW(
+                0,
+                wide("LighthingMenuBar").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | if st.cfg.show_menu_bar { WS_VISIBLE } else { 0 },
+                0,
+                0,
+                100,
+                23,
+                hwnd,
+                ID_MENUBAR as _,
+                hinst,
+                null(),
+            );
+            if !st.hwnd_menubar.is_null() {
+                SetWindowLongPtrW(st.hwnd_menubar, GWLP_USERDATA, st_ptr as isize);
             }
+            sync_menubar_items_from_hmenu(st);
 
             st.hwnd_edit = CreateWindowExW(
                 WS_EX_CLIENTEDGE,
@@ -7576,13 +8206,6 @@ unsafe extern "system" fn wnd_proc(
                     } else {
                         rebuild_and_apply_menu(st);
                     }
-                    if menu_bar_changed {
-                        SetMenu(
-                            st.hwnd_main,
-                            if st.cfg.show_menu_bar { st.hmenu_main } else { null_mut() },
-                        );
-                        DrawMenuBar(st.hwnd_main);
-                    }
                     if theme_changed {
                         st.rebuild_brushes_and_theme();
                     }
@@ -8194,7 +8817,6 @@ unsafe extern "system" fn wnd_proc(
                             rebuild_and_apply_menu(st);
                             update_window_title(st);
                             layout_children(st);
-                            let _ = DrawMenuBar(hwnd);
                             if res.manual {
                                 updater::show_update_dialog(
                                     hwnd,
@@ -8904,6 +9526,10 @@ unsafe extern "system" fn wnd_proc(
                 st.live_sync = None;
                 st.tray = None;
                 st.preview = None;
+                if !st.hmenu_main.is_null() {
+                    let _ = DestroyMenu(st.hmenu_main);
+                    st.hmenu_main = null_mut();
+                }
                 if !st.status_icon.is_null() {
                     let _ = DestroyIcon(st.status_icon);
                     st.status_icon = null_mut();
@@ -9675,6 +10301,12 @@ fn main() {
     let init_left = i18n.t("status.initializing").to_string();
     let mut state = Box::new(GuiState {
         hwnd_main: null_mut(),
+        hwnd_menubar: null_mut(),
+        menubar_items: Vec::new(),
+        menubar_hot_idx: None,
+        menubar_open_idx: None,
+        menubar_tracking: false,
+        menubar_show_accel: false,
         hwnd_edit: null_mut(),
         hwnd_tag_strip: null_mut(),
         hwnd_hist_btn: null_mut(),
@@ -9859,6 +10491,23 @@ fn main() {
             hIconSm: null_mut(),
         };
         RegisterClassExW(&tag_wc);
+
+        let mb_cls_name = wide("LighthingMenuBar");
+        let mb_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(menubar_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: mb_cls_name.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&mb_wc);
 
         let app_icon_big = load_app_icon(hinst, 32);
         let app_icon_sm = load_app_icon(hinst, 16);
@@ -10082,6 +10731,96 @@ mod tests {
         assert!(
             matches!(fitted.last().map(|t| t.kind), Some(SearchTagKind::Overflow(n)) if n >= 1),
             "expected trailing Overflow badge when constrained, got {fitted:?}"
+        );
+    }
+
+    #[test]
+    fn menu_mnemonic_parsing() {
+        assert_eq!(parse_menu_mnemonic("&File"), ("File".to_string(), Some(b'F' as u16)));
+        assert_eq!(parse_menu_mnemonic("文件(&F)"), ("文件(F)".to_string(), Some(b'F' as u16)));
+        assert_eq!(parse_menu_mnemonic("A && B"), ("A & B".to_string(), None));
+        assert_eq!(parse_menu_mnemonic("  ↑ v0.5.0  "), ("  ↑ v0.5.0  ".to_string(), None));
+    }
+
+    #[test]
+    fn side_dock_preview_preserves_main_pane_screen_coords() {
+        let strip = 10;
+        let preview_w_px = 380;
+        let main_w_goal = 900;
+        let closed_w = main_w_goal + strip;
+        let open_w = preview_w_px + strip + main_w_goal;
+        let content_h = 600;
+        let list_y = 52;
+        let list_h = content_h - list_y;
+
+        // Left dock: closed at x=500 -> open at x=500 - 380 = 120
+        let left_closed = compute_dock_rects(
+            closed_w,
+            content_h,
+            list_y,
+            list_h,
+            strip,
+            PreviewDock::Left,
+            false,
+            preview_w_px,
+            260,
+            260,
+            200,
+            140,
+        );
+        let left_open = compute_dock_rects(
+            open_w,
+            content_h,
+            list_y,
+            list_h,
+            strip,
+            PreviewDock::Left,
+            true,
+            preview_w_px,
+            260,
+            260,
+            200,
+            140,
+        );
+        assert_eq!(500 + left_closed.main_x, (500 - preview_w_px) + left_open.main_x);
+        assert_eq!(left_closed.main_w, left_open.main_w);
+        assert_eq!(left_open.preview_rect, Some((0, 0, preview_w_px, content_h)));
+        assert_eq!(left_open.splitter_rect, (preview_w_px, 0, strip, content_h));
+
+        // Right dock: closed at x=120 -> open at x=120
+        let right_closed = compute_dock_rects(
+            closed_w,
+            content_h,
+            list_y,
+            list_h,
+            strip,
+            PreviewDock::Right,
+            false,
+            preview_w_px,
+            260,
+            260,
+            200,
+            140,
+        );
+        let right_open = compute_dock_rects(
+            open_w,
+            content_h,
+            list_y,
+            list_h,
+            strip,
+            PreviewDock::Right,
+            true,
+            preview_w_px,
+            260,
+            260,
+            200,
+            140,
+        );
+        assert_eq!(120 + right_closed.main_x, 120 + right_open.main_x);
+        assert_eq!(right_closed.main_w, right_open.main_w);
+        assert_eq!(
+            right_open.preview_rect,
+            Some((main_w_goal + strip, 0, preview_w_px, content_h))
         );
     }
 }

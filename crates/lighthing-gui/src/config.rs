@@ -2288,6 +2288,26 @@ fn set_hkcu_run_entry(enabled: bool) -> Result<(), u32> {
 
 fn is_startup_task_registered() -> bool {
     use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+    let sub = to_wide_z(&format!(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\{STARTUP_TASK_NAME}"
+    ));
+    let mut hkey = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut hkey) } as u32;
+    if rc == 0 {
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        return true;
+    }
+    if rc == ERROR_FILE_NOT_FOUND {
+        return false;
+    }
+
     std::process::Command::new("schtasks.exe")
         .args(["/Query", "/TN", STARTUP_TASK_NAME])
         .creation_flags(CREATE_NO_WINDOW)

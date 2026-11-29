@@ -1681,6 +1681,7 @@ pub unsafe fn draw_update_badge_pill(
 }
 
 /// Paints the top-level Win32 menu bar natively in dark mode (and custom-draws the update pill tag in both themes).
+#[allow(dead_code)]
 pub unsafe fn handle_dark_menu_bar(
     hwnd: HWND,
     msg: u32,
@@ -1790,6 +1791,7 @@ pub unsafe fn handle_dark_menu_bar(
 }
 
 /// Covers the 1px bright system hairline Windows draws beneath the classic menu bar in dark mode.
+#[allow(dead_code)]
 pub unsafe fn fix_dark_menu_bar_bottom_line(hwnd: HWND, dark: bool) {
     if !dark {
         return;
