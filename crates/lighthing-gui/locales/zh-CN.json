@@ -262,9 +262,15 @@
 
   "opt.title": "选项设置 - Lighthing",
   "opt.tab.general": "常规",
-  "opt.tab.keyboard": "快捷键与热键",
-  "opt.tab.preview": "预览面板",
-  "opt.tab.indexes": "索引与排除",
+  "opt.tab.ui": "  界面与浮层",
+  "opt.tab.results": "  搜索结果",
+  "opt.tab.preview": "  预览面板",
+  "opt.tab.context_menu": "  右键菜单",
+  "opt.tab.keyboard": "  快捷键与热键",
+  "opt.tab.history": "历史记录",
+  "opt.tab.indexes": "索引",
+  "opt.tab.exclude": "  排除规则",
+  "opt.tab.advanced": "高级 / 同步节流",
 
   "preview.empty": "选择文件或文件夹以预览",
   "preview.loading": "正在加载预览...",

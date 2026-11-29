@@ -262,9 +262,15 @@
 
   "opt.title": "Options - Lighthing",
   "opt.tab.general": "General",
-  "opt.tab.keyboard": "Keyboard",
-  "opt.tab.preview": "Preview",
-  "opt.tab.indexes": "Indexes & Exclude",
+  "opt.tab.ui": "  UI",
+  "opt.tab.results": "  Results",
+  "opt.tab.preview": "  Preview",
+  "opt.tab.context_menu": "  Context Menu",
+  "opt.tab.keyboard": "  Keyboard",
+  "opt.tab.history": "History",
+  "opt.tab.indexes": "Indexes",
+  "opt.tab.exclude": "  Exclude",
+  "opt.tab.advanced": "Advanced",
 
   "preview.empty": "Select a file or folder to preview",
   "preview.loading": "Loading preview...",

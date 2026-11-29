@@ -4868,6 +4868,7 @@ unsafe fn update_osd_from_live_keys(st: &mut GuiState) {
             mod_kind,
             &st.cfg.shortcuts,
             st.dark,
+            st.cfg.shortcut_osd_opacity,
             is_zh,
             st.cfg.quick_select_alt_mode,
             dpi,
@@ -6861,6 +6862,13 @@ unsafe extern "system" fn wnd_proc(
                     let theme_changed = old_cfg.theme != new_cfg.theme
                         || old_cfg.highlight_style != new_cfg.highlight_style;
                     let sb_changed = old_cfg.status_bar_style != new_cfg.status_bar_style;
+                    let menu_bar_changed = old_cfg.show_menu_bar != new_cfg.show_menu_bar;
+                    let status_bar_vis_changed = old_cfg.show_status_bar != new_cfg.show_status_bar;
+                    let quick_col_changed = old_cfg.show_quick_select_col != new_cfg.show_quick_select_col;
+                    let quick_mode_changed = old_cfg.quick_select_alt_mode != new_cfg.quick_select_alt_mode;
+                    let ontop_changed = old_cfg.always_on_top != new_cfg.always_on_top;
+                    let pinyin_changed = old_cfg.pinyin_search != new_cfg.pinyin_search;
+                    let filter_ind_changed = old_cfg.filter_indicator != new_cfg.filter_indicator;
                     let preview_vis_changed = old_cfg.show_preview_panel != new_cfg.show_preview_panel;
                     let preview_cfg_changed = old_cfg.preview_panel_width != new_cfg.preview_panel_width
                         || old_cfg.preview_panel_height != new_cfg.preview_panel_height
@@ -6873,13 +6881,19 @@ unsafe extern "system" fn wnd_proc(
                     let filter_pos_changed = old_cfg.filter_position != new_cfg.filter_position
                         || old_cfg.show_filter_bar != new_cfg.show_filter_bar;
                     let mode_changed = old_cfg.storage_mode != new_cfg.storage_mode;
-                    let query_changed = old_cfg.folders_first != new_cfg.folders_first;
+                    let query_changed = old_cfg.folders_first != new_cfg.folders_first
+                        || old_cfg.future_mtime_sort != new_cfg.future_mtime_sort
+                        || pinyin_changed;
                     let sync_changed = old_cfg.auto_refresh != new_cfg.auto_refresh
                         || old_cfg.watched_drives != new_cfg.watched_drives
-                        || old_cfg.exclude != new_cfg.exclude;
+                        || old_cfg.exclude != new_cfg.exclude
+                        || old_cfg.sync_throttle != new_cfg.sync_throttle;
 
                     st.cfg = new_cfg;
                     st.mode = st.cfg.storage_mode;
+                    if pinyin_changed {
+                        st.pinyin = st.cfg.pinyin_search;
+                    }
 
                     if let Some(t) = st.tray.as_mut() {
                         let errs = t.update_all_hotkeys(
@@ -6914,11 +6928,29 @@ unsafe extern "system" fn wnd_proc(
                     } else {
                         rebuild_and_apply_menu(st);
                     }
+                    if menu_bar_changed {
+                        SetMenu(
+                            st.hwnd_main,
+                            if st.cfg.show_menu_bar { st.hmenu_main } else { null_mut() },
+                        );
+                        DrawMenuBar(st.hwnd_main);
+                    }
                     if theme_changed {
                         st.rebuild_brushes_and_theme();
                     }
                     if font_changed {
                         st.rebuild_ui_fonts();
+                    }
+                    if quick_col_changed {
+                        let dpi = window_dpi(st.hwnd_main);
+                        let w = if st.cfg.show_quick_select_col { scale(28, dpi) } else { 0 };
+                        SendMessageW(st.hwnd_list, LVM_SETCOLUMNWIDTH, 1, w as LPARAM);
+                        auto_fit_path_column(st);
+                    } else if quick_mode_changed && !st.hwnd_list.is_null() {
+                        InvalidateRect(st.hwnd_list, null(), 0);
+                    }
+                    if ontop_changed {
+                        st.sync_topmost();
                     }
                     if sb_changed && !st.hwnd_status.is_null() {
                         InvalidateRect(st.hwnd_status, null(), 0);
@@ -6948,8 +6980,21 @@ unsafe extern "system" fn wnd_proc(
                         let target_vis = st.cfg.show_preview_panel;
                         st.cfg.show_preview_panel = old_cfg.show_preview_panel;
                         set_preview_panel_visible(st, target_vis);
-                    } else if preview_cfg_changed || filter_pos_changed {
+                    } else if preview_cfg_changed
+                        || filter_pos_changed
+                        || menu_bar_changed
+                        || status_bar_vis_changed
+                        || filter_ind_changed
+                    {
                         layout_children(st);
+                        if menu_bar_changed || status_bar_vis_changed {
+                            RedrawWindow(
+                                st.hwnd_main,
+                                null(),
+                                null_mut(),
+                                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                            );
+                        }
                         if st.cfg.show_preview_panel && preview_cfg_changed {
                             refresh_preview_now(st, true);
                         }
@@ -6969,6 +7014,25 @@ unsafe extern "system" fn wnd_proc(
                         &st.cfg.global_hotkey_show,
                         &st.cfg.global_hotkey_new,
                     );
+                }
+            }
+            0
+        }
+        options_dlg::WM_OPTIONS_ACTION => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                match wparam {
+                    options_dlg::OPT_ACT_REBUILD_NTFS => handle_command(st, CMD_INDEX_REBUILD_NTFS),
+                    options_dlg::OPT_ACT_REBUILD_SCAN => handle_command(st, CMD_INDEX_REBUILD_SCAN),
+                    options_dlg::OPT_ACT_COMPACT => handle_command(st, CMD_INDEX_COMPACT),
+                    options_dlg::OPT_ACT_OPEN_RUN_HIST => handle_command(st, CMD_TOOLS_RUN_HISTORY),
+                    options_dlg::OPT_ACT_CLEAR_SEARCH_HIST => {
+                        st.search_history.clear();
+                        st.search_hist_cursor = None;
+                        save_search_history(&st.search_history);
+                    }
+                    options_dlg::OPT_ACT_OPEN_INI => handle_command(st, CMD_TOOLS_EDIT_CONFIG),
+                    _ => {}
                 }
             }
             0

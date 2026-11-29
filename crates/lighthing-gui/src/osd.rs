@@ -585,6 +585,21 @@ pub fn build_osd_payload(
     OsdPayload { badge, hint, columns }
 }
 
+pub(crate) fn compute_osd_alphas(dark: bool, opacity_pct: u8) -> (f32, f32, f32) {
+    let base = (opacity_pct.clamp(10, 95) as f32) / 100.0;
+    if dark {
+        let glass = base;
+        let rim = (0.20 + base * 0.30).clamp(0.22, 0.55);
+        let key = (base + 0.14).clamp(0.28, 0.92);
+        (glass, rim, key)
+    } else {
+        let glass = (base + 0.06).clamp(0.16, 0.95);
+        let rim = (0.18 + base * 0.25).clamp(0.20, 0.50);
+        let key = (base + 0.20).clamp(0.36, 0.94);
+        (glass, rim, key)
+    }
+}
+
 pub struct ShortcutOsd {
     hwnd: HWND,
     visible: bool,
@@ -665,6 +680,7 @@ impl ShortcutOsd {
         mod_kind: OsdModifier,
         sc: &ShortcutConfig,
         dark: bool,
+        opacity_pct: u8,
         is_zh: bool,
         quick_select_mode: u8,
         dpi: u32,
@@ -743,9 +759,10 @@ impl ShortcutOsd {
             }
         }
 
+        let opacity_clamped = opacity_pct.clamp(10, 95);
         let key = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{sig:016x}",
-            mod_kind, dark, is_zh, dpi, quick_select_mode, osd_w, osd_h, ox, oy
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{sig:016x}",
+            mod_kind, dark, opacity_clamped, is_zh, dpi, quick_select_mode, osd_w, osd_h, ox, oy
         );
         if self.visible && self.last_render_key == key {
             return;
@@ -759,31 +776,32 @@ impl ShortcutOsd {
                 return;
             };
 
-            let (glass_bg, glass_alpha, rim_col, rim_alpha, accent, fg_main, fg_sub, key_bg, key_alpha, outline_col, outline_alpha) =
+            let (glass_alpha, rim_alpha, key_alpha) = compute_osd_alphas(dark, opacity_clamped);
+            let (glass_bg, rim_col, accent, fg_main, fg_sub, key_bg, outline_col, outline_alpha) =
                 match (dark, mod_kind) {
                     (true, OsdModifier::Alt) => (
-                        rgb(10, 14, 22), 0.22f32, rgb(255, 255, 255), 0.28f32,
-                        rgb(56, 189, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 24, 38), 0.34f32,
+                        rgb(10, 14, 22), rgb(255, 255, 255),
+                        rgb(56, 189, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 24, 38),
                         rgb(4, 7, 12), 0.78f32,
                     ),
                     (true, OsdModifier::AltShift) => (
-                        rgb(12, 14, 24), 0.22f32, rgb(255, 255, 255), 0.28f32,
-                        rgb(129, 140, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(20, 22, 44), 0.34f32,
+                        rgb(12, 14, 24), rgb(255, 255, 255),
+                        rgb(129, 140, 248), rgb(248, 250, 252), rgb(226, 232, 240), rgb(20, 22, 44),
                         rgb(4, 7, 12), 0.78f32,
                     ),
                     (true, OsdModifier::Ctrl) => (
-                        rgb(10, 18, 20), 0.22f32, rgb(255, 255, 255), 0.28f32,
-                        rgb(52, 211, 153), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 32, 28), 0.34f32,
+                        rgb(10, 18, 20), rgb(255, 255, 255),
+                        rgb(52, 211, 153), rgb(248, 250, 252), rgb(226, 232, 240), rgb(14, 32, 28),
                         rgb(4, 7, 12), 0.78f32,
                     ),
                     (true, OsdModifier::CtrlShift) => (
-                        rgb(20, 16, 10), 0.22f32, rgb(255, 255, 255), 0.28f32,
-                        rgb(251, 191, 36), rgb(248, 250, 252), rgb(226, 232, 240), rgb(34, 26, 12), 0.34f32,
+                        rgb(20, 16, 10), rgb(255, 255, 255),
+                        rgb(251, 191, 36), rgb(248, 250, 252), rgb(226, 232, 240), rgb(34, 26, 12),
                         rgb(4, 7, 12), 0.78f32,
                     ),
                     (false, _) => (
-                        rgb(245, 248, 253), 0.28f32, rgb(15, 23, 42), 0.24f32,
-                        rgb(37, 99, 235), rgb(15, 23, 42), rgb(51, 65, 85), rgb(255, 255, 255), 0.46f32,
+                        rgb(245, 248, 253), rgb(15, 23, 42),
+                        rgb(37, 99, 235), rgb(15, 23, 42), rgb(51, 65, 85), rgb(255, 255, 255),
                         rgb(255, 255, 255), 0.86f32,
                     ),
                 };
@@ -875,7 +893,7 @@ impl ShortcutOsd {
                 badge_rc.bottom as f32 - 1.0,
                 scale(5, dpi) as f32,
                 accent,
-                0.20,
+                0.22,
             );
             cv.stroke_round_rect_premul(
                 badge_rc.left as f32,
@@ -1010,13 +1028,26 @@ mod tests {
 
     #[test]
     fn layered_canvas_premul_glass_keeps_alpha_translucent() {
+        let (g0, _, _) = compute_osd_alphas(true, 0);
+        assert!((g0 - 0.10).abs() < 0.001);
+        let (g100, _, _) = compute_osd_alphas(true, 100);
+        assert!((g100 - 0.95).abs() < 0.001);
+
+        let (g33, _, _) = compute_osd_alphas(true, 33);
+        let (g60, _, _) = compute_osd_alphas(true, 60);
+
         unsafe {
             let dc = windows_sys::Win32::Graphics::Gdi::GetDC(null_mut());
             let mut cv = LayeredCanvas::new(dc, 64, 32).unwrap();
-            cv.fill_round_rect_premul(0.0, 0.0, 64.0, 32.0, 4.0, rgb(10, 14, 22), 0.22);
+            cv.fill_round_rect_premul(0.0, 0.0, 64.0, 32.0, 4.0, rgb(10, 14, 22), g33);
             let center_idx = (16 * 64 + 32) * 4;
             let a = *cv.pixels.add(center_idx + 3);
-            assert!((45..=70).contains(&a), "expected ultra-clear ~22% glass alpha (~56), got {a}");
+            assert!((76..=92).contains(&a), "expected default 33% glass alpha (~84), got {a}");
+
+            let mut cv60 = LayeredCanvas::new(dc, 64, 32).unwrap();
+            cv60.fill_round_rect_premul(0.0, 0.0, 64.0, 32.0, 4.0, rgb(10, 14, 22), g60);
+            let a60 = *cv60.pixels.add(center_idx + 3);
+            assert!((145..=162).contains(&a60), "expected 60% glass alpha (~153), got {a60}");
 
             let mut cv_txt = LayeredCanvas::new(dc, 80, 28).unwrap();
             let rc = RECT { left: 4, top: 2, right: 76, bottom: 26 };

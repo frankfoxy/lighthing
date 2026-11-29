@@ -182,6 +182,7 @@ pub struct AppConfig {
     pub global_hotkey_new: String,
     pub show_preview_panel: bool,
     pub show_shortcut_osd: bool,
+    pub shortcut_osd_opacity: u8,
     pub preview_side: PreviewDock,
     pub preview_panel_width: i32,
     pub preview_panel_height: i32,
@@ -517,6 +518,7 @@ impl Default for AppConfig {
             show_status_bar: true,
             show_quick_select_col: true,
             show_shortcut_osd: true,
+            shortcut_osd_opacity: 33,
             pinyin_search: true,
             match_case: false,
             whole_mode: WholeMatchMode::Off,
@@ -684,6 +686,11 @@ impl AppConfig {
             "show_shortcut_osd" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.show_shortcut_osd = b;
+                }
+            }
+            "shortcut_osd_opacity" => {
+                if let Ok(v) = val.trim().parse::<u8>() {
+                    self.shortcut_osd_opacity = v.clamp(10, 95);
                 }
             }
             "show_status_bar" => {
@@ -1198,6 +1205,8 @@ filter_position = {filter_pos}
 show_menu_bar = {}
 show_filter_bar = {}
 show_shortcut_osd = {}
+; 10..95 (default 33)
+shortcut_osd_opacity = {}
 show_status_bar = {}
 show_quick_select_col = {}
 pinyin_search = {}
@@ -1316,6 +1325,7 @@ include_only_files = {}
             self.show_menu_bar,
             self.show_filter_bar,
             self.show_shortcut_osd,
+            self.shortcut_osd_opacity.clamp(10, 95),
             self.show_status_bar,
             self.show_quick_select_col,
             self.pinyin_search,
@@ -1661,6 +1671,7 @@ mod tests {
             global_hotkey_show: "Ctrl+Shift+Space".into(),
             global_hotkey_new: "Win+`".into(),
             show_preview_panel: true,
+            shortcut_osd_opacity: 45,
             preview_side: PreviewDock::Bottom,
             preview_panel_width: 440,
             preview_panel_height: 300,
