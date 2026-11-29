@@ -8,10 +8,13 @@ use windows_sys::core::{GUID, HRESULT, PCSTR, PCWSTR};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::Ole::{
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    ILCreateFromPathW, ILFindLastID, ILFree, SHBindToParent, SHParseDisplayName,
+    ILCreateFromPathW, ILFindLastID, ILFree, SHBindToParent, SHDoDragDrop, SHParseDisplayName,
     CMINVOKECOMMANDINFOEX, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN,
     CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN,
 };
@@ -39,7 +42,10 @@ const IID_ISHELLFOLDER: GUID = GUID::from_u128(0x000214E6_0000_0000_C000_0000000
 const IID_ICONTEXTMENU: GUID = GUID::from_u128(0x000214E4_0000_0000_C000_000000000046);
 const IID_ICONTEXTMENU2: GUID = GUID::from_u128(0x000214F4_0000_0000_C000_000000000046);
 const IID_ICONTEXTMENU3: GUID = GUID::from_u128(0xBCFCE0A0_EC17_11D0_8D10_00A0C90F2719);
+const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010E_0000_0000_C000_000000000046);
 const BHID_SFUIOBJECT: GUID = GUID::from_u128(0x3981e225_f559_11d3_8e3a_00c04f6837d5);
+const BHID_DATAOBJECT: GUID = GUID::from_u128(0xB8C0BD9F_ED24_455C_83E6_D5390C4FE8C4);
+const DRAGDROP_S_DROP: i32 = 0x0004_0100;
 
 #[link(name = "shell32")]
 extern "system" {
@@ -707,6 +713,128 @@ pub fn show_explorer_context_menu(
     }
 }
 
+unsafe fn resolve_data_object(hwnd: HWND, paths: &[String]) -> *mut c_void {
+    let mut abs_pidls = PidlList::new();
+    for raw in paths {
+        let norm = normalize_shell_path(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        let pidl = path_to_pidl(&norm);
+        if !pidl.is_null() {
+            abs_pidls.items.push((norm, pidl));
+        }
+    }
+    if abs_pidls.items.is_empty() {
+        return null_mut();
+    }
+
+    let raw_pidls: Vec<*const ITEMIDLIST> = abs_pidls
+        .items
+        .iter()
+        .map(|(_, p)| *p as *const ITEMIDLIST)
+        .collect();
+    let mut item_array: *mut c_void = null_mut();
+    let hr_arr = SHCreateShellItemArrayFromIDLists(
+        raw_pidls.len() as u32,
+        raw_pidls.as_ptr(),
+        &mut item_array,
+    );
+    if hr_arr >= 0 && !item_array.is_null() {
+        let vtbl = *(item_array as *const *const IShellItemArrayVtbl);
+        let mut pdata: *mut c_void = null_mut();
+        let hr_bind = ((*vtbl).bind_to_handler)(
+            item_array,
+            null_mut(),
+            &BHID_DATAOBJECT,
+            &IID_IDATAOBJECT,
+            &mut pdata,
+        );
+        com_release(item_array);
+        if hr_bind >= 0 && !pdata.is_null() {
+            return pdata;
+        }
+    }
+
+    // Fallback for single item or same-parent selection via IShellFolder::GetUIObjectOf
+    let first_parent = Path::new(&abs_pidls.items[0].0)
+        .parent()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let all_same_parent = abs_pidls.items.len() <= 1
+        || abs_pidls.items[1..].iter().all(|(p, _)| {
+            Path::new(p)
+                .parent()
+                .map(|par| par.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default()
+                == first_parent
+        });
+    if all_same_parent {
+        let mut pf: *mut c_void = null_mut();
+        let mut first_child: *mut ITEMIDLIST = null_mut();
+        let hr = SHBindToParent(
+            abs_pidls.items[0].1 as *const ITEMIDLIST,
+            &IID_ISHELLFOLDER,
+            &mut pf,
+            &mut first_child,
+        );
+        if hr >= 0 && !pf.is_null() {
+            let mut children: Vec<*const ITEMIDLIST> = Vec::with_capacity(abs_pidls.items.len());
+            for (_, pidl) in &abs_pidls.items {
+                let child = ILFindLastID(*pidl as *const ITEMIDLIST);
+                if !child.is_null() {
+                    children.push(child);
+                }
+            }
+            let mut pdata: *mut c_void = null_mut();
+            if !children.is_empty() {
+                let sf_vtbl = *(pf as *const *const IShellFolderVtbl);
+                let _ = ((*sf_vtbl).get_ui_object_of)(
+                    pf,
+                    hwnd,
+                    children.len() as u32,
+                    children.as_ptr(),
+                    &IID_IDATAOBJECT,
+                    null_mut(),
+                    &mut pdata,
+                );
+            }
+            com_release(pf);
+            if !pdata.is_null() {
+                return pdata;
+            }
+        }
+    }
+
+    null_mut()
+}
+
+pub fn start_file_drag_drop(hwnd: HWND, paths: &[String]) -> Option<DROPEFFECT> {
+    if paths.is_empty() {
+        return None;
+    }
+    unsafe {
+        let pdata = resolve_data_object(hwnd, paths);
+        if pdata.is_null() {
+            return None;
+        }
+        let mut out_effect: DROPEFFECT = 0;
+        let hr = SHDoDragDrop(
+            hwnd,
+            pdata,
+            null_mut(),
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            &mut out_effect,
+        );
+        com_release(pdata);
+        if hr == DRAGDROP_S_DROP {
+            Some(out_effect)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +952,45 @@ mod tests {
 
             let _ = fs::remove_dir_all(&base);
             release_shell_cache();
+            if co_ok {
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn drag_drop_data_object_resolves_for_single_folder_and_cross_folder_files() {
+        let _guard = SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let co_ok = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+            let base = std::env::temp_dir().join("lighthing_drag_drop_test");
+            let sub_a = base.join("a");
+            let sub_b = base.join("b");
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&sub_a).unwrap();
+            fs::create_dir_all(&sub_b).unwrap();
+            let f1 = sub_a.join("drag1.txt");
+            let f2 = sub_b.join("drag2.txt");
+            fs::write(&f1, b"hello").unwrap();
+            fs::write(&f2, b"world").unwrap();
+
+            for sel in [
+                vec![f1.to_string_lossy().into_owned()],
+                vec![sub_a.to_string_lossy().into_owned()],
+                vec![
+                    f1.to_string_lossy().into_owned(),
+                    f2.to_string_lossy().into_owned(),
+                ],
+            ] {
+                let pdata = resolve_data_object(null_mut(), &sel);
+                assert!(
+                    !pdata.is_null(),
+                    "Expected valid IDataObject for drag-drop selection {sel:?}"
+                );
+                com_release(pdata);
+            }
+
+            let _ = fs::remove_dir_all(&base);
             if co_ok {
                 CoUninitialize();
             }

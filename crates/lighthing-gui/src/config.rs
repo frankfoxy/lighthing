@@ -149,6 +149,13 @@ pub struct AppConfig {
     pub context_menu_mode: ContextMenuMode,
     pub shell_menu_warmup: bool,
     pub global_hotkey: String,
+    pub global_hotkey_show: String,
+    pub global_hotkey_new: String,
+    pub show_preview_panel: bool,
+    pub preview_panel_width: i32,
+    pub preview_shell_handler: bool,
+    pub preview_max_text_kb: usize,
+    pub preview_auto_fit_path: bool,
     pub auto_refresh: bool,
     pub watched_drives: String,
     pub custom_folders: Vec<String>,
@@ -395,6 +402,8 @@ pub struct ShortcutConfig {
     pub sort_size: String,
     pub sort_modified: String,
     pub refresh: String,
+    pub toggle_preview: String,
+    pub open_options: String,
     pub new_window: String,
     pub export_results: String,
     pub close_window: String,
@@ -427,6 +436,8 @@ impl Default for ShortcutConfig {
             sort_size: String::from("Ctrl+3"),
             sort_modified: String::from("Ctrl+4"),
             refresh: String::from("F5"),
+            toggle_preview: String::from("Alt+P"),
+            open_options: String::from("Ctrl+P"),
             new_window: String::from("Ctrl+N"),
             export_results: String::from("Ctrl+S"),
             close_window: String::from("Ctrl+Shift+W"),
@@ -469,6 +480,13 @@ impl Default for AppConfig {
             context_menu_mode: ContextMenuMode::Full,
             shell_menu_warmup: true,
             global_hotkey: String::from("Alt+Shift+Space"),
+            global_hotkey_show: String::from("none"),
+            global_hotkey_new: String::from("none"),
+            show_preview_panel: false,
+            preview_panel_width: 380,
+            preview_shell_handler: true,
+            preview_max_text_kb: 128,
+            preview_auto_fit_path: true,
             auto_refresh: true,
             watched_drives: String::from("auto"),
             custom_folders: Vec::new(),
@@ -750,6 +768,37 @@ impl AppConfig {
             "global_hotkey" => {
                 self.global_hotkey = val.trim().to_string();
             }
+            "global_hotkey_show" => {
+                self.global_hotkey_show = val.trim().to_string();
+            }
+            "global_hotkey_new" => {
+                self.global_hotkey_new = val.trim().to_string();
+            }
+            "show_preview_panel" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.show_preview_panel = b;
+                }
+            }
+            "preview_panel_width" => {
+                if let Ok(n) = val.parse::<i32>() {
+                    self.preview_panel_width = n.clamp(200, 1200);
+                }
+            }
+            "preview_shell_handler" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.preview_shell_handler = b;
+                }
+            }
+            "preview_max_text_kb" => {
+                if let Ok(n) = val.parse::<usize>() {
+                    self.preview_max_text_kb = n.clamp(16, 1024);
+                }
+            }
+            "preview_auto_fit_path" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.preview_auto_fit_path = b;
+                }
+            }
             "auto_refresh" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.auto_refresh = b;
@@ -797,6 +846,14 @@ impl AppConfig {
             self.global_hotkey = val.trim().to_string();
             return;
         }
+        if key == "global_hotkey_show" {
+            self.global_hotkey_show = val.trim().to_string();
+            return;
+        }
+        if key == "global_hotkey_new" {
+            self.global_hotkey_new = val.trim().to_string();
+            return;
+        }
         let s = &mut self.shortcuts;
         let dst = match key {
             "toggle_folder_only" => &mut s.toggle_folder_only,
@@ -822,6 +879,8 @@ impl AppConfig {
             "sort_size" => &mut s.sort_size,
             "sort_modified" => &mut s.sort_modified,
             "refresh" => &mut s.refresh,
+            "toggle_preview" => &mut s.toggle_preview,
+            "open_options" => &mut s.open_options,
             "new_window" => &mut s.new_window,
             "export_results" => &mut s.export_results,
             "close_window" => &mut s.close_window,
@@ -1016,6 +1075,11 @@ always_on_top = {ontop}
 ; full | fast
 context_menu_mode = {ctx_mode}
 shell_menu_warmup = {}
+show_preview_panel = {}
+preview_panel_width = {}
+preview_shell_handler = {}
+preview_max_text_kb = {}
+preview_auto_fit_path = {}
 auto_refresh = {}
 ; auto (all fixed local NTFS/non-removable drives) or comma-separated letters e.g. C,D,E
 watched_drives = {}
@@ -1024,6 +1088,8 @@ recent_indexes = {recent_joined}
 
 [Shortcuts]
 global_hotkey = {}
+global_hotkey_show = {}
+global_hotkey_new = {}
 toggle_folder_only = {}
 toggle_match_path = {}
 toggle_whole_word = {}
@@ -1047,6 +1113,8 @@ sort_path = {}
 sort_size = {}
 sort_modified = {}
 refresh = {}
+toggle_preview = {}
+open_options = {}
 new_window = {}
 export_results = {}
 close_window = {}
@@ -1092,9 +1160,16 @@ include_only_files = {}
             self.quick_select_alt_mode,
             self.terminal_cmd,
             self.shell_menu_warmup,
+            self.show_preview_panel,
+            self.preview_panel_width.clamp(200, 1200),
+            self.preview_shell_handler,
+            self.preview_max_text_kb.clamp(16, 1024),
+            self.preview_auto_fit_path,
             self.auto_refresh,
             self.watched_drives,
             self.global_hotkey,
+            self.global_hotkey_show,
+            self.global_hotkey_new,
             sc.toggle_folder_only,
             sc.toggle_match_path,
             sc.toggle_whole_word,
@@ -1118,6 +1193,8 @@ include_only_files = {}
             sc.sort_size,
             sc.sort_modified,
             sc.refresh,
+            sc.toggle_preview,
+            sc.open_options,
             sc.new_window,
             sc.export_results,
             sc.close_window,
@@ -1153,6 +1230,78 @@ include_only_files = {}
     }
 }
 
+const STARTUP_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_VALUE_NAME: &str = "Lighthing";
+
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn is_run_at_startup() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ,
+    };
+    unsafe {
+        let sub = to_wide_z(STARTUP_RUN_SUBKEY);
+        let name = to_wide_z(STARTUP_VALUE_NAME);
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut cb: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut cb,
+        );
+        RegCloseKey(hkey);
+        rc == 0 && cb > 0
+    }
+}
+
+pub fn set_run_at_startup(enabled: bool) -> Result<(), u32> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_SZ,
+    };
+    unsafe {
+        let sub = to_wide_z(STARTUP_RUN_SUBKEY);
+        let name = to_wide_z(STARTUP_VALUE_NAME);
+        let mut hkey = std::ptr::null_mut();
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_WRITE, &mut hkey);
+        if rc != 0 {
+            return Err(rc);
+        }
+        let res = if enabled {
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lighthing-gui.exe"));
+            let cmd = format!("\"{}\" --minimized", exe.display());
+            let wide = to_wide_z(&cmd);
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            RegSetValueExW(
+                hkey,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
+        } else {
+            let del = RegDeleteValueW(hkey, name.as_ptr());
+            // ERROR_FILE_NOT_FOUND (2) is fine when already absent
+            if del == 2 { 0 } else { del }
+        };
+        RegCloseKey(hkey);
+        if res == 0 {
+            Ok(())
+        } else {
+            Err(res)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1172,6 +1321,13 @@ mod tests {
             context_menu_mode: ContextMenuMode::Fast,
             shell_menu_warmup: false,
             global_hotkey: "Ctrl+Alt+Space".into(),
+            global_hotkey_show: "Ctrl+Shift+Space".into(),
+            global_hotkey_new: "Win+`".into(),
+            show_preview_panel: true,
+            preview_panel_width: 440,
+            preview_shell_handler: false,
+            preview_max_text_kb: 256,
+            preview_auto_fit_path: false,
             auto_refresh: false,
             watched_drives: "C,D".into(),
             custom_folders: vec![r"E:\Work".into(), r"F:\Media".into()],
@@ -1244,5 +1400,8 @@ mod tests {
         assert!(win_chord.matches_full(true, false, false, true, 0x7B));
         assert_eq!(win_chord.format(), "Ctrl+Win+F12");
         assert_eq!(KeyChord::parse("Alt+`").unwrap().format(), "Alt+`");
+        let win_grave = KeyChord::parse("Win+`").unwrap();
+        assert!(win_grave.matches_full(false, false, false, true, 0xC0));
+        assert_eq!(win_grave.format(), "Win+`");
     }
 }

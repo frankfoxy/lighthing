@@ -21,6 +21,8 @@ const MOD_NOREPEAT: u32 = 0x4000;
 
 pub const WM_TRAY: u32 = WM_APP + 2;
 pub const HOTKEY_TOGGLE_ID: i32 = 1;
+pub const HOTKEY_SHOW_ID: i32 = 2;
+pub const HOTKEY_NEW_ID: i32 = 3;
 pub const CMD_TRAY_SHOW: usize = 9001;
 pub const CMD_TRAY_EXIT: usize = 9002;
 
@@ -28,7 +30,9 @@ pub struct TrayHandle {
     hwnd: HWND,
     icon: HICON,
     added: bool,
-    hotkey_registered: bool,
+    hotkey_toggle_reg: bool,
+    hotkey_show_reg: bool,
+    hotkey_new_reg: bool,
 }
 
 fn format_tray_tip(hotkey_spec: &str) -> String {
@@ -48,8 +52,33 @@ fn fill_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
     }
 }
 
+fn register_single_hotkey(hwnd: HWND, id: i32, spec: &str) -> Result<bool, u32> {
+    let Some(chord) = KeyChord::parse(spec) else {
+        return Ok(false);
+    };
+    let mut mods = MOD_NOREPEAT;
+    if chord.ctrl {
+        mods |= MOD_CONTROL;
+    }
+    if chord.alt {
+        mods |= MOD_ALT;
+    }
+    if chord.shift {
+        mods |= MOD_SHIFT;
+    }
+    if chord.win {
+        mods |= MOD_WIN;
+    }
+    let ok = unsafe { RegisterHotKey(hwnd, id, mods, chord.vk as u32) != 0 };
+    if ok {
+        Ok(true)
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
 impl TrayHandle {
-    pub fn init(hwnd: HWND, hotkey_spec: &str) -> Self {
+    pub fn init(hwnd: HWND, toggle_spec: &str, show_spec: &str, new_spec: &str) -> Self {
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -58,30 +87,45 @@ impl TrayHandle {
         nid.uCallbackMessage = WM_TRAY;
         let icon = unsafe { load_app_icon(GetModuleHandleW(null()), 16) };
         nid.hIcon = icon;
-        fill_tip(&mut nid, &format_tray_tip(hotkey_spec));
+        fill_tip(&mut nid, &format_tray_tip(toggle_spec));
 
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
         let mut handle = Self {
             hwnd,
             icon,
             added,
-            hotkey_registered: false,
+            hotkey_toggle_reg: false,
+            hotkey_show_reg: false,
+            hotkey_new_reg: false,
         };
-        let _ = handle.update_hotkey(hotkey_spec);
+        let _ = handle.update_all_hotkeys(toggle_spec, show_spec, new_spec);
         handle
     }
 
-    pub fn suspend_hotkey(&mut self) {
-        if self.hotkey_registered {
-            unsafe {
+    pub fn suspend_all_hotkeys(&mut self) {
+        unsafe {
+            if self.hotkey_toggle_reg {
                 let _ = UnregisterHotKey(self.hwnd, HOTKEY_TOGGLE_ID);
+                self.hotkey_toggle_reg = false;
             }
-            self.hotkey_registered = false;
+            if self.hotkey_show_reg {
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_SHOW_ID);
+                self.hotkey_show_reg = false;
+            }
+            if self.hotkey_new_reg {
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_NEW_ID);
+                self.hotkey_new_reg = false;
+            }
         }
     }
 
-    pub fn update_hotkey(&mut self, hotkey_spec: &str) -> Result<bool, u32> {
-        self.suspend_hotkey();
+    pub fn update_all_hotkeys(
+        &mut self,
+        toggle_spec: &str,
+        show_spec: &str,
+        new_spec: &str,
+    ) -> Vec<(&'static str, String, u32)> {
+        self.suspend_all_hotkeys();
 
         if self.added {
             let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -89,37 +133,26 @@ impl TrayHandle {
             nid.hWnd = self.hwnd;
             nid.uID = 1;
             nid.uFlags = NIF_TIP;
-            fill_tip(&mut nid, &format_tray_tip(hotkey_spec));
+            fill_tip(&mut nid, &format_tray_tip(toggle_spec));
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
         }
 
-        let Some(chord) = KeyChord::parse(hotkey_spec) else {
-            return Ok(false);
-        };
-        let mut mods = MOD_NOREPEAT;
-        if chord.ctrl {
-            mods |= MOD_CONTROL;
+        let mut failures = Vec::new();
+        match register_single_hotkey(self.hwnd, HOTKEY_TOGGLE_ID, toggle_spec) {
+            Ok(reg) => self.hotkey_toggle_reg = reg,
+            Err(err) => failures.push(("toggle", toggle_spec.to_string(), err)),
         }
-        if chord.alt {
-            mods |= MOD_ALT;
+        match register_single_hotkey(self.hwnd, HOTKEY_SHOW_ID, show_spec) {
+            Ok(reg) => self.hotkey_show_reg = reg,
+            Err(err) => failures.push(("show", show_spec.to_string(), err)),
         }
-        if chord.shift {
-            mods |= MOD_SHIFT;
+        match register_single_hotkey(self.hwnd, HOTKEY_NEW_ID, new_spec) {
+            Ok(reg) => self.hotkey_new_reg = reg,
+            Err(err) => failures.push(("new", new_spec.to_string(), err)),
         }
-        if chord.win {
-            mods |= MOD_WIN;
-        }
-        let ok = unsafe { RegisterHotKey(self.hwnd, HOTKEY_TOGGLE_ID, mods, chord.vk as u32) != 0 };
-        if ok {
-            self.hotkey_registered = true;
-            Ok(true)
-        } else {
-            let err = unsafe { GetLastError() };
-            self.hotkey_registered = false;
-            Err(err)
-        }
+        failures
     }
 
     pub fn show_context_menu(&self, show_label: &str, exit_label: &str) {
@@ -149,10 +182,8 @@ impl TrayHandle {
 
 impl Drop for TrayHandle {
     fn drop(&mut self) {
+        self.suspend_all_hotkeys();
         unsafe {
-            if self.hotkey_registered {
-                let _ = UnregisterHotKey(self.hwnd, HOTKEY_TOGGLE_ID);
-            }
             if self.added {
                 let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                 nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;

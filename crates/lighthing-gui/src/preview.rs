@@ -1,0 +1,2895 @@
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Once, OnceLock};
+use std::thread;
+
+use windows_sys::core::{GUID, PCWSTR};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Globalization::MultiByteToWideChar;
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDIBits, GetObjectW,
+    GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, SelectObject, SetBkMode,
+    SetStretchBltMode, SetTextColor, StretchDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
+    HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
+};
+use windows_sys::Win32::Graphics::GdiPlus::{
+    BitmapData, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromScan0,
+    GdipCreateBitmapFromStream, GdipDeleteGraphics, GdipDisposeImage, GdipDrawImageRectI,
+    GdipGetImageGraphicsContext, GdipGetImageHeight, GdipGetImageWidth, GdipSetInterpolationMode,
+    GdiplusStartup, GdiplusStartupInput, GdiplusStartupOutput, GpBitmap, GpGraphics, GpImage,
+    ImageLockModeRead, InterpolationModeHighQualityBicubic, Rect as GpRect,
+};
+use windows_sys::Win32::System::Com::{
+    CLSIDFromString, CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::SetScrollInfo;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows_sys::Win32::UI::Shell::{
+    AssocQueryStringW, SHCreateItemFromParsingName, SHCreateMemStream, SHCreateStreamOnFileEx,
+    ASSOCF_INIT_DEFAULTTOSTAR, ASSOCSTR_SHELLEXTENSION, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SIIGBF_THUMBNAILONLY,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetScrollInfo, LoadCursorW, MoveWindow,
+    PostMessageW, RegisterClassExW, SetCursor, ShowWindow, CREATESTRUCTW, CS_DBLCLKS,
+    GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN,
+    SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE,
+    SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, WM_APP, WM_COMMAND, WM_CREATE, WM_ERASEBKGND,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_VSCROLL,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VSCROLL,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+use crate::config::AppConfig;
+use crate::i18n::I18n;
+use crate::theme::{
+    apply_control_theme, create_micro_font_bold, create_ui_font, create_ui_font_bold, rgb, scale,
+    wide, ThemePalette,
+};
+
+pub const WM_PREVIEW_READY: u32 = WM_APP + 17;
+
+const CLS_PREVIEW_PANE: &str = "LighthingPreviewPane";
+const CLS_SHELL_HOST: &str = "LighthingPreviewShellHost";
+static REG_PREVIEW_CLS: Once = Once::new();
+static GDIPLUS_TOKEN: OnceLock<usize> = OnceLock::new();
+
+const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
+const ASSOCF_NOTRUNCATE: u32 = 0x0000_0020;
+const STGM_READ: u32 = 0x0000_0000;
+const STGM_SHARE_DENY_NONE: u32 = 0x0000_0040;
+const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PREVIEW_LINES: usize = 1200;
+
+const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+const IID_ISHELLITEMIMAGEFACTORY: GUID = GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
+const IID_IPREVIEW_HANDLER: GUID = GUID::from_u128(0x8895b1c6_b41f_4c1c_a562_0d564250836f);
+const IID_IINITIALIZE_WITH_FILE: GUID = GUID::from_u128(0xb7d14566_0509_4cce_a71f_0a554233bd9b);
+const IID_IINITIALIZE_WITH_STREAM: GUID = GUID::from_u128(0xb824b49d_22ac_4161_ac8a_9916e8fa3f7f);
+const IID_IINITIALIZE_WITH_ITEM: GUID = GUID::from_u128(0x7f73be3f_fb79_493c_a6c7_7ee14e245841);
+
+#[repr(C)]
+struct IUnknownVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct ComPtr {
+    vtbl: *const IUnknownVtbl,
+}
+
+#[repr(C)]
+struct IShellItemImageFactoryVtbl {
+    base: IUnknownVtbl,
+    get_image: unsafe extern "system" fn(
+        this: *mut c_void,
+        size: SIZE,
+        flags: i32,
+        phbm: *mut HBITMAP,
+    ) -> i32,
+}
+
+#[repr(C)]
+struct IPreviewHandlerVtbl {
+    base: IUnknownVtbl,
+    set_window: unsafe extern "system" fn(this: *mut c_void, hwnd: HWND, prc: *const RECT) -> i32,
+    set_rect: unsafe extern "system" fn(this: *mut c_void, prc: *const RECT) -> i32,
+    do_preview: unsafe extern "system" fn(this: *mut c_void) -> i32,
+    unload: unsafe extern "system" fn(this: *mut c_void) -> i32,
+    set_focus: unsafe extern "system" fn(this: *mut c_void) -> i32,
+    query_focus: unsafe extern "system" fn(this: *mut c_void, phwnd: *mut HWND) -> i32,
+    translate_accelerator: unsafe extern "system" fn(this: *mut c_void, pmsg: *const c_void) -> i32,
+}
+
+#[repr(C)]
+struct IInitializeWithFileVtbl {
+    base: IUnknownVtbl,
+    initialize:
+        unsafe extern "system" fn(this: *mut c_void, psz_file_path: PCWSTR, grf_mode: u32) -> i32,
+}
+
+#[repr(C)]
+struct IInitializeWithStreamVtbl {
+    base: IUnknownVtbl,
+    initialize:
+        unsafe extern "system" fn(this: *mut c_void, pstream: *mut c_void, grf_mode: u32) -> i32,
+}
+
+#[repr(C)]
+struct IInitializeWithItemVtbl {
+    base: IUnknownVtbl,
+    initialize:
+        unsafe extern "system" fn(this: *mut c_void, psi: *mut c_void, grf_mode: u32) -> i32,
+}
+
+unsafe fn com_release(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        let obj = ptr as *const ComPtr;
+        ((*(*obj).vtbl).release)(ptr);
+    }
+}
+
+unsafe fn com_qi(ptr: *mut c_void, iid: &GUID) -> *mut c_void {
+    if ptr.is_null() {
+        return null_mut();
+    }
+    let mut out: *mut c_void = null_mut();
+    let obj = ptr as *const ComPtr;
+    let hr = ((*(*obj).vtbl).query_interface)(ptr, iid as *const GUID, &mut out);
+    if hr >= 0 && !out.is_null() {
+        out
+    } else {
+        null_mut()
+    }
+}
+
+fn ensure_gdiplus() -> bool {
+    *GDIPLUS_TOKEN.get_or_init(|| unsafe {
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            DebugEventCallback: 0,
+            SuppressBackgroundThread: 0,
+            SuppressExternalCodecs: 0,
+        };
+        let mut output = GdiplusStartupOutput::default();
+        let mut token: usize = 0;
+        let status = GdiplusStartup(&mut token, &input, &mut output);
+        if status == 0 {
+            token
+        } else {
+            0
+        }
+    }) != 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewModeOverride {
+    Auto,
+    ForceBuiltin,
+    ForceShell,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeLang {
+    Verilog,
+    Vhdl,
+    Tcl,
+    Rust,
+    Cpp,
+    Python,
+    JsTs,
+    GoJavaCs,
+    Json,
+    TomlIni,
+    Yaml,
+    Markup,
+    Markdown,
+    Shell,
+    Sql,
+    Plain,
+}
+
+impl CodeLang {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verilog => "Verilog / SV",
+            Self::Vhdl => "VHDL",
+            Self::Tcl => "Tcl / XDC",
+            Self::Rust => "Rust",
+            Self::Cpp => "C / C++",
+            Self::Python => "Python",
+            Self::JsTs => "JS / TS",
+            Self::GoJavaCs => "Go / Java / C#",
+            Self::Json => "JSON",
+            Self::TomlIni => "TOML / INI",
+            Self::Yaml => "YAML",
+            Self::Markup => "Markup",
+            Self::Markdown => "Markdown",
+            Self::Shell => "Shell / Script",
+            Self::Sql => "SQL",
+            Self::Plain => "Text",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewKind {
+    Folder,
+    Image,
+    Code(CodeLang),
+    ShellDoc,
+    Other,
+}
+
+pub fn classify_preview_kind(path: &Path, is_dir: bool) -> PreviewKind {
+    if is_dir {
+        return PreviewKind::Folder;
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "ico" | "jfif" => {
+            PreviewKind::Image
+        }
+        "v" | "sv" | "svh" | "vh" => PreviewKind::Code(CodeLang::Verilog),
+        "vhd" | "vhdl" => PreviewKind::Code(CodeLang::Vhdl),
+        "tcl" | "xdc" | "sdc" | "ucf" => PreviewKind::Code(CodeLang::Tcl),
+        "rs" => PreviewKind::Code(CodeLang::Rust),
+        "c" | "h" | "cpp" | "hpp" | "cc" | "cxx" | "ino" => PreviewKind::Code(CodeLang::Cpp),
+        "py" | "pyw" | "pyi" => PreviewKind::Code(CodeLang::Python),
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "vue" => PreviewKind::Code(CodeLang::JsTs),
+        "go" | "java" | "cs" | "kt" | "kts" | "swift" => PreviewKind::Code(CodeLang::GoJavaCs),
+        "json" | "jsonc" | "jsonl" => PreviewKind::Code(CodeLang::Json),
+        "toml" | "ini" | "cfg" | "conf" | "env" | "properties" => {
+            PreviewKind::Code(CodeLang::TomlIni)
+        }
+        "yaml" | "yml" => PreviewKind::Code(CodeLang::Yaml),
+        "xml" | "html" | "htm" | "xsd" | "xsl" | "css" | "scss" | "less" | "csproj" | "sln" => {
+            PreviewKind::Code(CodeLang::Markup)
+        }
+        "md" | "markdown" => PreviewKind::Code(CodeLang::Markdown),
+        "sh" | "bash" | "zsh" | "bat" | "cmd" | "ps1" | "psm1" => {
+            PreviewKind::Code(CodeLang::Shell)
+        }
+        "sql" => PreviewKind::Code(CodeLang::Sql),
+        "txt" | "log" | "csv" | "tsv" | "rst" | "tex" | "asm" | "s" | "ld" | "dts" | "dtsi"
+        | "mk" | "cmake" | "gitignore" | "gitattributes" | "editorconfig" | "diff" | "patch" => {
+            PreviewKind::Code(CodeLang::Plain)
+        }
+        "pdf" | "docx" | "doc" | "xlsx" | "xls" | "pptx" | "ppt" | "rtf" | "svg" | "vsdx"
+        | "eml" | "msg" | "epub" | "stl" | "gcode" => PreviewKind::ShellDoc,
+        _ => {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(
+                name.as_str(),
+                "makefile" | "cmakelists.txt" | "dockerfile" | "readme" | "license" | "cargo.lock"
+            ) {
+                PreviewKind::Code(CodeLang::Plain)
+            } else {
+                PreviewKind::Other
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    Normal,
+    Keyword,
+    TypeName,
+    StringLit,
+    Comment,
+    Number,
+    Preproc,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodedImage {
+    pub width: i32,
+    pub height: i32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub has_alpha: bool,
+    pub bgra: Vec<u8>,
+    pub source_label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderChildItem {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum PreviewContent {
+    Empty,
+    Loading,
+    Image(DecodedImage),
+    Code {
+        lines: Vec<Vec<(TokenKind, String)>>,
+        encoding: &'static str,
+        lang: CodeLang,
+        truncated: bool,
+        total_lines: usize,
+    },
+    Folder {
+        entries: Vec<FolderChildItem>,
+        shown: usize,
+        more: bool,
+    },
+    ShellActive {
+        handler_name: String,
+    },
+    MetaOnly {
+        reason: String,
+        hex_lines: Vec<String>,
+        thumb: Option<DecodedImage>,
+    },
+}
+
+pub struct PreviewWorkerResult {
+    pub gen: u64,
+    pub path: PathBuf,
+    pub shell_available: bool,
+    pub content: PreviewContent,
+}
+
+struct PreviewWorkerReq {
+    gen: u64,
+    path: PathBuf,
+    is_dir: bool,
+    size: u64,
+    max_dim: u32,
+    max_text_kb: usize,
+    shell_available: bool,
+}
+
+fn utf8_trim_tail_incomplete(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(e) => {
+            if e.error_len().is_none() {
+                &bytes[..e.valid_up_to()]
+            } else {
+                bytes
+            }
+        }
+    }
+}
+
+pub fn decode_text_bytes(bytes: &[u8]) -> Option<(String, &'static str)> {
+    if bytes.is_empty() {
+        return Some((String::new(), "UTF-8"));
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let body = utf8_trim_tail_incomplete(&bytes[3..]);
+        if let Ok(s) = std::str::from_utf8(body) {
+            return Some((s.to_string(), "UTF-8 BOM"));
+        }
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
+        let even = (bytes.len() - 2) & !1;
+        let units: Vec<u16> = bytes[2..2 + even]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some((String::from_utf16_lossy(&units), "UTF-16 LE"));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
+        let even = (bytes.len() - 2) & !1;
+        let units: Vec<u16> = bytes[2..2 + even]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Some((String::from_utf16_lossy(&units), "UTF-16 BE"));
+    }
+
+    let sniff_len = bytes.len().min(4096);
+    if bytes[..sniff_len].contains(&0) {
+        return None;
+    }
+
+    let trimmed = utf8_trim_tail_incomplete(bytes);
+    if let Ok(s) = std::str::from_utf8(trimmed) {
+        return Some((s.to_string(), "UTF-8"));
+    }
+
+    // Fallback: decode as Windows GBK / CP936
+    let wlen = unsafe {
+        MultiByteToWideChar(
+            936,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            null_mut(),
+            0,
+        )
+    };
+    if wlen > 0 {
+        let mut wbuf = vec![0u16; wlen as usize];
+        let got = unsafe {
+            MultiByteToWideChar(
+                936,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                wbuf.as_mut_ptr(),
+                wlen,
+            )
+        };
+        if got > 0 {
+            return Some((String::from_utf16_lossy(&wbuf[..got as usize]), "GBK"));
+        }
+    }
+
+    Some((String::from_utf8_lossy(bytes).into_owned(), "Lossy UTF-8"))
+}
+
+fn is_keyword(word: &str, lang: CodeLang) -> bool {
+    match lang {
+        CodeLang::Rust => matches!(
+            word,
+            "fn" | "let"
+                | "mut"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "for"
+                | "while"
+                | "loop"
+                | "if"
+                | "else"
+                | "match"
+                | "return"
+                | "use"
+                | "mod"
+                | "crate"
+                | "self"
+                | "super"
+                | "where"
+                | "async"
+                | "await"
+                | "const"
+                | "static"
+                | "unsafe"
+                | "type"
+                | "as"
+                | "in"
+                | "true"
+                | "false"
+        ),
+        CodeLang::Cpp => matches!(
+            word,
+            "if" | "else"
+                | "for"
+                | "while"
+                | "do"
+                | "switch"
+                | "case"
+                | "default"
+                | "return"
+                | "break"
+                | "continue"
+                | "class"
+                | "struct"
+                | "enum"
+                | "union"
+                | "public"
+                | "private"
+                | "protected"
+                | "virtual"
+                | "override"
+                | "const"
+                | "constexpr"
+                | "static"
+                | "inline"
+                | "template"
+                | "typename"
+                | "namespace"
+                | "using"
+                | "auto"
+                | "nullptr"
+                | "true"
+                | "false"
+        ),
+        CodeLang::Python => matches!(
+            word,
+            "def" | "class"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "while"
+                | "in"
+                | "not"
+                | "and"
+                | "or"
+                | "is"
+                | "return"
+                | "yield"
+                | "import"
+                | "from"
+                | "as"
+                | "with"
+                | "try"
+                | "except"
+                | "finally"
+                | "raise"
+                | "pass"
+                | "break"
+                | "continue"
+                | "lambda"
+                | "async"
+                | "await"
+                | "True"
+                | "False"
+                | "None"
+        ),
+        CodeLang::JsTs => matches!(
+            word,
+            "function"
+                | "const"
+                | "let"
+                | "var"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "switch"
+                | "case"
+                | "return"
+                | "import"
+                | "export"
+                | "from"
+                | "default"
+                | "class"
+                | "interface"
+                | "type"
+                | "extends"
+                | "implements"
+                | "async"
+                | "await"
+                | "try"
+                | "catch"
+                | "finally"
+                | "new"
+                | "true"
+                | "false"
+                | "null"
+                | "undefined"
+        ),
+        CodeLang::GoJavaCs => matches!(
+            word,
+            "func" | "package"
+                | "import"
+                | "var"
+                | "const"
+                | "type"
+                | "struct"
+                | "interface"
+                | "class"
+                | "public"
+                | "private"
+                | "protected"
+                | "static"
+                | "void"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "range"
+                | "switch"
+                | "case"
+                | "defer"
+                | "go"
+                | "select"
+                | "async"
+                | "await"
+                | "true"
+                | "false"
+                | "null"
+                | "nil"
+        ),
+        CodeLang::Verilog => matches!(
+            word,
+            "module"
+                | "endmodule"
+                | "input"
+                | "output"
+                | "inout"
+                | "wire"
+                | "reg"
+                | "logic"
+                | "bit"
+                | "byte"
+                | "int"
+                | "integer"
+                | "parameter"
+                | "localparam"
+                | "always"
+                | "always_ff"
+                | "always_comb"
+                | "always_latch"
+                | "begin"
+                | "end"
+                | "if"
+                | "else"
+                | "case"
+                | "casex"
+                | "casez"
+                | "endcase"
+                | "default"
+                | "for"
+                | "generate"
+                | "endgenerate"
+                | "genvar"
+                | "assign"
+                | "posedge"
+                | "negedge"
+                | "function"
+                | "endfunction"
+                | "task"
+                | "endtask"
+                | "interface"
+                | "endinterface"
+                | "typedef"
+                | "struct"
+                | "enum"
+                | "package"
+                | "endpackage"
+                | "return"
+        ),
+        CodeLang::Vhdl => {
+            let low = word.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "library"
+                    | "use"
+                    | "entity"
+                    | "architecture"
+                    | "is"
+                    | "of"
+                    | "begin"
+                    | "end"
+                    | "port"
+                    | "generic"
+                    | "signal"
+                    | "variable"
+                    | "constant"
+                    | "process"
+                    | "if"
+                    | "then"
+                    | "elsif"
+                    | "else"
+                    | "case"
+                    | "when"
+                    | "for"
+                    | "loop"
+                    | "generate"
+                    | "component"
+                    | "map"
+                    | "in"
+                    | "out"
+                    | "inout"
+                    | "downto"
+                    | "to"
+            )
+        }
+        CodeLang::Tcl => matches!(
+            word,
+            "set" | "puts"
+                | "proc"
+                | "if"
+                | "else"
+                | "elseif"
+                | "for"
+                | "foreach"
+                | "while"
+                | "return"
+                | "create_clock"
+                | "set_property"
+                | "get_ports"
+                | "get_pins"
+                | "get_nets"
+                | "set_input_delay"
+                | "set_output_delay"
+                | "set_false_path"
+                | "set_max_delay"
+        ),
+        CodeLang::Shell => matches!(
+            word,
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "in"
+                | "do"
+                | "done"
+                | "while"
+                | "case"
+                | "esac"
+                | "function"
+                | "return"
+                | "export"
+                | "local"
+                | "set"
+                | "echo"
+                | "param"
+                | "foreach"
+                | "try"
+                | "catch"
+        ),
+        CodeLang::Sql => {
+            let up = word.to_ascii_uppercase();
+            matches!(
+                up.as_str(),
+                "SELECT"
+                    | "FROM"
+                    | "WHERE"
+                    | "INSERT"
+                    | "INTO"
+                    | "VALUES"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "CREATE"
+                    | "TABLE"
+                    | "INDEX"
+                    | "JOIN"
+                    | "LEFT"
+                    | "RIGHT"
+                    | "INNER"
+                    | "ON"
+                    | "GROUP"
+                    | "ORDER"
+                    | "BY"
+                    | "LIMIT"
+                    | "AND"
+                    | "OR"
+                    | "NOT"
+                    | "NULL"
+                    | "AS"
+            )
+        }
+        CodeLang::Json | CodeLang::Yaml | CodeLang::TomlIni => {
+            matches!(word, "true" | "false" | "null" | "yes" | "no")
+        }
+        _ => false,
+    }
+}
+
+fn is_type_name(word: &str, lang: CodeLang) -> bool {
+    match lang {
+        CodeLang::Rust => matches!(
+            word,
+            "u8" | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "f32"
+                | "f64"
+                | "bool"
+                | "char"
+                | "str"
+                | "String"
+                | "Vec"
+                | "Option"
+                | "Result"
+                | "Box"
+                | "Arc"
+                | "Mutex"
+                | "Path"
+                | "PathBuf"
+                | "Self"
+        ),
+        CodeLang::Cpp => matches!(
+            word,
+            "void" | "int"
+                | "char"
+                | "short"
+                | "long"
+                | "float"
+                | "double"
+                | "bool"
+                | "unsigned"
+                | "signed"
+                | "size_t"
+                | "uint8_t"
+                | "uint16_t"
+                | "uint32_t"
+                | "uint64_t"
+                | "int8_t"
+                | "int16_t"
+                | "int32_t"
+                | "int64_t"
+                | "std"
+                | "string"
+                | "vector"
+        ),
+        CodeLang::Vhdl => {
+            let low = word.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "std_logic" | "std_logic_vector" | "unsigned" | "signed" | "integer" | "boolean"
+            )
+        }
+        _ => word
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+            && word.chars().any(|c| c.is_ascii_lowercase()),
+    }
+}
+
+fn push_tok(out: &mut Vec<(TokenKind, String)>, kind: TokenKind, slice: &str) {
+    if slice.is_empty() {
+        return;
+    }
+    if let Some((last_k, last_s)) = out.last_mut() {
+        if *last_k == kind {
+            last_s.push_str(slice);
+            return;
+        }
+    }
+    out.push((kind, slice.to_string()));
+}
+
+pub fn highlight_code_lines(text: &str, lang: CodeLang) -> (Vec<Vec<(TokenKind, String)>>, usize) {
+    let uses_c_comments = matches!(
+        lang,
+        CodeLang::Rust
+            | CodeLang::Cpp
+            | CodeLang::JsTs
+            | CodeLang::GoJavaCs
+            | CodeLang::Verilog
+            | CodeLang::Json
+            | CodeLang::Markup
+    );
+    let uses_hash_comments = matches!(
+        lang,
+        CodeLang::Python | CodeLang::Shell | CodeLang::Tcl | CodeLang::TomlIni | CodeLang::Yaml
+    );
+    let uses_dash_comments = matches!(lang, CodeLang::Vhdl | CodeLang::Sql);
+
+    let mut out = Vec::new();
+    let mut in_block_comment = false;
+    let mut total_lines = 0usize;
+
+    for raw_line in text.lines() {
+        total_lines += 1;
+        if out.len() >= MAX_PREVIEW_LINES {
+            continue;
+        }
+        let line = raw_line.replace('\t', "    ");
+        let mut toks: Vec<(TokenKind, String)> = Vec::new();
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+
+        if lang == CodeLang::Markdown {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                toks.push((TokenKind::Keyword, line));
+                out.push(toks);
+                continue;
+            } else if trimmed.starts_with("```") {
+                toks.push((TokenKind::Preproc, line));
+                out.push(toks);
+                continue;
+            }
+        }
+
+        if matches!(lang, CodeLang::TomlIni) && line.trim_start().starts_with('[') {
+            toks.push((TokenKind::TypeName, line));
+            out.push(toks);
+            continue;
+        }
+
+        while i < bytes.len() {
+            if in_block_comment {
+                if let Some(rel) = line[i..].find("*/") {
+                    push_tok(&mut toks, TokenKind::Comment, &line[i..i + rel + 2]);
+                    i += rel + 2;
+                    in_block_comment = false;
+                    continue;
+                } else {
+                    push_tok(&mut toks, TokenKind::Comment, &line[i..]);
+                    break;
+                }
+            }
+
+            let b = bytes[i];
+            if uses_c_comments && i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+                push_tok(&mut toks, TokenKind::Comment, &line[i..]);
+                break;
+            }
+            if uses_c_comments && i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+                if let Some(rel) = line[i + 2..].find("*/") {
+                    push_tok(&mut toks, TokenKind::Comment, &line[i..i + 2 + rel + 2]);
+                    i += 2 + rel + 2;
+                    continue;
+                } else {
+                    push_tok(&mut toks, TokenKind::Comment, &line[i..]);
+                    in_block_comment = true;
+                    break;
+                }
+            }
+            if uses_hash_comments && b == b'#' {
+                push_tok(&mut toks, TokenKind::Comment, &line[i..]);
+                break;
+            }
+            if uses_dash_comments && i + 1 < bytes.len() && b == b'-' && bytes[i + 1] == b'-' {
+                push_tok(&mut toks, TokenKind::Comment, &line[i..]);
+                break;
+            }
+            if matches!(lang, CodeLang::TomlIni) && b == b';' {
+                push_tok(&mut toks, TokenKind::Comment, &line[i..]);
+                break;
+            }
+
+            if (b == b'"' || (b == b'\'' && lang != CodeLang::Rust && lang != CodeLang::Verilog))
+                && lang != CodeLang::Plain
+            {
+                let quote = b;
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                push_tok(&mut toks, TokenKind::StringLit, &line[start..i]);
+                continue;
+            }
+
+            if matches!(lang, CodeLang::Cpp | CodeLang::Verilog | CodeLang::Rust)
+                && (b == b'#' || b == b'`')
+                && line[..i].trim().is_empty()
+            {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                push_tok(&mut toks, TokenKind::Preproc, &line[start..i]);
+                continue;
+            }
+
+            if b.is_ascii_digit() {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_hexdigit()
+                        || matches!(bytes[i], b'x' | b'X' | b'b' | b'B' | b'o' | b'O' | b'h' | b'H' | b'_' | b'\'' | b'.'))
+                {
+                    i += 1;
+                }
+                push_tok(&mut toks, TokenKind::Number, &line[start..i]);
+                continue;
+            }
+
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                let kind = if is_keyword(word, lang) {
+                    TokenKind::Keyword
+                } else if is_type_name(word, lang) {
+                    TokenKind::TypeName
+                } else {
+                    TokenKind::Normal
+                };
+                push_tok(&mut toks, kind, word);
+                continue;
+            }
+
+            if !b.is_ascii() {
+                let ch = line[i..].chars().next().unwrap_or(' ');
+                let next = i + ch.len_utf8();
+                push_tok(&mut toks, TokenKind::Normal, &line[i..next]);
+                i = next;
+                continue;
+            }
+
+            push_tok(&mut toks, TokenKind::Normal, &line[i..i + 1]);
+            i += 1;
+        }
+        out.push(toks);
+    }
+    if out.is_empty() {
+        out.push(Vec::new());
+    }
+    (out, total_lines.max(1))
+}
+
+unsafe fn copy_hbitmap_to_bgra(hbm: HBITMAP, source_label: &str) -> Option<DecodedImage> {
+    if hbm.is_null() {
+        return None;
+    }
+    let mut bm: BITMAP = std::mem::zeroed();
+    if GetObjectW(hbm as _, std::mem::size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) == 0
+    {
+        return None;
+    }
+    let w = bm.bmWidth;
+    let h = bm.bmHeight.abs();
+    if w <= 0 || h <= 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h, // top-down
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    let hdc = CreateCompatibleDC(null_mut());
+    if hdc.is_null() {
+        return None;
+    }
+    let rows = GetDIBits(
+        hdc,
+        hbm,
+        0,
+        h as u32,
+        bgra.as_mut_ptr() as *mut _,
+        &mut bi,
+        DIB_RGB_COLORS,
+    );
+    DeleteDC(hdc);
+    if rows == 0 {
+        return None;
+    }
+    let mut has_alpha = false;
+    for px in bgra.chunks_exact(4) {
+        if px[3] < 250 {
+            has_alpha = true;
+            break;
+        }
+    }
+    Some(DecodedImage {
+        width: w,
+        height: h,
+        orig_width: w as u32,
+        orig_height: h as u32,
+        has_alpha,
+        bgra,
+        source_label: source_label.to_string(),
+    })
+}
+
+fn load_image_gdiplus(path: &Path, max_dim: u32) -> Option<DecodedImage> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
+    if !ensure_gdiplus() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > u32::MAX as usize {
+        return None;
+    }
+    let max_dim = max_dim.clamp(256, 1280);
+    unsafe {
+        let pstm = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
+        if pstm.is_null() {
+            return None;
+        }
+        let mut src_bmp: *mut GpBitmap = null_mut();
+        let st = GdipCreateBitmapFromStream(pstm, &mut src_bmp);
+        com_release(pstm);
+        if st != 0 || src_bmp.is_null() {
+            return None;
+        }
+        let mut orig_w: u32 = 0;
+        let mut orig_h: u32 = 0;
+        GdipGetImageWidth(src_bmp as *mut GpImage, &mut orig_w);
+        GdipGetImageHeight(src_bmp as *mut GpImage, &mut orig_h);
+        if orig_w == 0 || orig_h == 0 {
+            GdipDisposeImage(src_bmp as *mut GpImage);
+            return None;
+        }
+        let (dst_w, dst_h) = if orig_w <= max_dim && orig_h <= max_dim {
+            (orig_w as i32, orig_h as i32)
+        } else {
+            let scale_f = (max_dim as f64 / orig_w as f64).min(max_dim as f64 / orig_h as f64);
+            (
+                ((orig_w as f64 * scale_f).round() as i32).max(1),
+                ((orig_h as f64 * scale_f).round() as i32).max(1),
+            )
+        };
+
+        let mut dst_bmp: *mut GpBitmap = null_mut();
+        if GdipCreateBitmapFromScan0(dst_w, dst_h, 0, PIXEL_FORMAT_32BPP_ARGB, null(), &mut dst_bmp)
+            != 0
+            || dst_bmp.is_null()
+        {
+            GdipDisposeImage(src_bmp as *mut GpImage);
+            return None;
+        }
+        let mut gfx: *mut GpGraphics = null_mut();
+        let ok_draw = GdipGetImageGraphicsContext(dst_bmp as *mut GpImage, &mut gfx) == 0
+            && !gfx.is_null();
+        if ok_draw {
+            GdipSetInterpolationMode(gfx, InterpolationModeHighQualityBicubic);
+            GdipDrawImageRectI(gfx, src_bmp as *mut GpImage, 0, 0, dst_w, dst_h);
+            GdipDeleteGraphics(gfx);
+        }
+        GdipDisposeImage(src_bmp as *mut GpImage);
+        if !ok_draw {
+            GdipDisposeImage(dst_bmp as *mut GpImage);
+            return None;
+        }
+
+        let lock_rect = GpRect {
+            X: 0,
+            Y: 0,
+            Width: dst_w,
+            Height: dst_h,
+        };
+        let mut bd = BitmapData::default();
+        let locked = GdipBitmapLockBits(
+            dst_bmp,
+            &lock_rect,
+            ImageLockModeRead as u32,
+            PIXEL_FORMAT_32BPP_ARGB,
+            &mut bd,
+        );
+        let mut out = None;
+        if locked == 0 && !bd.Scan0.is_null() && bd.Stride > 0 {
+            let mut bgra = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+            let row_bytes = (dst_w as usize) * 4;
+            let src_ptr = bd.Scan0 as *const u8;
+            let stride = bd.Stride as usize;
+            let mut has_alpha = false;
+            for y in 0..dst_h as usize {
+                let src_row = std::slice::from_raw_parts(src_ptr.add(y * stride), row_bytes);
+                let dst_row = &mut bgra[y * row_bytes..(y + 1) * row_bytes];
+                dst_row.copy_from_slice(src_row);
+                if !has_alpha {
+                    for px in dst_row.chunks_exact(4) {
+                        if px[3] < 250 {
+                            has_alpha = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            GdipBitmapUnlockBits(dst_bmp, &mut bd);
+            out = Some(DecodedImage {
+                width: dst_w,
+                height: dst_h,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                has_alpha,
+                bgra,
+                source_label: String::from("GDI+"),
+            });
+        }
+        GdipDisposeImage(dst_bmp as *mut GpImage);
+        out
+    }
+}
+
+fn load_shell_thumbnail(path: &Path, target_px: i32, allow_icon_fallback: bool) -> Option<DecodedImage> {
+    let wpath = wide(&path.to_string_lossy());
+    unsafe {
+        let mut psi: *mut c_void = null_mut();
+        let hr = SHCreateItemFromParsingName(
+            wpath.as_ptr(),
+            null_mut(),
+            &IID_ISHELLITEM,
+            &mut psi,
+        );
+        if hr < 0 || psi.is_null() {
+            return None;
+        }
+        let factory = com_qi(psi, &IID_ISHELLITEMIMAGEFACTORY);
+        com_release(psi);
+        if factory.is_null() {
+            return None;
+        }
+        let vtbl = &*(*(factory as *const *const IShellItemImageFactoryVtbl));
+        let px = target_px.clamp(128, 768);
+        let mut hbm: HBITMAP = null_mut();
+        let hr_thumb = (vtbl.get_image)(
+            factory,
+            SIZE { cx: px, cy: px },
+            SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY,
+            &mut hbm,
+        );
+        let mut source = "Shell Thumb";
+        if hr_thumb < 0 || hbm.is_null() {
+            if !allow_icon_fallback {
+                com_release(factory);
+                return None;
+            }
+            let hr_ico = (vtbl.get_image)(
+                factory,
+                SIZE { cx: 128, cy: 128 },
+                SIIGBF_ICONONLY,
+                &mut hbm,
+            );
+            if hr_ico < 0 || hbm.is_null() {
+                com_release(factory);
+                return None;
+            }
+            source = "Shell Icon";
+        }
+        com_release(factory);
+        let img = copy_hbitmap_to_bgra(hbm, source);
+        DeleteObject(hbm as _);
+        img
+    }
+}
+
+pub fn lookup_preview_handler_clsid(path: &Path) -> Option<GUID> {
+    let ext = path.extension().and_then(|s| s.to_str())?;
+    if ext.is_empty() {
+        return None;
+    }
+    let dot_ext = format!(".{ext}");
+    let w_ext = wide(&dot_ext);
+    let w_extra = wide("{8895b1c6-b41f-4c1c-a562-0d564250836f}");
+    let mut cch: u32 = 64;
+    let mut buf = vec![0u16; cch as usize];
+    unsafe {
+        let hr = AssocQueryStringW(
+            ASSOCF_INIT_DEFAULTTOSTAR | ASSOCF_NOTRUNCATE,
+            ASSOCSTR_SHELLEXTENSION,
+            w_ext.as_ptr(),
+            w_extra.as_ptr(),
+            buf.as_mut_ptr(),
+            &mut cch,
+        );
+        if hr < 0 {
+            return None;
+        }
+        let mut guid = GUID::from_u128(0);
+        if CLSIDFromString(buf.as_ptr(), &mut guid) >= 0 {
+            Some(guid)
+        } else {
+            None
+        }
+    }
+}
+
+struct ShellPreviewHost {
+    handler: *mut c_void,
+}
+
+impl ShellPreviewHost {
+    unsafe fn open(
+        hwnd_host: HWND,
+        rc: RECT,
+        path: &Path,
+        clsid: &GUID,
+        focus_guard_root: HWND,
+    ) -> Option<Self> {
+        let prev_focus = GetFocus();
+        let mut ph: *mut c_void = null_mut();
+        let mut hr = CoCreateInstance(
+            clsid,
+            null_mut(),
+            CLSCTX_LOCAL_SERVER,
+            &IID_IPREVIEW_HANDLER,
+            &mut ph,
+        );
+        if (hr == REGDB_E_CLASSNOTREG || hr < 0 || ph.is_null())
+            && (hr == REGDB_E_CLASSNOTREG || ph.is_null())
+        {
+            hr = CoCreateInstance(
+                clsid,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IPREVIEW_HANDLER,
+                &mut ph,
+            );
+        }
+        if hr < 0 || ph.is_null() {
+            return None;
+        }
+
+        let wpath = wide(&path.to_string_lossy());
+        let mut initialized = false;
+
+        let init_file = com_qi(ph, &IID_IINITIALIZE_WITH_FILE);
+        if !init_file.is_null() {
+            let vtbl = &*(*(init_file as *const *const IInitializeWithFileVtbl));
+            initialized = (vtbl.initialize)(init_file, wpath.as_ptr(), STGM_READ) >= 0;
+            com_release(init_file);
+        }
+
+        if !initialized {
+            let init_stream = com_qi(ph, &IID_IINITIALIZE_WITH_STREAM);
+            if !init_stream.is_null() {
+                let mut pstm: *mut c_void = null_mut();
+                if SHCreateStreamOnFileEx(
+                    wpath.as_ptr(),
+                    STGM_READ | STGM_SHARE_DENY_NONE,
+                    0,
+                    0,
+                    null_mut(),
+                    &mut pstm,
+                ) >= 0
+                    && !pstm.is_null()
+                {
+                    let vtbl = &*(*(init_stream as *const *const IInitializeWithStreamVtbl));
+                    initialized = (vtbl.initialize)(init_stream, pstm, STGM_READ) >= 0;
+                    com_release(pstm);
+                }
+                com_release(init_stream);
+            }
+        }
+
+        if !initialized {
+            let init_item = com_qi(ph, &IID_IINITIALIZE_WITH_ITEM);
+            if !init_item.is_null() {
+                let mut psi: *mut c_void = null_mut();
+                if SHCreateItemFromParsingName(
+                    wpath.as_ptr(),
+                    null_mut(),
+                    &IID_ISHELLITEM,
+                    &mut psi,
+                ) >= 0
+                    && !psi.is_null()
+                {
+                    let vtbl = &*(*(init_item as *const *const IInitializeWithItemVtbl));
+                    initialized = (vtbl.initialize)(init_item, psi, STGM_READ) >= 0;
+                    com_release(psi);
+                }
+                com_release(init_item);
+            }
+        }
+
+        if !initialized {
+            com_release(ph);
+            return None;
+        }
+
+        let vtbl = &*(*(ph as *const *const IPreviewHandlerVtbl));
+        let hr_sw = (vtbl.set_window)(ph, hwnd_host, &rc);
+        let hr_dp = if hr_sw >= 0 { (vtbl.do_preview)(ph) } else { hr_sw };
+
+        if !prev_focus.is_null() && !focus_guard_root.is_null() {
+            let cur = GetFocus();
+            if cur != prev_focus {
+                SetFocus(prev_focus);
+            }
+        }
+
+        if hr_dp < 0 {
+            let _ = (vtbl.unload)(ph);
+            com_release(ph);
+            return None;
+        }
+
+        Some(Self { handler: ph })
+    }
+
+    unsafe fn resize(&self, rc: RECT) {
+        if !self.handler.is_null() {
+            let vtbl = &*(*(self.handler as *const *const IPreviewHandlerVtbl));
+            let _ = (vtbl.set_rect)(self.handler, &rc);
+        }
+    }
+
+    unsafe fn unload(&mut self) {
+        if !self.handler.is_null() {
+            let vtbl = &*(*(self.handler as *const *const IPreviewHandlerVtbl));
+            let _ = (vtbl.unload)(self.handler);
+            com_release(self.handler);
+            self.handler = null_mut();
+        }
+    }
+}
+
+impl Drop for ShellPreviewHost {
+    fn drop(&mut self) {
+        unsafe {
+            self.unload();
+        }
+    }
+}
+
+fn load_folder_preview(path: &Path) -> PreviewContent {
+    let Ok(rd) = fs::read_dir(path) else {
+        return PreviewContent::MetaOnly {
+            reason: String::from("Cannot open folder"),
+            hex_lines: Vec::new(),
+            thumb: None,
+        };
+    };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut more = false;
+    for entry in rd.flatten() {
+        if dirs.len() + files.len() >= 60 {
+            more = true;
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let size = if is_dir {
+            0
+        } else {
+            meta.as_ref().map_or(0, |m| m.len())
+        };
+        let item = FolderChildItem { name, is_dir, size };
+        if is_dir {
+            dirs.push(item);
+        } else {
+            files.push(item);
+        }
+    }
+    dirs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    files.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    dirs.extend(files);
+    let shown = dirs.len();
+    PreviewContent::Folder {
+        entries: dirs,
+        shown,
+        more,
+    }
+}
+
+fn load_code_preview(path: &Path, lang: CodeLang, max_kb: usize) -> PreviewContent {
+    let max_bytes = max_kb.clamp(16, 1024) * 1024;
+    let Ok(mut f) = File::open(path) else {
+        return PreviewContent::MetaOnly {
+            reason: String::from("Cannot open file"),
+            hex_lines: Vec::new(),
+            thumb: None,
+        };
+    };
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut buf = Vec::with_capacity((file_len as usize).min(max_bytes + 4));
+    let mut limited = (&mut f).take((max_bytes + 4) as u64);
+    if limited.read_to_end(&mut buf).is_err() {
+        return PreviewContent::MetaOnly {
+            reason: String::from("Read error"),
+            hex_lines: Vec::new(),
+            thumb: None,
+        };
+    }
+    let truncated_by_bytes = buf.len() > max_bytes || file_len > max_bytes as u64;
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+    }
+
+    if let Some((text, encoding)) = decode_text_bytes(&buf) {
+        let (lines, total_lines) = highlight_code_lines(&text, lang);
+        let truncated = truncated_by_bytes || total_lines > lines.len();
+        PreviewContent::Code {
+            lines,
+            encoding,
+            lang,
+            truncated,
+            total_lines,
+        }
+    } else {
+        let thumb = load_shell_thumbnail(path, 384, false);
+        let hex_lines = build_hex_dump(&buf[..buf.len().min(256)]);
+        PreviewContent::MetaOnly {
+            reason: String::from("Binary content"),
+            hex_lines,
+            thumb,
+        }
+    }
+}
+
+fn build_hex_dump(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (idx, chunk) in bytes.chunks(16).enumerate() {
+        let mut hex = String::with_capacity(48);
+        let mut ascii = String::with_capacity(16);
+        for (j, &b) in chunk.iter().enumerate() {
+            if j == 8 {
+                hex.push(' ');
+            }
+            hex.push_str(&format!("{b:02X} "));
+            ascii.push(if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                '.'
+            });
+        }
+        out.push(format!("{:04X}  {hex:<49} |{ascii}|", idx * 16));
+    }
+    out
+}
+
+fn run_worker_job(req: &PreviewWorkerReq) -> PreviewContent {
+    let kind = classify_preview_kind(&req.path, req.is_dir);
+    match kind {
+        PreviewKind::Folder => load_folder_preview(&req.path),
+        PreviewKind::Image => {
+            if let Some(img) = load_image_gdiplus(&req.path, req.max_dim) {
+                PreviewContent::Image(img)
+            } else if let Some(img) = load_shell_thumbnail(&req.path, req.max_dim as i32, true) {
+                PreviewContent::Image(img)
+            } else {
+                PreviewContent::MetaOnly {
+                    reason: String::from("Unsupported image format"),
+                    hex_lines: Vec::new(),
+                    thumb: None,
+                }
+            }
+        }
+        PreviewKind::Code(lang) => load_code_preview(&req.path, lang, req.max_text_kb),
+        PreviewKind::ShellDoc | PreviewKind::Other => {
+            if let Some(img) = load_shell_thumbnail(&req.path, req.max_dim as i32, false) {
+                PreviewContent::Image(img)
+            } else if kind == PreviewKind::Other && req.size > 0 && req.size <= 512 * 1024 {
+                if let Ok(mut f) = File::open(&req.path) {
+                    let mut buf = Vec::with_capacity((req.size as usize).min(64 * 1024));
+                    if f.by_ref().take(64 * 1024).read_to_end(&mut buf).is_ok() {
+                        if decode_text_bytes(&buf).is_some() {
+                            return load_code_preview(&req.path, CodeLang::Plain, req.max_text_kb);
+                        }
+                        let thumb = load_shell_thumbnail(&req.path, 128, true);
+                        return PreviewContent::MetaOnly {
+                            reason: String::from("No preview handler"),
+                            hex_lines: build_hex_dump(&buf[..buf.len().min(256)]),
+                            thumb,
+                        };
+                    }
+                }
+                PreviewContent::MetaOnly {
+                    reason: String::from("No preview available"),
+                    hex_lines: Vec::new(),
+                    thumb: None,
+                }
+            } else {
+                let mut hex_lines = Vec::new();
+                if req.size > 0 && req.size <= 16 * 1024 * 1024 {
+                    if let Ok(mut f) = File::open(&req.path) {
+                        let mut buf = [0u8; 256];
+                        if let Ok(n) = f.read(&mut buf) {
+                            hex_lines = build_hex_dump(&buf[..n]);
+                        }
+                    }
+                }
+                let thumb = load_shell_thumbnail(&req.path, 128, true);
+                PreviewContent::MetaOnly {
+                    reason: if req.shell_available {
+                        String::from("Click [Shell] to open Windows Preview")
+                    } else {
+                        String::from("No built-in preview")
+                    },
+                    hex_lines,
+                    thumb,
+                }
+            }
+        }
+    }
+}
+
+fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<PreviewWorkerReq> {
+    let (tx, rx) = mpsc::channel::<PreviewWorkerReq>();
+    let owner_raw = owner as isize;
+    thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        }
+        while let Ok(mut req) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                req = newer;
+            }
+            if req.gen != gen_slot.load(Ordering::Acquire) {
+                continue;
+            }
+            let content = run_worker_job(&req);
+            if req.gen != gen_slot.load(Ordering::Acquire) {
+                continue;
+            }
+            let res = Box::new(PreviewWorkerResult {
+                gen: req.gen,
+                path: req.path,
+                shell_available: req.shell_available,
+                content,
+            });
+            unsafe {
+                PostMessageW(owner_raw as HWND, WM_PREVIEW_READY, req.gen as WPARAM, Box::into_raw(res) as LPARAM);
+            }
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    });
+    tx
+}
+
+pub fn fmt_size_short(sz: u64, is_dir: bool) -> String {
+    if is_dir {
+        return String::from("<DIR>");
+    }
+    if sz < 1024 {
+        format!("{sz} B")
+    } else if sz < 1024 * 1024 {
+        format!("{:.1} KB", sz as f64 / 1024.0)
+    } else if sz < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", sz as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", sz as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn fmt_mtime_short(sec: i64) -> String {
+    if sec <= 0 {
+        return String::from("-");
+    }
+    let days_total = sec / 86_400;
+    let rem = sec % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let z = days_total + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
+struct PaneState {
+    owner: HWND,
+    hwnd: HWND,
+    hwnd_shell_host: HWND,
+    close_cmd_id: usize,
+    dark: bool,
+    dpi: u32,
+    pal: ThemePalette,
+    font_ui: HFONT,
+    font_bold: HFONT,
+    font_micro: HFONT,
+    font_mono: HFONT,
+    line_height: i32,
+    scroll_line: usize,
+    max_scroll: usize,
+    current_path: Option<PathBuf>,
+    current_is_dir: bool,
+    current_size: u64,
+    current_mtime: i64,
+    mode_override: PreviewModeOverride,
+    shell_available: bool,
+    shell_host: Option<ShellPreviewHost>,
+    content: PreviewContent,
+    btn_mode_rect: RECT,
+    btn_close_rect: RECT,
+    hot_mode: bool,
+    hot_close: bool,
+    tracking_mouse: bool,
+    txt_empty: String,
+    txt_loading: String,
+    txt_truncated: String,
+    txt_shell_lbl: String,
+    txt_builtin_lbl: String,
+    txt_folder_lbl: String,
+    cfg_shell_enabled: bool,
+    cfg_max_text_kb: usize,
+    gen_slot: Arc<AtomicU64>,
+    tx: mpsc::Sender<PreviewWorkerReq>,
+}
+
+fn create_mono_font(dpi: u32) -> HFONT {
+    let height = -((12 * dpi as i32 + 48) / 96);
+    let face = wide("Consolas");
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            FF_DONTCARE as u32,
+            face.as_ptr(),
+        )
+    }
+}
+
+fn token_color(kind: TokenKind, dark: bool) -> u32 {
+    if dark {
+        match kind {
+            TokenKind::Normal => rgb(212, 212, 212),
+            TokenKind::Keyword => rgb(197, 134, 192),
+            TokenKind::TypeName => rgb(78, 201, 176),
+            TokenKind::StringLit => rgb(206, 145, 120),
+            TokenKind::Comment => rgb(106, 153, 85),
+            TokenKind::Number => rgb(181, 206, 168),
+            TokenKind::Preproc => rgb(86, 156, 214),
+        }
+    } else {
+        match kind {
+            TokenKind::Normal => rgb(36, 41, 47),
+            TokenKind::Keyword => rgb(166, 38, 164),
+            TokenKind::TypeName => rgb(0, 118, 110),
+            TokenKind::StringLit => rgb(163, 21, 21),
+            TokenKind::Comment => rgb(0, 128, 0),
+            TokenKind::Number => rgb(9, 134, 88),
+            TokenKind::Preproc => rgb(0, 0, 255),
+        }
+    }
+}
+
+unsafe fn pane_body_rect(st: &PaneState) -> RECT {
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(st.hwnd, &mut rc);
+    let hdr_h = scale(36, st.dpi);
+    RECT {
+        left: 0,
+        top: hdr_h,
+        right: rc.right,
+        bottom: rc.bottom.max(hdr_h),
+    }
+}
+
+unsafe fn sync_pane_scrollbar(st: &mut PaneState) {
+    let body = pane_body_rect(st);
+    let body_h = (body.bottom - body.top - scale(26, st.dpi)).max(st.line_height);
+    let visible_lines = (body_h / st.line_height.max(12)).max(1) as usize;
+    let total_lines = match &st.content {
+        PreviewContent::Code { lines, .. } => lines.len(),
+        PreviewContent::Folder { entries, .. } => entries.len(),
+        _ => 0,
+    };
+    st.max_scroll = total_lines.saturating_sub(visible_lines);
+    if st.scroll_line > st.max_scroll {
+        st.scroll_line = st.max_scroll;
+    }
+    let show_scroll = total_lines > visible_lines;
+    let mut si: SCROLLINFO = std::mem::zeroed();
+    si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    if show_scroll {
+        si.nMin = 0;
+        si.nMax = total_lines.saturating_sub(1) as i32;
+        si.nPage = visible_lines as u32;
+        si.nPos = st.scroll_line as i32;
+    } else {
+        si.nMin = 0;
+        si.nMax = 0;
+        si.nPage = 0;
+        si.nPos = 0;
+    }
+    SetScrollInfo(st.hwnd, SB_VERT, &si, 1);
+}
+
+unsafe fn paint_image_fitted(
+    hdc: HDC,
+    rc: &RECT,
+    img: &DecodedImage,
+    dark: bool,
+    dpi: u32,
+) {
+    let avail_w = (rc.right - rc.left).max(1);
+    let avail_h = (rc.bottom - rc.top).max(1);
+    let sx = avail_w as f64 / img.width.max(1) as f64;
+    let sy = avail_h as f64 / img.height.max(1) as f64;
+    let sc = sx.min(sy).min(1.0);
+    let dw = ((img.width as f64 * sc).round() as i32).max(1);
+    let dh = ((img.height as f64 * sc).round() as i32).max(1);
+    let dx = rc.left + (avail_w - dw) / 2;
+    let dy = rc.top + (avail_h - dh) / 2;
+
+    if img.has_alpha {
+        let c1 = if dark { rgb(42, 42, 46) } else { rgb(232, 232, 236) };
+        let c2 = if dark { rgb(30, 30, 34) } else { rgb(212, 212, 218) };
+        let b1 = CreateSolidBrush(c1);
+        let b2 = CreateSolidBrush(c2);
+        let cell = scale(8, dpi).max(4);
+        let mut yy = dy;
+        let mut row = 0;
+        while yy < dy + dh {
+            let y2 = (yy + cell).min(dy + dh);
+            let mut xx = dx;
+            let mut col = 0;
+            while xx < dx + dw {
+                let x2 = (xx + cell).min(dx + dw);
+                let cr = RECT { left: xx, top: yy, right: x2, bottom: y2 };
+                FillRect(hdc, &cr, if (row + col) % 2 == 0 { b1 } else { b2 });
+                xx += cell;
+                col += 1;
+            }
+            yy += cell;
+            row += 1;
+        }
+        DeleteObject(b1 as _);
+        DeleteObject(b2 as _);
+    }
+
+    // Composite premultiplied / ARGB onto background copy before StretchDIBits
+    let bg_r: u8 = if dark { 24 } else { 246 };
+    let bg_g: u8 = if dark { 24 } else { 246 };
+    let bg_b: u8 = if dark { 26 } else { 248 };
+    let mut composited;
+    let bits_ptr: *const u8 = if img.has_alpha {
+        composited = img.bgra.clone();
+        for px in composited.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            if a < 255 {
+                let inv = 255 - a;
+                px[0] = ((px[0] as u32 * a + bg_b as u32 * inv) / 255) as u8;
+                px[1] = ((px[1] as u32 * a + bg_g as u32 * inv) / 255) as u8;
+                px[2] = ((px[2] as u32 * a + bg_r as u32 * inv) / 255) as u8;
+                px[3] = 255;
+            }
+        }
+        composited.as_ptr()
+    } else {
+        img.bgra.as_ptr()
+    };
+
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: img.width,
+        biHeight: -img.height,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    SetStretchBltMode(hdc, HALFTONE);
+    StretchDIBits(
+        hdc,
+        dx,
+        dy,
+        dw,
+        dh,
+        0,
+        0,
+        img.width,
+        img.height,
+        bits_ptr as *const _,
+        &bi,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+}
+
+unsafe fn paint_pane(st: &mut PaneState) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc_win = BeginPaint(st.hwnd, &mut ps);
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(st.hwnd, &mut rc);
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+
+    let hdc = CreateCompatibleDC(hdc_win);
+    let hbm = CreateCompatibleBitmap(hdc_win, w, h);
+    let old_bmp = SelectObject(hdc, hbm as HGDIOBJ);
+
+    let dpi = st.dpi;
+    let hdr_h = scale(36, dpi);
+    let hdr_bg = if st.dark { rgb(26, 27, 30) } else { rgb(243, 244, 246) };
+    let body_bg = if st.dark { rgb(14, 15, 17) } else { rgb(252, 252, 253) };
+    let border_col = if st.dark { rgb(54, 56, 62) } else { rgb(216, 220, 226) };
+    let fg_main = st.pal.list_fg;
+    let fg_muted = if st.dark { rgb(148, 154, 166) } else { rgb(100, 110, 125) };
+
+    let b_body = CreateSolidBrush(body_bg);
+    FillRect(hdc, &rc, b_body);
+    DeleteObject(b_body as _);
+
+    let hdr_rc = RECT { left: 0, top: 0, right: w, bottom: hdr_h };
+    let b_hdr = CreateSolidBrush(hdr_bg);
+    FillRect(hdc, &hdr_rc, b_hdr);
+    DeleteObject(b_hdr as _);
+
+    let pen = CreatePen(PS_SOLID, 1, border_col);
+    let old_pen = SelectObject(hdc, pen as _);
+    MoveToEx(hdc, 0, hdr_h - 1, null_mut());
+    LineTo(hdc, w, hdr_h - 1);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen as _);
+
+    // Header buttons
+    let btn_sz = scale(22, dpi);
+    let pad = scale(8, dpi);
+    let close_x = (w - pad - btn_sz).max(pad);
+    let btn_y = (hdr_h - btn_sz) / 2;
+    st.btn_close_rect = RECT {
+        left: close_x,
+        top: btn_y,
+        right: close_x + btn_sz,
+        bottom: btn_y + btn_sz,
+    };
+    if st.hot_close {
+        let bh = CreateSolidBrush(if st.dark { rgb(60, 62, 68) } else { rgb(225, 228, 232) });
+        FillRect(hdc, &st.btn_close_rect, bh);
+        DeleteObject(bh as _);
+    }
+
+    let show_mode_btn = st.shell_available && !st.current_is_dir;
+    let mut title_right = close_x - scale(6, dpi);
+    if show_mode_btn {
+        let bw = scale(54, dpi);
+        let mx = (close_x - scale(6, dpi) - bw).max(pad);
+        st.btn_mode_rect = RECT {
+            left: mx,
+            top: btn_y,
+            right: mx + bw,
+            bottom: btn_y + btn_sz,
+        };
+        let pill_bg = if st.hot_mode {
+            if st.dark { rgb(58, 66, 82) } else { rgb(219, 230, 245) }
+        } else if matches!(st.content, PreviewContent::ShellActive { .. }) {
+            if st.dark { rgb(34, 68, 118) } else { rgb(208, 226, 250) }
+        } else if st.dark {
+            rgb(38, 40, 46)
+        } else {
+            rgb(230, 233, 238)
+        };
+        let bp = CreateSolidBrush(pill_bg);
+        FillRect(hdc, &st.btn_mode_rect, bp);
+        DeleteObject(bp as _);
+        title_right = mx - scale(6, dpi);
+    } else {
+        st.btn_mode_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    }
+
+    SetBkMode(hdc, TRANSPARENT as i32);
+
+    // Draw close glyph
+    let old_f = SelectObject(hdc, st.font_bold as _);
+    SetTextColor(hdc, fg_muted);
+    let x_str = wide("×");
+    let mut r_close = st.btn_close_rect;
+    DrawTextW(hdc, x_str.as_ptr(), (x_str.len() - 1) as i32, &mut r_close, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // Draw mode pill label
+    if show_mode_btn {
+        SelectObject(hdc, st.font_micro as _);
+        SetTextColor(hdc, fg_main);
+        let lbl = if matches!(st.content, PreviewContent::ShellActive { .. }) {
+            &st.txt_builtin_lbl
+        } else {
+            &st.txt_shell_lbl
+        };
+        let wl = wide(lbl);
+        let mut rm = st.btn_mode_rect;
+        DrawTextW(hdc, wl.as_ptr(), (wl.len() - 1) as i32, &mut rm, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // Header title + subtitle
+    let title = st
+        .current_path
+        .as_ref()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| String::from("Preview"));
+    let sub = if st.current_path.is_none() {
+        String::new()
+    } else {
+        match &st.content {
+            PreviewContent::Image(im) => format!(
+                "{} · {}×{} · {}",
+                im.source_label,
+                im.orig_width,
+                im.orig_height,
+                fmt_size_short(st.current_size, st.current_is_dir)
+            ),
+            PreviewContent::Code { encoding, lang, .. } => format!(
+                "{} · {} · {}",
+                lang.label(),
+                encoding,
+                fmt_size_short(st.current_size, false)
+            ),
+            PreviewContent::Folder { shown, more, .. } => format!(
+                "{} · {}{}",
+                st.txt_folder_lbl,
+                shown,
+                if *more { "+" } else { "" }
+            ),
+            PreviewContent::ShellActive { handler_name } => format!(
+                "{handler_name} · {}",
+                fmt_size_short(st.current_size, st.current_is_dir)
+            ),
+            _ => format!(
+                "{} · {}",
+                fmt_size_short(st.current_size, st.current_is_dir),
+                fmt_mtime_short(st.current_mtime)
+            ),
+        }
+    };
+
+    SelectObject(hdc, st.font_bold as _);
+    SetTextColor(hdc, fg_main);
+    let mut rt = RECT {
+        left: pad,
+        top: scale(3, dpi),
+        right: title_right.max(pad),
+        bottom: scale(20, dpi),
+    };
+    let wt = wide(&title);
+    DrawTextW(
+        hdc,
+        wt.as_ptr(),
+        (wt.len() - 1) as i32,
+        &mut rt,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    if !sub.is_empty() {
+        SelectObject(hdc, st.font_micro as _);
+        SetTextColor(hdc, fg_muted);
+        let mut rs = RECT {
+            left: pad,
+            top: scale(19, dpi),
+            right: title_right.max(pad),
+            bottom: hdr_h - scale(2, dpi),
+        };
+        let ws = wide(&sub);
+        DrawTextW(
+            hdc,
+            ws.as_ptr(),
+            (ws.len() - 1) as i32,
+            &mut rs,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
+
+    // Body rendering (only when Shell HWND is hidden)
+    let body = RECT {
+        left: 0,
+        top: hdr_h,
+        right: w,
+        bottom: h.max(hdr_h),
+    };
+    match &st.content {
+        PreviewContent::Empty | PreviewContent::Loading => {
+            SelectObject(hdc, st.font_ui as _);
+            SetTextColor(hdc, fg_muted);
+            let msg = if matches!(st.content, PreviewContent::Loading) {
+                &st.txt_loading
+            } else {
+                &st.txt_empty
+            };
+            let wm = wide(msg);
+            let mut r = body;
+            DrawTextW(
+                hdc,
+                wm.as_ptr(),
+                (wm.len() - 1) as i32,
+                &mut r,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        PreviewContent::Image(im) => {
+            let foot_h = scale(26, dpi);
+            let img_rc = RECT {
+                left: body.left + scale(10, dpi),
+                top: body.top + scale(10, dpi),
+                right: (body.right - scale(10, dpi)).max(body.left + 1),
+                bottom: (body.bottom - foot_h - scale(6, dpi)).max(body.top + 1),
+            };
+            paint_image_fitted(hdc, &img_rc, im, st.dark, dpi);
+            SelectObject(hdc, st.font_micro as _);
+            SetTextColor(hdc, fg_muted);
+            let info = format!(
+                "{} × {} px   |   {}   |   {}",
+                im.orig_width,
+                im.orig_height,
+                fmt_size_short(st.current_size, false),
+                fmt_mtime_short(st.current_mtime)
+            );
+            let wi = wide(&info);
+            let mut rf = RECT {
+                left: pad,
+                top: (body.bottom - foot_h).max(body.top),
+                right: w - pad,
+                bottom: body.bottom,
+            };
+            DrawTextW(hdc, wi.as_ptr(), (wi.len() - 1) as i32, &mut rf, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        PreviewContent::Code {
+            lines,
+            truncated,
+            total_lines,
+            ..
+        } => {
+            let foot_h = if *truncated { scale(22, dpi) } else { 0 };
+            let code_bottom = (body.bottom - foot_h).max(body.top);
+            let gutter_w = scale(42, dpi);
+            let g_bg = if st.dark { rgb(20, 21, 24) } else { rgb(245, 246, 248) };
+            let bg_g = CreateSolidBrush(g_bg);
+            let grc = RECT {
+                left: 0,
+                top: body.top,
+                right: gutter_w.min(w),
+                bottom: code_bottom,
+            };
+            FillRect(hdc, &grc, bg_g);
+            DeleteObject(bg_g as _);
+
+            SelectObject(hdc, st.font_mono as _);
+            let lh = st.line_height.max(14);
+            let mut y = body.top + scale(6, dpi);
+            for (idx, toks) in lines.iter().enumerate().skip(st.scroll_line) {
+                if y >= code_bottom {
+                    break;
+                }
+                let lno = format!("{:>4}", idx + 1);
+                let wlno = wide(&lno);
+                SetTextColor(hdc, fg_muted);
+                let mut rg = RECT {
+                    left: scale(2, dpi),
+                    top: y,
+                    right: gutter_w - scale(6, dpi),
+                    bottom: y + lh,
+                };
+                DrawTextW(hdc, wlno.as_ptr(), (wlno.len() - 1) as i32, &mut rg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                let mut x = gutter_w + scale(8, dpi);
+                for (kind, seg) in toks {
+                    if x >= w - pad {
+                        break;
+                    }
+                    SetTextColor(hdc, token_color(*kind, st.dark));
+                    let wseg = wide(seg);
+                    let len = (wseg.len() - 1) as i32;
+                    let mut sz = SIZE { cx: 0, cy: 0 };
+                    GetTextExtentPoint32W(hdc, wseg.as_ptr(), len, &mut sz);
+                    let mut rt_tok = RECT {
+                        left: x,
+                        top: y,
+                        right: (w - scale(4, dpi)).max(x),
+                        bottom: y + lh,
+                    };
+                    DrawTextW(hdc, wseg.as_ptr(), len, &mut rt_tok, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    x += sz.cx;
+                }
+                y += lh;
+            }
+            if *truncated {
+                let b_ft = CreateSolidBrush(hdr_bg);
+                let frc = RECT { left: 0, top: code_bottom, right: w, bottom: body.bottom };
+                FillRect(hdc, &frc, b_ft);
+                DeleteObject(b_ft as _);
+                SelectObject(hdc, st.font_micro as _);
+                SetTextColor(hdc, fg_muted);
+                let msg = st.txt_truncated.replace("{lines}", &total_lines.to_string());
+                let wm = wide(&msg);
+                let mut r_ft = frc;
+                DrawTextW(hdc, wm.as_ptr(), (wm.len() - 1) as i32, &mut r_ft, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        }
+        PreviewContent::Folder { entries, .. } => {
+            SelectObject(hdc, st.font_ui as _);
+            let lh = st.line_height.max(18);
+            let mut y = body.top + scale(6, dpi);
+            for item in entries.iter().skip(st.scroll_line) {
+                if y >= body.bottom {
+                    break;
+                }
+                SetTextColor(
+                    hdc,
+                    if item.is_dir {
+                        rgb(245, 180, 60)
+                    } else {
+                        fg_main
+                    },
+                );
+                let prefix = if item.is_dir { "📁 " } else { "📄 " };
+                let left_txt = format!("{prefix}{}", item.name);
+                let wl = wide(&left_txt);
+                let sz_w = scale(74, dpi);
+                let mut rl = RECT {
+                    left: pad,
+                    top: y,
+                    right: (w - pad - sz_w).max(pad),
+                    bottom: y + lh,
+                };
+                DrawTextW(hdc, wl.as_ptr(), (wl.len() - 1) as i32, &mut rl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SetTextColor(hdc, fg_muted);
+                let s_txt = fmt_size_short(item.size, item.is_dir);
+                let ws = wide(&s_txt);
+                let mut rr = RECT {
+                    left: (w - pad - sz_w).max(pad),
+                    top: y,
+                    right: w - pad,
+                    bottom: y + lh,
+                };
+                DrawTextW(hdc, ws.as_ptr(), (ws.len() - 1) as i32, &mut rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                y += lh;
+            }
+        }
+        PreviewContent::MetaOnly { reason, hex_lines, thumb } => {
+            let mut y = body.top + scale(12, dpi);
+            if let Some(im) = thumb {
+                let thumb_h = scale(120, dpi);
+                let trc = RECT {
+                    left: pad,
+                    top: y,
+                    right: w - pad,
+                    bottom: (y + thumb_h).min(body.bottom),
+                };
+                paint_image_fitted(hdc, &trc, im, st.dark, dpi);
+                y += thumb_h + scale(10, dpi);
+            }
+            SelectObject(hdc, st.font_ui as _);
+            SetTextColor(hdc, fg_muted);
+            let meta_lines = [
+                reason.as_str(),
+                st.current_path.as_deref().map(|p| p.to_str().unwrap_or("")).unwrap_or(""),
+            ];
+            for line in meta_lines {
+                if line.is_empty() || y >= body.bottom {
+                    continue;
+                }
+                let wl = wide(line);
+                let mut r = RECT { left: pad, top: y, right: w - pad, bottom: y + scale(18, dpi) };
+                DrawTextW(hdc, wl.as_ptr(), (wl.len() - 1) as i32, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                y += scale(20, dpi);
+            }
+            if !hex_lines.is_empty() && y + scale(20, dpi) < body.bottom {
+                y += scale(6, dpi);
+                SelectObject(hdc, st.font_mono as _);
+                SetTextColor(hdc, fg_main);
+                let lh = st.line_height.max(14);
+                for hline in hex_lines {
+                    if y >= body.bottom {
+                        break;
+                    }
+                    let wh = wide(hline);
+                    let mut r = RECT { left: pad, top: y, right: w - pad, bottom: y + lh };
+                    DrawTextW(hdc, wh.as_ptr(), (wh.len() - 1) as i32, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    y += lh;
+                }
+            }
+        }
+        PreviewContent::ShellActive { .. } => {}
+    }
+
+    SelectObject(hdc, old_f);
+    let _ = BitBlt(hdc_win, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, old_bmp);
+    DeleteObject(hbm as _);
+    DeleteDC(hdc);
+    EndPaint(st.hwnd, &ps);
+}
+
+unsafe extern "system" fn shell_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn preview_pane_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return 0;
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PaneState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_pane(st);
+            0
+        }
+        WM_SIZE => {
+            let b = pane_body_rect(st);
+            let bw = (b.right - b.left).max(1);
+            let bh = (b.bottom - b.top).max(1);
+            if !st.hwnd_shell_host.is_null() {
+                MoveWindow(st.hwnd_shell_host, b.left, b.top, bw, bh, 1);
+                if let Some(sh) = &st.shell_host {
+                    sh.resize(RECT { left: 0, top: 0, right: bw, bottom: bh });
+                }
+            }
+            sync_pane_scrollbar(st);
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let pt = POINT {
+                x: (lparam as i16) as i32,
+                y: ((lparam >> 16) as i16) as i32,
+            };
+            if !st.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+                st.tracking_mouse = true;
+            }
+            let hc = pt.x >= st.btn_close_rect.left
+                && pt.x < st.btn_close_rect.right
+                && pt.y >= st.btn_close_rect.top
+                && pt.y < st.btn_close_rect.bottom;
+            let hm = st.btn_mode_rect.right > st.btn_mode_rect.left
+                && pt.x >= st.btn_mode_rect.left
+                && pt.x < st.btn_mode_rect.right
+                && pt.y >= st.btn_mode_rect.top
+                && pt.y < st.btn_mode_rect.bottom;
+            SetCursor(LoadCursorW(null_mut(), if hc || hm { IDC_HAND } else { IDC_ARROW }));
+            if hc != st.hot_close || hm != st.hot_mode {
+                st.hot_close = hc;
+                st.hot_mode = hm;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            st.tracking_mouse = false;
+            if st.hot_close || st.hot_mode {
+                st.hot_close = false;
+                st.hot_mode = false;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let pt = POINT {
+                x: (lparam as i16) as i32,
+                y: ((lparam >> 16) as i16) as i32,
+            };
+            if pt.x >= st.btn_close_rect.left
+                && pt.x < st.btn_close_rect.right
+                && pt.y >= st.btn_close_rect.top
+                && pt.y < st.btn_close_rect.bottom
+            {
+                PostMessageW(st.owner, WM_COMMAND, st.close_cmd_id, 0);
+            } else if st.btn_mode_rect.right > st.btn_mode_rect.left
+                && pt.x >= st.btn_mode_rect.left
+                && pt.x < st.btn_mode_rect.right
+                && pt.y >= st.btn_mode_rect.top
+                && pt.y < st.btn_mode_rect.bottom
+            {
+                st.mode_override = match &st.content {
+                    PreviewContent::ShellActive { .. } => PreviewModeOverride::ForceBuiltin,
+                    _ => PreviewModeOverride::ForceShell,
+                };
+                if let Some(p) = st.current_path.clone() {
+                    let is_dir = st.current_is_dir;
+                    let sz = st.current_size;
+                    let mt = st.current_mtime;
+                    let shell_on = st.cfg_shell_enabled;
+                    let max_kb = st.cfg_max_text_kb;
+                    start_preview_load(st, &p, (is_dir, sz, mt), shell_on, max_kb, true);
+                }
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as i16) as i32;
+            let step = (delta / 40).abs().max(1) as usize * 3;
+            if delta < 0 {
+                st.scroll_line = (st.scroll_line + step).min(st.max_scroll);
+            } else {
+                st.scroll_line = st.scroll_line.saturating_sub(step);
+            }
+            sync_pane_scrollbar(st);
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_VSCROLL => {
+            let code = (wparam & 0xFFFF) as i32;
+            let mut si: SCROLLINFO = std::mem::zeroed();
+            si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+            si.fMask = SIF_ALL;
+            GetScrollInfo(hwnd, SB_VERT, &mut si);
+            match code {
+                c if c == SB_LINEUP => st.scroll_line = st.scroll_line.saturating_sub(1),
+                c if c == SB_LINEDOWN => st.scroll_line = (st.scroll_line + 1).min(st.max_scroll),
+                c if c == SB_PAGEUP => {
+                    st.scroll_line = st.scroll_line.saturating_sub(si.nPage.max(1) as usize);
+                }
+                c if c == SB_PAGEDOWN => {
+                    st.scroll_line = (st.scroll_line + si.nPage.max(1) as usize).min(st.max_scroll);
+                }
+                c if c == SB_TOP => st.scroll_line = 0,
+                c if c == SB_BOTTOM => st.scroll_line = st.max_scroll,
+                c if c == SB_THUMBTRACK || c == SB_THUMBPOSITION => {
+                    st.scroll_line = (si.nTrackPos.max(0) as usize).min(st.max_scroll);
+                }
+                _ => {}
+            }
+            sync_pane_scrollbar(st);
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_NCDESTROY => {
+            if let Some(mut sh) = st.shell_host.take() {
+                sh.unload();
+            }
+            if !st.font_ui.is_null() {
+                DeleteObject(st.font_ui as _);
+            }
+            if !st.font_bold.is_null() {
+                DeleteObject(st.font_bold as _);
+            }
+            if !st.font_micro.is_null() {
+                DeleteObject(st.font_micro as _);
+            }
+            if !st.font_mono.is_null() {
+                DeleteObject(st.font_mono as _);
+            }
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn start_preview_load(
+    st: &mut PaneState,
+    path: &Path,
+    meta: (bool, u64, i64),
+    shell_enabled: bool,
+    max_text_kb: usize,
+    force_reload: bool,
+) {
+    let (is_dir, size, mtime) = meta;
+    st.cfg_shell_enabled = shell_enabled;
+    st.cfg_max_text_kb = max_text_kb;
+
+    if !force_reload && st.current_path.as_deref() == Some(path) && st.current_is_dir == is_dir {
+        return;
+    }
+
+    if let Some(mut sh) = st.shell_host.take() {
+        sh.unload();
+    }
+    if !st.hwnd_shell_host.is_null() {
+        ShowWindow(st.hwnd_shell_host, SW_HIDE);
+    }
+
+    if !force_reload {
+        st.mode_override = PreviewModeOverride::Auto;
+    }
+    st.current_path = Some(path.to_path_buf());
+    st.current_is_dir = is_dir;
+    st.current_size = size;
+    st.current_mtime = mtime;
+    st.scroll_line = 0;
+
+    let gen = st.gen_slot.fetch_add(1, Ordering::AcqRel) + 1;
+    let kind = classify_preview_kind(path, is_dir);
+    let clsid = if !is_dir {
+        lookup_preview_handler_clsid(path)
+    } else {
+        None
+    };
+    st.shell_available = clsid.is_some();
+
+    let try_shell = match st.mode_override {
+        PreviewModeOverride::ForceShell => clsid.is_some(),
+        PreviewModeOverride::ForceBuiltin => false,
+        PreviewModeOverride::Auto => shell_enabled && kind == PreviewKind::ShellDoc && clsid.is_some(),
+    };
+
+    if try_shell {
+        if let Some(cid) = clsid {
+            let b = pane_body_rect(st);
+            let bw = (b.right - b.left).max(1);
+            let bh = (b.bottom - b.top).max(1);
+            MoveWindow(st.hwnd_shell_host, b.left, b.top, bw, bh, 1);
+            ShowWindow(st.hwnd_shell_host, SW_SHOW);
+            let rc_host = RECT { left: 0, top: 0, right: bw, bottom: bh };
+            if let Some(sh) = ShellPreviewHost::open(st.hwnd_shell_host, rc_host, path, &cid, st.owner) {
+                st.shell_host = Some(sh);
+                st.content = PreviewContent::ShellActive {
+                    handler_name: String::from("Windows Preview"),
+                };
+                sync_pane_scrollbar(st);
+                InvalidateRect(st.hwnd, null(), 0);
+                return;
+            }
+            ShowWindow(st.hwnd_shell_host, SW_HIDE);
+        }
+    }
+
+    let b = pane_body_rect(st);
+    let max_dim = ((b.right - b.left).max(b.bottom - b.top).clamp(256, 1280)) as u32;
+    st.content = PreviewContent::Loading;
+    sync_pane_scrollbar(st);
+    InvalidateRect(st.hwnd, null(), 0);
+
+    let _ = st.tx.send(PreviewWorkerReq {
+        gen,
+        path: path.to_path_buf(),
+        is_dir,
+        size,
+        max_dim,
+        max_text_kb,
+        shell_available: st.shell_available,
+    });
+}
+
+pub struct PreviewPane {
+    state_ptr: *mut PaneState,
+}
+
+impl PreviewPane {
+    pub fn create(
+        parent: HWND,
+        id_child: usize,
+        close_cmd_id: usize,
+        dark: bool,
+        dpi: u32,
+        i18n: &I18n,
+    ) -> Option<Self> {
+        unsafe {
+            let hinst = GetModuleHandleW(null());
+            REG_PREVIEW_CLS.call_once(|| {
+                let cls1 = wide(CLS_PREVIEW_PANE);
+                let wc1 = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_DBLCLKS,
+                    lpfnWndProc: Some(preview_pane_wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: null_mut(),
+                    hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                    hbrBackground: null_mut(),
+                    lpszMenuName: null(),
+                    lpszClassName: cls1.as_ptr(),
+                    hIconSm: null_mut(),
+                };
+                RegisterClassExW(&wc1);
+
+                let cls2 = wide(CLS_SHELL_HOST);
+                let wc2 = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(shell_host_wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: null_mut(),
+                    hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                    hbrBackground: null_mut(),
+                    lpszMenuName: null(),
+                    lpszClassName: cls2.as_ptr(),
+                    hIconSm: null_mut(),
+                };
+                RegisterClassExW(&wc2);
+            });
+
+            let gen_slot = Arc::new(AtomicU64::new(0));
+            let tx = spawn_preview_worker(parent, Arc::clone(&gen_slot));
+            let pal = ThemePalette::for_mode(dark, Default::default());
+            let mut state = Box::new(PaneState {
+                owner: parent,
+                hwnd: null_mut(),
+                hwnd_shell_host: null_mut(),
+                close_cmd_id,
+                dark,
+                dpi,
+                pal,
+                font_ui: create_ui_font(dpi),
+                font_bold: create_ui_font_bold(dpi),
+                font_micro: create_micro_font_bold(dpi),
+                font_mono: create_mono_font(dpi),
+                line_height: scale(17, dpi),
+                scroll_line: 0,
+                max_scroll: 0,
+                current_path: None,
+                current_is_dir: false,
+                current_size: 0,
+                current_mtime: 0,
+                mode_override: PreviewModeOverride::Auto,
+                shell_available: false,
+                shell_host: None,
+                content: PreviewContent::Empty,
+                btn_mode_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                btn_close_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                hot_mode: false,
+                hot_close: false,
+                tracking_mouse: false,
+                txt_empty: i18n.t("preview.empty").to_string(),
+                txt_loading: i18n.t("preview.loading").to_string(),
+                txt_truncated: i18n.t("preview.truncated").to_string(),
+                txt_shell_lbl: i18n.t("preview.btn.shell").to_string(),
+                txt_builtin_lbl: i18n.t("preview.btn.builtin").to_string(),
+                txt_folder_lbl: i18n.t("preview.folder").to_string(),
+                cfg_shell_enabled: true,
+                cfg_max_text_kb: 128,
+                gen_slot,
+                tx,
+            });
+            let raw_ptr = &mut *state as *mut PaneState;
+            let cls = wide(CLS_PREVIEW_PANE);
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_CLIPCHILDREN | WS_VSCROLL,
+                0,
+                0,
+                320,
+                400,
+                parent,
+                id_child as HMENU,
+                hinst,
+                raw_ptr as *const _,
+            );
+            if hwnd.is_null() {
+                return None;
+            }
+            state.hwnd = hwnd;
+            apply_control_theme(hwnd, dark);
+
+            let cls_host = wide(CLS_SHELL_HOST);
+            let hhost = CreateWindowExW(
+                0,
+                cls_host.as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_CLIPCHILDREN,
+                0,
+                scale(36, dpi),
+                320,
+                360,
+                hwnd,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            state.hwnd_shell_host = hhost;
+            std::mem::forget(state);
+            Some(Self { state_ptr: raw_ptr })
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            ShowWindow((*self.state_ptr).hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    pub fn resize(&self, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            MoveWindow((*self.state_ptr).hwnd, x, y, w, h, 1);
+        }
+    }
+
+    pub fn update_theme(&mut self, dark: bool, dpi: u32, i18n: &I18n) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.dark = dark;
+            st.dpi = dpi;
+            st.pal = ThemePalette::for_mode(dark, Default::default());
+            if !st.font_ui.is_null() {
+                DeleteObject(st.font_ui as _);
+            }
+            if !st.font_bold.is_null() {
+                DeleteObject(st.font_bold as _);
+            }
+            if !st.font_micro.is_null() {
+                DeleteObject(st.font_micro as _);
+            }
+            if !st.font_mono.is_null() {
+                DeleteObject(st.font_mono as _);
+            }
+            st.font_ui = create_ui_font(dpi);
+            st.font_bold = create_ui_font_bold(dpi);
+            st.font_micro = create_micro_font_bold(dpi);
+            st.font_mono = create_mono_font(dpi);
+            st.line_height = scale(17, dpi);
+            st.txt_empty = i18n.t("preview.empty").to_string();
+            st.txt_loading = i18n.t("preview.loading").to_string();
+            st.txt_truncated = i18n.t("preview.truncated").to_string();
+            st.txt_shell_lbl = i18n.t("preview.btn.shell").to_string();
+            st.txt_builtin_lbl = i18n.t("preview.btn.builtin").to_string();
+            st.txt_folder_lbl = i18n.t("preview.folder").to_string();
+            apply_control_theme(st.hwnd, dark);
+            sync_pane_scrollbar(st);
+            InvalidateRect(st.hwnd, null(), 0);
+        }
+    }
+
+    pub fn request_preview(
+        &mut self,
+        path: &Path,
+        is_dir: bool,
+        size: u64,
+        mtime: i64,
+        cfg: &AppConfig,
+        force_reload: bool,
+    ) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            start_preview_load(
+                st,
+                path,
+                (is_dir, size, mtime),
+                cfg.preview_shell_handler,
+                cfg.preview_max_text_kb,
+                force_reload,
+            );
+        }
+    }
+
+    pub fn apply_worker_result(&mut self, res: PreviewWorkerResult) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            if res.gen != st.gen_slot.load(Ordering::Acquire) {
+                return;
+            }
+            if st.current_path.as_deref() != Some(res.path.as_path()) {
+                return;
+            }
+            if !st.hwnd_shell_host.is_null() {
+                ShowWindow(st.hwnd_shell_host, SW_HIDE);
+            }
+            st.shell_available = res.shell_available;
+            st.content = res.content;
+            st.scroll_line = 0;
+            sync_pane_scrollbar(st);
+            InvalidateRect(st.hwnd, null(), 0);
+        }
+    }
+
+    pub fn unload_and_clear(&mut self) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.gen_slot.fetch_add(1, Ordering::AcqRel);
+            if let Some(mut sh) = st.shell_host.take() {
+                sh.unload();
+            }
+            if !st.hwnd_shell_host.is_null() {
+                ShowWindow(st.hwnd_shell_host, SW_HIDE);
+            }
+            st.current_path = None;
+            st.shell_available = false;
+            st.scroll_line = 0;
+            st.content = PreviewContent::Empty;
+            sync_pane_scrollbar(st);
+            InvalidateRect(st.hwnd, null(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_kind_classification() {
+        assert_eq!(classify_preview_kind(Path::new(r"C:\foo\bar"), true), PreviewKind::Folder);
+        assert_eq!(classify_preview_kind(Path::new(r"C:\a.PNG"), false), PreviewKind::Image);
+        assert_eq!(
+            classify_preview_kind(Path::new(r"C:\top.sv"), false),
+            PreviewKind::Code(CodeLang::Verilog)
+        );
+        assert_eq!(
+            classify_preview_kind(Path::new(r"C:\main.rs"), false),
+            PreviewKind::Code(CodeLang::Rust)
+        );
+        assert_eq!(
+            classify_preview_kind(Path::new(r"C:\spec.pdf"), false),
+            PreviewKind::ShellDoc
+        );
+        assert_eq!(
+            classify_preview_kind(Path::new(r"C:\icon.svg"), false),
+            PreviewKind::ShellDoc
+        );
+    }
+
+    #[test]
+    fn text_decoding_utf8_utf16_gbk_and_binary() {
+        assert_eq!(
+            decode_text_bytes(b"hello world"),
+            Some((String::from("hello world"), "UTF-8"))
+        );
+        assert_eq!(
+            decode_text_bytes(b"\xEF\xBB\xBFabc"),
+            Some((String::from("abc"), "UTF-8 BOM"))
+        );
+        // UTF-16 LE BOM + "AB"
+        assert_eq!(
+            decode_text_bytes(&[0xFF, 0xFE, b'A', 0x00, b'B', 0x00]),
+            Some((String::from("AB"), "UTF-16 LE"))
+        );
+        // Binary null bytes rejected
+        assert_eq!(decode_text_bytes(b"ELF\x00\x01\x02\x03"), None);
+    }
+
+    #[test]
+    fn syntax_highlight_tokens() {
+        let src = "// comment\npub fn add(x: u32) -> u32 {\n    let msg = \"ok\";\n    return 42;\n}\n";
+        let (lines, total) = highlight_code_lines(src, CodeLang::Rust);
+        assert_eq!(total, 5);
+        assert_eq!(lines[0][0].0, TokenKind::Comment);
+        assert!(lines[1].iter().any(|(k, s)| *k == TokenKind::Keyword && s == "fn"));
+        assert!(lines[1].iter().any(|(k, s)| *k == TokenKind::TypeName && s == "u32"));
+        assert!(lines[2].iter().any(|(k, s)| *k == TokenKind::StringLit && s == "\"ok\""));
+        assert!(lines[3].iter().any(|(k, s)| *k == TokenKind::Number && s == "42"));
+
+        let vsrc = "`timescale 1ns/1ps\nmodule top(input logic clk);\n  localparam N = 8'hFF;\nendmodule\n";
+        let (vlines, _) = highlight_code_lines(vsrc, CodeLang::Verilog);
+        assert!(vlines[0].iter().any(|(k, _)| *k == TokenKind::Preproc));
+        assert!(vlines[1].iter().any(|(k, s)| *k == TokenKind::Keyword && s == "module"));
+        assert!(vlines[2].iter().any(|(k, s)| *k == TokenKind::Number && s == "8'hFF"));
+    }
+}

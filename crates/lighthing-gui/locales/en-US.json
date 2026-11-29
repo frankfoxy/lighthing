@@ -31,6 +31,9 @@
   "menu.view.filter_bar": "&Filter Bar",
   "menu.view.status_bar": "&Status Bar",
   "menu.view.quick_col": "&Quick Select Column (Key)",
+  "menu.view.preview_panel": "&Preview Panel",
+  "menu.view.preview_shell": "Use Windows Preview &Handler (PDF/Office/SVG)",
+  "menu.view.auto_fit_path": "Auto-&Fit Path Column",
   "menu.view.sort_by": "Sort &By",
   "menu.view.sort.name": "&Name",
   "menu.view.sort.path": "&Path",
@@ -98,6 +101,7 @@
   "menu.tools.ctx.fast": "F&ast Menu (<2 ms, Shift=Full)",
   "menu.tools.ctx.warmup": "Background Shell &Warmup on Startup",
   "menu.tools.global_hotkey": "Global Show/Hide &Hotkey...",
+  "menu.tools.options": "&Options...",
   "menu.tools.edit_config": "&Edit Config (lighthing.ini)",
   "menu.tools.open_cfg_dir": "Open Config &Folder",
   "menu.tools.open_perf_log": "Open &Performance Log (perf.log)",
@@ -244,5 +248,18 @@
   "dlg.progress.cancelling": "Cancelling...",
   "dlg.rename.title": "Rename — Lighthing",
   "dlg.rename.prompt": "Enter new name:",
-  "dlg.rename.fail_msg": "Failed to rename item:\n{err}"
+  "dlg.rename.fail_msg": "Failed to rename item:\n{err}",
+
+  "opt.title": "Options - Lighthing",
+  "opt.tab.general": "General",
+  "opt.tab.keyboard": "Keyboard",
+  "opt.tab.preview": "Preview",
+  "opt.tab.indexes": "Indexes & Exclude",
+
+  "preview.empty": "Select a file or folder to preview",
+  "preview.loading": "Loading preview...",
+  "preview.truncated": "Head preview only ({lines} lines read)",
+  "preview.btn.shell": "Shell",
+  "preview.btn.builtin": "Built-in",
+  "preview.folder": "Folder"
 }

@@ -31,6 +31,9 @@
   "menu.view.filter_bar": "筛选下拉框(&F)",
   "menu.view.status_bar": "状态栏(&S)",
   "menu.view.quick_col": "快速选择键列(&Q)",
+  "menu.view.preview_panel": "预览面板(&P)",
+  "menu.view.preview_shell": "启用 Windows 预览扩展 (PDF/Office/SVG)(&H)",
+  "menu.view.auto_fit_path": "路径列自动撑满窗口(&F)",
   "menu.view.sort_by": "排序方式(&B)",
   "menu.view.sort.name": "名称(&N)",
   "menu.view.sort.path": "路径(&P)",
@@ -98,6 +101,7 @@
   "menu.tools.ctx.fast": "极速菜单 (<2ms，Shift+右键开完整) (&S)",
   "menu.tools.ctx.warmup": "启动后后台静默预热右键扩展(&W)",
   "menu.tools.global_hotkey": "全局呼出快捷键(&H)...",
+  "menu.tools.options": "选项设置(&O)...",
   "menu.tools.edit_config": "编辑配置文件 (lighthing.ini)(&E)",
   "menu.tools.open_cfg_dir": "打开配置目录(&O)",
   "menu.tools.open_perf_log": "打开性能统计日志 (perf.log)(&P)",
@@ -244,5 +248,18 @@
   "dlg.progress.cancelling": "正在取消...",
   "dlg.rename.title": "重命名 — Lighthing",
   "dlg.rename.prompt": "请输入新名称：",
-  "dlg.rename.fail_msg": "重命名失败：\n{err}"
+  "dlg.rename.fail_msg": "重命名失败：\n{err}",
+
+  "opt.title": "选项设置 - Lighthing",
+  "opt.tab.general": "常规",
+  "opt.tab.keyboard": "快捷键与热键",
+  "opt.tab.preview": "预览面板",
+  "opt.tab.indexes": "索引与排除",
+
+  "preview.empty": "选择文件或文件夹以预览",
+  "preview.loading": "正在加载预览...",
+  "preview.truncated": "仅预览文件头部内容（共读取 {lines} 行）",
+  "preview.btn.shell": "系统预览",
+  "preview.btn.builtin": "内置",
+  "preview.folder": "文件夹"
 }
