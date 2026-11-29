@@ -297,6 +297,19 @@ pub struct AppConfig {
     pub ctx_vis_copy_wsl: CtxItemVis,
     pub ctx_vis_delete_wsl: CtxItemVis,
     pub ctx_vis_set_run_count: CtxItemVis,
+    // Stage 3: Fonts & Colors, DB Location, Folders Rescan, File Lists (EFU)
+    pub ui_font_family: String,
+    pub color_list_bg: Option<u32>,
+    pub color_list_fg: Option<u32>,
+    pub color_sel_bg: Option<u32>,
+    pub color_sel_fg: Option<u32>,
+    pub color_hl_bg: Option<u32>,
+    pub color_hl_fg: Option<u32>,
+    pub color_edit_bg: Option<u32>,
+    pub color_edit_fg: Option<u32>,
+    pub database_location: String,
+    pub folder_rescan_interval_mins: u32,
+    pub file_lists: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,8 +519,71 @@ impl KeyChord {
     }
 }
 
+pub fn parse_chord_list(spec: &str) -> Vec<KeyChord> {
+    let mut out = Vec::new();
+    for tok in spec.split([',', ';']) {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ch) = KeyChord::parse(trimmed) {
+            if !out.contains(&ch) {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
 pub fn chord_matches(spec: &str, ctrl: bool, alt: bool, shift: bool, vk: u16) -> bool {
-    KeyChord::parse(spec).is_some_and(|c| c.matches(ctrl, alt, shift, vk))
+    parse_chord_list(spec)
+        .iter()
+        .any(|c| c.matches(ctrl, alt, shift, vk))
+}
+
+pub fn primary_chord_display(spec: &str) -> String {
+    parse_chord_list(spec)
+        .into_iter()
+        .next()
+        .map(KeyChord::format)
+        .unwrap_or_default()
+}
+
+pub fn append_chord_spec(existing: &str, new_chord: &str) -> String {
+    let mut list = parse_chord_list(existing);
+    if let Some(ch) = KeyChord::parse(new_chord) {
+        if !list.contains(&ch) {
+            list.push(ch);
+        }
+    }
+    if list.is_empty() {
+        String::from("none")
+    } else {
+        list.into_iter()
+            .map(KeyChord::format)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+pub fn colorref_to_hex(cr: u32) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        cr & 0xFF,
+        (cr >> 8) & 0xFF,
+        (cr >> 16) & 0xFF
+    )
+}
+
+pub fn parse_hex_colorref(s: &str) -> Option<u32> {
+    let hex = s.trim().strip_prefix('#').unwrap_or_else(|| s.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u32::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u32::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u32::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(r | (g << 8) | (b << 16))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -698,6 +774,18 @@ impl Default for AppConfig {
             ctx_vis_copy_wsl: CtxItemVis::Show,
             ctx_vis_delete_wsl: CtxItemVis::Show,
             ctx_vis_set_run_count: CtxItemVis::Show,
+            ui_font_family: String::new(),
+            color_list_bg: None,
+            color_list_fg: None,
+            color_sel_bg: None,
+            color_sel_fg: None,
+            color_hl_bg: None,
+            color_hl_fg: None,
+            color_edit_bg: None,
+            color_edit_fg: None,
+            database_location: String::new(),
+            folder_rescan_interval_mins: 0,
+            file_lists: Vec::new(),
         }
     }
 }
@@ -782,7 +870,8 @@ impl AppConfig {
             let key = raw_k.trim().to_ascii_lowercase();
             let val = raw_v.trim();
             match section.as_str() {
-                "general" | "ui" | "home" | "search" | "results" | "contextmenu" | "history" => {
+                "general" | "ui" | "home" | "search" | "results" | "contextmenu" | "history"
+                | "colors" | "indexes" => {
                     cfg.apply_general_kv(&key, val);
                 }
                 "shortcuts" => cfg.apply_shortcut_kv(&key, val),
@@ -1221,6 +1310,33 @@ impl AppConfig {
             "ctx_vis_copy_wsl" => self.ctx_vis_copy_wsl = CtxItemVis::parse_ini(val),
             "ctx_vis_delete_wsl" => self.ctx_vis_delete_wsl = CtxItemVis::parse_ini(val),
             "ctx_vis_set_run_count" => self.ctx_vis_set_run_count = CtxItemVis::parse_ini(val),
+            "font_family" => {
+                self.ui_font_family = val.trim().to_string();
+            }
+            "color_list_bg" => self.color_list_bg = parse_hex_colorref(val),
+            "color_list_fg" => self.color_list_fg = parse_hex_colorref(val),
+            "color_sel_bg" => self.color_sel_bg = parse_hex_colorref(val),
+            "color_sel_fg" => self.color_sel_fg = parse_hex_colorref(val),
+            "color_hl_bg" => self.color_hl_bg = parse_hex_colorref(val),
+            "color_hl_fg" => self.color_hl_fg = parse_hex_colorref(val),
+            "color_edit_bg" => self.color_edit_bg = parse_hex_colorref(val),
+            "color_edit_fg" => self.color_edit_fg = parse_hex_colorref(val),
+            "database_location" => {
+                self.database_location = val.trim().to_string();
+            }
+            "folder_rescan_interval_mins" => {
+                if let Ok(v) = val.trim().parse::<u32>() {
+                    self.folder_rescan_interval_mins = v.min(1440);
+                }
+            }
+            "file_lists" => {
+                self.file_lists = val
+                    .split(['|', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
             _ => {}
         }
     }
@@ -1483,6 +1599,19 @@ impl AppConfig {
         let cv_wsl = self.ctx_vis_copy_wsl.as_ini_str();
         let cv_del_wsl = self.ctx_vis_delete_wsl.as_ini_str();
         let cv_rc = self.ctx_vis_set_run_count.as_ini_str();
+        let font_fam = self.ui_font_family.trim();
+        let fmt_opt_col = |c: Option<u32>| c.map(colorref_to_hex).unwrap_or_default();
+        let c_lbg = fmt_opt_col(self.color_list_bg);
+        let c_lfg = fmt_opt_col(self.color_list_fg);
+        let c_sbg = fmt_opt_col(self.color_sel_bg);
+        let c_sfg = fmt_opt_col(self.color_sel_fg);
+        let c_hbg = fmt_opt_col(self.color_hl_bg);
+        let c_hfg = fmt_opt_col(self.color_hl_fg);
+        let c_ebg = fmt_opt_col(self.color_edit_bg);
+        let c_efg = fmt_opt_col(self.color_edit_fg);
+        let db_loc = self.database_location.trim();
+        let rescan_mins = self.folder_rescan_interval_mins.min(1440);
+        let file_lists_joined = self.file_lists.join("|");
 
         format!(
             "\
@@ -1655,6 +1784,22 @@ run_in_background = {run_in_bg}
 show_tray_icon = {show_tray}
 single_click_tray = {single_tray}
 new_window_from_tray = {new_win_tray}
+font_family = {font_fam}
+
+[Colors]
+color_list_bg = {c_lbg}
+color_list_fg = {c_lfg}
+color_sel_bg = {c_sbg}
+color_sel_fg = {c_sfg}
+color_hl_bg = {c_hbg}
+color_hl_fg = {c_hfg}
+color_edit_bg = {c_ebg}
+color_edit_fg = {c_efg}
+
+[Indexes]
+database_location = {db_loc}
+folder_rescan_interval_mins = {rescan_mins}
+file_lists = {file_lists_joined}
 
 [History]
 enable_search_history = {hi_search_en}
@@ -2071,6 +2216,18 @@ mod tests {
             open_path_dblclk_path_col: false,
             max_search_history: 120,
             ctx_vis_delete_wsl: CtxItemVis::ShiftOnly,
+            ui_font_family: "Consolas".into(),
+            color_list_bg: parse_hex_colorref("#123456"),
+            color_list_fg: parse_hex_colorref("#ABCDEF"),
+            color_sel_bg: parse_hex_colorref("#224466"),
+            color_sel_fg: Some(0x00112233),
+            color_hl_bg: parse_hex_colorref("#FEDCB0"),
+            color_hl_fg: None,
+            color_edit_bg: parse_hex_colorref("#010203"),
+            color_edit_fg: parse_hex_colorref("#FAFAFA"),
+            database_location: r"D:\Indexes\custom.lthg".into(),
+            folder_rescan_interval_mins: 60,
+            file_lists: vec![r"D:\Archive\nas.efu".into(), r"E:\Cold\backup.efu".into()],
             ..Default::default()
         };
         cfg.push_recent_index(Path::new(r"C:\test\a.lthg"));
@@ -2120,6 +2277,21 @@ mod tests {
         let win_grave = KeyChord::parse("Win+`").unwrap();
         assert!(win_grave.matches_full(false, false, false, true, 0xC0));
         assert_eq!(win_grave.format(), "Win+`");
+
+        // Multi-shortcut list, dedup append, and primary display
+        assert!(chord_matches("Ctrl+L, Alt+D", true, false, false, b'L' as u16));
+        assert!(chord_matches("Ctrl+L, Alt+D", false, true, false, b'D' as u16));
+        assert!(!chord_matches("Ctrl+L, Alt+D", false, false, true, b'L' as u16));
+        assert_eq!(primary_chord_display("Ctrl+L, Alt+D"), "Ctrl+L");
+        assert_eq!(primary_chord_display("none"), "");
+        assert_eq!(append_chord_spec("Ctrl+L", "Alt+D"), "Ctrl+L, Alt+D");
+        assert_eq!(append_chord_spec("Ctrl+L, Alt+D", "alt+d"), "Ctrl+L, Alt+D");
+        assert_eq!(append_chord_spec("none", "Ctrl+K"), "Ctrl+K");
+
+        // COLORREF <-> #RRGGBB non-palindromic roundtrip (checks R/B channel order)
+        let cr = parse_hex_colorref("#123456").unwrap();
+        assert_eq!(cr, 0x0056_3412);
+        assert_eq!(colorref_to_hex(cr), "#123456");
     }
 
     #[test]

@@ -136,10 +136,10 @@ use shell_menu::{
 };
 use theme::{
     apply_combobox_theme, apply_control_theme, apply_listview_theme, apply_window_dark_mode,
-    create_micro_font_bold, create_pinyin_font, create_ui_font_bold_sized, create_ui_font_sized,
-    disable_ime_for_window, enable_dark_menus, enable_dpi_awareness, is_system_dark_mode,
-    load_app_icon, load_mono_icon, scale, set_header_sort_arrow, set_window_topmost, wide,
-    window_dpi, ThemePalette,
+    create_micro_font_bold, create_pinyin_font, create_ui_font_family_bold_sized,
+    create_ui_font_family_sized, disable_ime_for_window, enable_dark_menus,
+    enable_dpi_awareness, is_system_dark_mode, load_app_icon, load_mono_icon, scale,
+    set_header_sort_arrow, set_window_topmost, wide, window_dpi, ThemePalette,
 };
 use tray::{
     TrayHandle, CMD_TRAY_EXIT, CMD_TRAY_SHOW, HOTKEY_NEW_ID, HOTKEY_SHOW_ID, HOTKEY_TOGGLE_ID,
@@ -322,6 +322,7 @@ const TIMER_PREVIEW_DEBOUNCE: usize = 7;
 const TIMER_HIST_COMMIT: usize = 8;
 const TIMER_OSD_HOLD: usize = 9;
 const TIMER_OSD_POLL: usize = 10;
+const TIMER_FOLDER_RESCAN: usize = 11;
 const WM_QUERY_DONE: u32 = WM_APP + 1;
 const WM_INDEX_UPDATED: u32 = WM_APP + 3;
 const WM_REBUILD_DONE: u32 = WM_APP + 4;
@@ -405,8 +406,11 @@ struct ExportOutcome {
 
 struct RescanOutcome {
     folder: PathBuf,
+    show_notice: bool,
     result: std::io::Result<usize>,
 }
+
+const WM_EFU_LOADED: u32 = WM_APP + 23;
 
 struct WslScanOutcome {
     targets: Vec<(String, bool)>,
@@ -610,6 +614,7 @@ struct GuiState {
     smoke_test: bool,
     tray: Option<TrayHandle>,
     icons: Option<IconCache>,
+    loaded_efu_paths: Vec<String>,
     hwnd_splitter: HWND,
     hwnd_splitter_tip: HWND,
     hwnd_search_tip: HWND,
@@ -659,7 +664,7 @@ impl GuiState {
     fn rebuild_brushes_and_theme(&mut self) {
         self.dark = self.effective_dark();
         enable_dark_menus(self.dark);
-        self.pal = ThemePalette::for_mode(self.dark, self.cfg.highlight_style);
+        self.pal = ThemePalette::for_config(self.dark, &self.cfg);
         unsafe {
             for b in [
                 self.brush_win_bg,
@@ -715,6 +720,9 @@ impl GuiState {
             );
             DrawMenuBar(self.hwnd_main);
             InvalidateRect(self.hwnd_main, null(), 1);
+            if !self.hwnd_edit.is_null() {
+                InvalidateRect(self.hwnd_edit, null(), 1);
+            }
             InvalidateRect(self.hwnd_list, null(), 1);
             if !self.hwnd_filter.is_null() {
                 InvalidateRect(self.hwnd_filter, null(), 1);
@@ -755,8 +763,8 @@ impl GuiState {
 
     fn rebuild_ui_fonts(&mut self) {
         let dpi = window_dpi(self.hwnd_main);
-        let new_font = create_ui_font_sized(dpi, self.cfg.ui_font_size);
-        let new_bold = create_ui_font_bold_sized(dpi, self.cfg.ui_font_size);
+        let new_font = create_ui_font_family_sized(dpi, self.cfg.ui_font_size, &self.cfg.ui_font_family);
+        let new_bold = create_ui_font_family_bold_sized(dpi, self.cfg.ui_font_size, &self.cfg.ui_font_family);
         unsafe {
             if !self.hwnd_edit.is_null() {
                 SendMessageW(self.hwnd_edit, WM_SETFONT, new_font as WPARAM, 1);
@@ -928,6 +936,158 @@ fn restart_live_sync(st: &mut GuiState) {
             &st.priority_gate,
         );
     }
+}
+
+fn resolve_configured_index_path(cfg: &AppConfig) -> Option<PathBuf> {
+    let trimmed = cfg.database_location.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lthg"))
+    {
+        Some(p)
+    } else {
+        Some(p.join("index.lthg"))
+    }
+}
+
+fn sync_folder_rescan_timer(st: &GuiState) {
+    if st.hwnd_main.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(st.hwnd_main, TIMER_FOLDER_RESCAN);
+        if !st.smoke_test && st.cfg.folder_rescan_interval_mins > 0 && !st.cfg.custom_folders.is_empty() {
+            let mins = st.cfg.folder_rescan_interval_mins.min(1440);
+            SetTimer(st.hwnd_main, TIMER_FOLDER_RESCAN, mins * 60_000, None);
+        }
+    }
+}
+
+fn spawn_rescan_all_custom_folders(st: &GuiState, show_notice: bool) {
+    if st.smoke_test || st.rebuild_busy.load(Ordering::Acquire) {
+        return;
+    }
+    let dirs: Vec<PathBuf> = st
+        .cfg
+        .custom_folders
+        .iter()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir())
+        .collect();
+    if dirs.is_empty() {
+        return;
+    }
+    let filter = CompiledExclude::from_config(&st.cfg.exclude);
+    let eng = Arc::clone(&st.engine);
+    let ov = Arc::clone(&st.overlay);
+    let wal = Arc::clone(&st.wal);
+    let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    thread::spawn(move || {
+        let mut total = 0usize;
+        let mut last_err: Option<std::io::Error> = None;
+        for dir in &dirs {
+            match rescan_folder_into_overlay(dir, &eng, &ov, &wal, &filter) {
+                Ok(n) => total += n,
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        let hv = *hwnd_slot.lock().unwrap();
+        if hv != 0 {
+            let res = match last_err {
+                Some(e) if total == 0 => Err(e),
+                _ => Ok(total),
+            };
+            let folder = if dirs.len() == 1 {
+                dirs[0].clone()
+            } else {
+                PathBuf::from(format!("{} folders", dirs.len()))
+            };
+            let boxed = Box::into_raw(Box::new(RescanOutcome {
+                folder,
+                show_notice,
+                result: res,
+            })) as LPARAM;
+            unsafe {
+                PostMessageW(hv as HWND, WM_RESCAN_DONE, 0, boxed);
+            }
+        }
+    });
+}
+
+fn spawn_reload_efu_lists(st: &mut GuiState) {
+    if st.smoke_test {
+        return;
+    }
+    let prev_paths = std::mem::take(&mut st.loaded_efu_paths);
+    let efu_files = st.cfg.file_lists.clone();
+    if prev_paths.is_empty() && efu_files.is_empty() {
+        return;
+    }
+    let exclude_cfg = st.cfg.exclude.clone();
+    let eng_arc = Arc::clone(&st.engine);
+    let ov_arc = Arc::clone(&st.overlay);
+    let hwnd_slot = Arc::clone(&st.hwnd_slot);
+    thread::spawn(move || {
+        use lighthing_core::overlay::{normalize_win_path, split_parent_and_name};
+        let filter = CompiledExclude::from_config(&exclude_cfg);
+        let mut parsed = Vec::new();
+        for f in &efu_files {
+            if let Ok(list) = lighthing_core::parse_efu_file(Path::new(f)) {
+                parsed.extend(list);
+            }
+        }
+        let prepared: Vec<(String, bool, Option<u64>, u32, u16)> = {
+            let eng = eng_arc.read().unwrap();
+            parsed
+                .into_iter()
+                .filter_map(|e| {
+                    let clean = normalize_win_path(&e.full_path);
+                    if clean.is_empty() {
+                        return None;
+                    }
+                    let (_, name) = split_parent_and_name(&clean);
+                    if !filter.allows_entry(&clean, &name, e.is_dir, false) {
+                        return None;
+                    }
+                    if eng.find_entry_id_by_path(&clean).is_some() {
+                        return None;
+                    }
+                    let ext_id = if e.is_dir { 0 } else { eng.find_ext_id(&name) };
+                    Some((clean, e.is_dir, e.size, e.mtime_sec, ext_id))
+                })
+                .collect()
+        };
+        let new_set: hashbrown::HashSet<String> = prepared
+            .iter()
+            .map(|(p, ..)| p.to_ascii_lowercase())
+            .collect();
+        let new_paths: Vec<String> = prepared.iter().map(|(p, ..)| p.clone()).collect();
+        ov_arc.mutate(|ov| {
+            for old_p in &prev_paths {
+                if !new_set.contains(&old_p.to_ascii_lowercase()) {
+                    ov.apply_remove_prepared(old_p, &[]);
+                }
+            }
+            for (clean, is_dir, size, mtime_sec, ext_id) in prepared {
+                ov.apply_upsert_prepared(&clean, is_dir, size, mtime_sec, ext_id, &[]);
+            }
+        });
+        let hv = *hwnd_slot.lock().unwrap();
+        if hv != 0 {
+            let boxed = Box::into_raw(Box::new(new_paths)) as LPARAM;
+            unsafe {
+                PostMessageW(hv as HWND, WM_EFU_LOADED, 0, boxed);
+            }
+        }
+    });
 }
 
 fn pick_folder_dialog(hwnd: HWND, title: &str) -> Option<PathBuf> {
@@ -1158,7 +1318,10 @@ fn launch_confirmed_scan_rebuild_job(st: &mut GuiState) {
     let engine = Arc::clone(&st.engine);
     let overlay = Arc::clone(&st.overlay);
     let wal = Arc::clone(&st.wal);
-    let target_path = st.index_path.clone();
+    let target_path = resolve_configured_index_path(&st.cfg).unwrap_or_else(|| st.index_path.clone());
+    if let Some(parent) = target_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let busy = Arc::clone(&st.rebuild_busy);
     let hwnd_slot = Arc::clone(&st.hwnd_slot);
     let kind = st.i18n.t("menu.index.rebuild_scan").replace('&', "");
@@ -1200,12 +1363,16 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
     update_status_bar(st);
 
     let drives_spec = st.cfg.watched_drives.clone();
+    let custom_folders = st.cfg.custom_folders.clone();
     let exclude_cfg = st.cfg.exclude.clone();
     let filter = CompiledExclude::from_config(&exclude_cfg);
     let engine = Arc::clone(&st.engine);
     let overlay = Arc::clone(&st.overlay);
     let wal = Arc::clone(&st.wal);
-    let target_path = st.index_path.clone();
+    let target_path = resolve_configured_index_path(&st.cfg).unwrap_or_else(|| st.index_path.clone());
+    if let Some(parent) = target_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let busy = Arc::clone(&st.rebuild_busy);
     let hwnd_slot = Arc::clone(&st.hwnd_slot);
     let hwnd_owner = st.hwnd_main as isize;
@@ -1232,16 +1399,48 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
                         }
                     }
                 }
-                if drive_letters.is_empty() {
+                if drive_letters.is_empty() && custom_folders.is_empty() {
                     return Err(String::from("No local NTFS drives available."));
                 }
                 let mut all_entries = Vec::new();
-                for ch in drive_letters {
+                for &ch in &drive_letters {
                     let en = NtfsVolumeEnumerator::new(ch);
                     let (mut list, _) = en
                         .enumerate_with_filter(&filter, counter.as_deref())
                         .map_err(|e| format!("{ch}: {e}"))?;
                     all_entries.append(&mut list);
+                }
+                let extra_dirs: Vec<PathBuf> = custom_folders
+                    .iter()
+                    .filter_map(|f| {
+                        let t = f.trim();
+                        if t.is_empty() {
+                            return None;
+                        }
+                        let covered = drive_letters.iter().any(|&ch| {
+                            let bytes = t.as_bytes();
+                            bytes.len() >= 3
+                                && bytes[0].to_ascii_uppercase() == ch as u8
+                                && bytes[1] == b':'
+                                && (bytes[2] == b'\\' || bytes[2] == b'/')
+                        });
+                        if covered {
+                            None
+                        } else {
+                            let p = PathBuf::from(t);
+                            p.is_dir().then_some(p)
+                        }
+                    })
+                    .collect();
+                if !extra_dirs.is_empty() {
+                    if let Ok(mut extra) = WalkdirSource::enumerate_roots_with_filter(
+                        &extra_dirs,
+                        &filter,
+                        counter.as_deref(),
+                        None,
+                    ) {
+                        all_entries.append(&mut extra);
+                    }
                 }
                 IndexBuilder::build(all_entries, &tmp).map_err(|e| e.to_string())?;
                 finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
@@ -2406,7 +2605,9 @@ fn menu_label(base: &str, key: &str) -> String {
     if k.is_empty() || k.eq_ignore_ascii_case("none") || k.eq_ignore_ascii_case("disabled") {
         base.to_string()
     } else {
-        format!("{base}\t{k}")
+        let primary = config::primary_chord_display(k);
+        let disp = if primary.is_empty() { k } else { primary.as_str() };
+        format!("{base}\t{disp}")
     }
 }
 
@@ -4815,7 +5016,11 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
                     let result = rescan_folder_into_overlay(&folder, &eng, &ov, &wal, &filter);
                     let hv = *hwnd_slot.lock().unwrap();
                     if hv != 0 {
-                        let boxed = Box::into_raw(Box::new(RescanOutcome { folder, result })) as LPARAM;
+                        let boxed = Box::into_raw(Box::new(RescanOutcome {
+                            folder,
+                            show_notice: true,
+                            result,
+                        })) as LPARAM;
                         unsafe {
                             PostMessageW(hv as HWND, WM_RESCAN_DONE, 0, boxed);
                         }
@@ -6231,8 +6436,8 @@ unsafe extern "system" fn wnd_proc(
             st.hwnd_main = hwnd;
 
             let dpi = window_dpi(hwnd);
-            st.font = create_ui_font_sized(dpi, st.cfg.ui_font_size);
-            st.font_bold = create_ui_font_bold_sized(dpi, st.cfg.ui_font_size);
+            st.font = create_ui_font_family_sized(dpi, st.cfg.ui_font_size, &st.cfg.ui_font_family);
+            st.font_bold = create_ui_font_family_bold_sized(dpi, st.cfg.ui_font_size, &st.cfg.ui_font_family);
             st.font_micro_bold = create_micro_font_bold(dpi);
             st.font_pinyin = create_pinyin_font(dpi);
             st.brush_win_bg = CreateSolidBrush(st.pal.win_bg);
@@ -6615,6 +6820,7 @@ unsafe extern "system" fn wnd_proc(
                     SetTimer(hwnd, TIMER_WARMUP, 1500, None);
                 }
                 SetTimer(hwnd, TIMER_SYNC_PROGRESS, 1500, None);
+                sync_folder_rescan_timer(st);
             }
 
             layout_children(st);
@@ -6883,6 +7089,8 @@ unsafe extern "system" fn wnd_proc(
                     update_osd_from_live_keys(st);
                 } else if wparam == TIMER_OSD_POLL {
                     update_osd_from_live_keys(st);
+                } else if wparam == TIMER_FOLDER_RESCAN {
+                    spawn_rescan_all_custom_folders(st, false);
                 } else if wparam == TIMER_WSL_PROGRESS {
                     KillTimer(hwnd, TIMER_WSL_PROGRESS);
                     if let Some(ref cancel) = st.wsl_progress_cancel {
@@ -6955,6 +7163,13 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(live) = &st.live_sync {
                         live.set_busy_phase(None);
                     }
+                    if outcome.ok.is_ok() {
+                        st.index_path = outcome.target_path.clone();
+                        st.loaded_efu_paths.clear();
+                        if !st.cfg.file_lists.is_empty() {
+                            spawn_reload_efu_lists(st);
+                        }
+                    }
                     st.has_bak = st.index_path.with_extension("lthg.bak").is_file();
                     st.recovered_from_bak = false;
                     st.snap.overlay_snap = st.overlay.snapshot();
@@ -7017,9 +7232,18 @@ unsafe extern "system" fn wnd_proc(
                     let old_cfg = st.cfg.clone();
                     let new_cfg = res.cfg;
                     let lang_changed = old_cfg.language != new_cfg.language;
-                    let font_changed = old_cfg.ui_font_size != new_cfg.ui_font_size;
+                    let font_changed = old_cfg.ui_font_size != new_cfg.ui_font_size
+                        || old_cfg.ui_font_family != new_cfg.ui_font_family;
                     let theme_changed = old_cfg.theme != new_cfg.theme
-                        || old_cfg.highlight_style != new_cfg.highlight_style;
+                        || old_cfg.highlight_style != new_cfg.highlight_style
+                        || old_cfg.color_list_bg != new_cfg.color_list_bg
+                        || old_cfg.color_list_fg != new_cfg.color_list_fg
+                        || old_cfg.color_sel_bg != new_cfg.color_sel_bg
+                        || old_cfg.color_sel_fg != new_cfg.color_sel_fg
+                        || old_cfg.color_hl_bg != new_cfg.color_hl_bg
+                        || old_cfg.color_hl_fg != new_cfg.color_hl_fg
+                        || old_cfg.color_edit_bg != new_cfg.color_edit_bg
+                        || old_cfg.color_edit_fg != new_cfg.color_edit_fg;
                     let sb_changed = old_cfg.status_bar_style != new_cfg.status_bar_style;
                     let menu_bar_changed = old_cfg.show_menu_bar != new_cfg.show_menu_bar;
                     let status_bar_vis_changed = old_cfg.show_status_bar != new_cfg.show_status_bar;
@@ -7054,8 +7278,13 @@ unsafe extern "system" fn wnd_proc(
                         || pinyin_changed;
                     let sync_changed = old_cfg.auto_refresh != new_cfg.auto_refresh
                         || old_cfg.watched_drives != new_cfg.watched_drives
+                        || old_cfg.custom_folders != new_cfg.custom_folders
                         || old_cfg.exclude != new_cfg.exclude
                         || old_cfg.sync_throttle != new_cfg.sync_throttle;
+                    let rescan_iv_changed = old_cfg.folder_rescan_interval_mins
+                        != new_cfg.folder_rescan_interval_mins
+                        || old_cfg.custom_folders != new_cfg.custom_folders;
+                    let efu_changed = old_cfg.file_lists != new_cfg.file_lists;
 
                     st.cfg = new_cfg;
                     st.mode = st.cfg.storage_mode;
@@ -7196,6 +7425,12 @@ unsafe extern "system" fn wnd_proc(
                     if sync_changed {
                         restart_live_sync(st);
                     }
+                    if rescan_iv_changed {
+                        sync_folder_rescan_timer(st);
+                    }
+                    if efu_changed {
+                        spawn_reload_efu_lists(st);
+                    }
                     if query_changed || sync_changed {
                         trigger_query(st);
                     } else if mode_changed {
@@ -7226,6 +7461,7 @@ unsafe extern "system" fn wnd_proc(
                         save_search_history(&st.search_history);
                     }
                     options_dlg::OPT_ACT_OPEN_INI => handle_command(st, CMD_TOOLS_EDIT_CONFIG),
+                    options_dlg::OPT_ACT_RESCAN_FOLDERS => spawn_rescan_all_custom_folders(st, true),
                     _ => {}
                 }
             }
@@ -7615,11 +7851,13 @@ unsafe extern "system" fn wnd_proc(
                     match outcome.result {
                         Ok(cnt) => {
                             let fstr = outcome.folder.to_string_lossy().into_owned();
-                            if !st
-                                .cfg
-                                .custom_folders
-                                .iter()
-                                .any(|f| f.eq_ignore_ascii_case(&fstr))
+                            if outcome.show_notice
+                                && outcome.folder.is_dir()
+                                && !st
+                                    .cfg
+                                    .custom_folders
+                                    .iter()
+                                    .any(|f| f.eq_ignore_ascii_case(&fstr))
                             {
                                 st.cfg.custom_folders.push(fstr);
                                 st.save_config();
@@ -7629,32 +7867,50 @@ unsafe extern "system" fn wnd_proc(
                             st.snap.clear_cache();
                             trigger_live_refresh(st);
                             update_status_bar(st);
-                            let msg = st.i18n.tf(
-                                "dlg.rescan.done_msg",
-                                &[
-                                    ("count", &cnt.to_string()),
-                                    ("path", &outcome.folder.display().to_string()),
-                                ],
-                            );
-                            show_modeless_notice(
-                                st,
-                                "rescan_done",
-                                st.i18n.t("dlg.rebuild.done_title"),
-                                &msg,
-                            );
+                            if outcome.show_notice {
+                                let msg = st.i18n.tf(
+                                    "dlg.rescan.done_msg",
+                                    &[
+                                        ("count", &cnt.to_string()),
+                                        ("path", &outcome.folder.display().to_string()),
+                                    ],
+                                );
+                                show_modeless_notice(
+                                    st,
+                                    "rescan_done",
+                                    st.i18n.t("dlg.rebuild.done_title"),
+                                    &msg,
+                                );
+                            }
                         }
                         Err(e) => {
-                            let msg = st
-                                .i18n
-                                .tf("dlg.rebuild.fail_msg", &[("err", &e.to_string())]);
-                            show_modeless_notice(
-                                st,
-                                "rescan_done",
-                                st.i18n.t("dlg.rebuild.done_title"),
-                                &msg,
-                            );
+                            if outcome.show_notice {
+                                let msg = st
+                                    .i18n
+                                    .tf("dlg.rebuild.fail_msg", &[("err", &e.to_string())]);
+                                show_modeless_notice(
+                                    st,
+                                    "rescan_done",
+                                    st.i18n.t("dlg.rebuild.done_title"),
+                                    &msg,
+                                );
+                            }
                         }
                     }
+                }
+            }
+            0
+        }
+        WM_EFU_LOADED => {
+            if lparam != 0 {
+                let paths = *Box::from_raw(lparam as *mut Vec<String>);
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.loaded_efu_paths = paths;
+                    st.snap.overlay_snap = st.overlay.snapshot();
+                    st.snap.clear_cache();
+                    trigger_live_refresh(st);
+                    update_status_bar(st);
                 }
             }
             0
@@ -8299,6 +8555,7 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_WSL_PROGRESS);
                 let _ = KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
                 let _ = KillTimer(hwnd, TIMER_HIST_COMMIT);
+                let _ = KillTimer(hwnd, TIMER_FOLDER_RESCAN);
                 commit_current_query_to_history(st);
                 save_search_history(&st.search_history);
                 st.live_sync = None;
@@ -8540,6 +8797,8 @@ fn main() {
     };
 
     let index_path = if let Some(p) = explicit_index {
+        p
+    } else if let Some(p) = resolve_configured_index_path(&cfg).filter(|p| p.is_file()) {
         p
     } else if let Some(p) = lighthing_core::discover_index_path() {
         p
@@ -8940,7 +9199,7 @@ fn main() {
         ThemeMode::Light => false,
     };
     enable_dark_menus(dark);
-    let pal = ThemePalette::for_mode(dark, cfg.highlight_style);
+    let pal = ThemePalette::for_config(dark, &cfg);
     let run_history = Arc::new(Mutex::new(RunHistory::load_default()));
 
     if !smoke_test {
@@ -9135,6 +9394,7 @@ fn main() {
         smoke_test,
         tray: None,
         icons: None,
+        loaded_efu_paths: Vec::new(),
         hwnd_splitter: null_mut(),
         hwnd_splitter_tip: null_mut(),
         hwnd_search_tip: null_mut(),
@@ -9270,6 +9530,9 @@ fn main() {
                 t_boot.elapsed().as_secs_f64() * 1000.0,
                 ProcessMem::current().private_mib(),
             );
+        }
+        if !smoke_test && !state.cfg.file_lists.is_empty() {
+            spawn_reload_efu_lists(&mut state);
         }
         trigger_query(&mut state);
 

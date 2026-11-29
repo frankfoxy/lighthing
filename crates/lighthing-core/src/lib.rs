@@ -1,4 +1,5 @@
 pub mod builder;
+pub mod efu;
 pub mod engine;
 pub mod filter;
 pub mod format;
@@ -8,6 +9,7 @@ pub mod query;
 pub mod wal;
 
 pub use builder::{BuildSummary, IndexBuilder, RawInputEntry};
+pub use efu::{parse_efu_csv, parse_efu_file};
 pub use engine::{
     HybridEngine, PreparedInRam, SearchHit, SearchStats, StorageMode, VirtualBacking,
     VirtualSearchResult, DELTA_BIT,

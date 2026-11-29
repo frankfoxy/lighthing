@@ -96,6 +96,36 @@ impl ThemePalette {
             }
         }
     }
+
+    pub fn for_config(dark: bool, cfg: &crate::config::AppConfig) -> Self {
+        let mut pal = Self::for_mode(dark, cfg.highlight_style);
+        if let Some(c) = cfg.color_list_bg {
+            pal.list_bg = c;
+        }
+        if let Some(c) = cfg.color_list_fg {
+            pal.list_fg = c;
+        }
+        if let Some(c) = cfg.color_sel_bg {
+            pal.sel_bg = c;
+        }
+        if let Some(c) = cfg.color_sel_fg {
+            pal.sel_fg = c;
+        }
+        if let Some(c) = cfg.color_hl_bg {
+            pal.hl_bg = c;
+            pal.hl_use_bg = true;
+        }
+        if let Some(c) = cfg.color_hl_fg {
+            pal.hl_fg = c;
+        }
+        if let Some(c) = cfg.color_edit_bg {
+            pal.edit_bg = c;
+        }
+        if let Some(c) = cfg.color_edit_fg {
+            pal.edit_fg = c;
+        }
+        pal
+    }
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -245,6 +275,18 @@ pub fn create_ui_font_sized(dpi: u32, px: i32) -> HFONT {
 
 pub fn create_ui_font_bold_sized(dpi: u32, px: i32) -> HFONT {
     create_font_with_weight(dpi, px, FW_BOLD as i32)
+}
+
+pub fn create_ui_font_family_sized(dpi: u32, px: i32, family: &str) -> HFONT {
+    let f = family.trim();
+    let face = if f.is_empty() { "Segoe UI" } else { f };
+    create_font_custom(dpi, px.clamp(9, 16), FW_NORMAL as i32, face)
+}
+
+pub fn create_ui_font_family_bold_sized(dpi: u32, px: i32, family: &str) -> HFONT {
+    let f = family.trim();
+    let face = if f.is_empty() { "Segoe UI" } else { f };
+    create_font_custom(dpi, px.clamp(9, 16), FW_BOLD as i32, face)
 }
 
 pub fn create_ui_font(dpi: u32) -> HFONT {

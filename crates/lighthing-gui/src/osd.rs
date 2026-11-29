@@ -495,17 +495,26 @@ pub fn build_osd_payload(
     let mut col3 = Vec::new();
 
     for (spec, group, desc) in entries {
-        let Some((target_mod, cap)) = classify_spec(spec) else {
-            continue;
-        };
-        if target_mod != mod_kind {
-            continue;
-        }
-        let item = OsdShortcutItem { keycap: cap, desc };
-        match group {
-            "filter" | "edit" => col1.push(item),
-            "search" | "nav" => col2.push(item),
-            _ => col3.push(item),
+        for tok in spec.split([',', ';']) {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((target_mod, cap)) = classify_spec(trimmed) else {
+                continue;
+            };
+            if target_mod != mod_kind {
+                continue;
+            }
+            let item = OsdShortcutItem {
+                keycap: cap,
+                desc: desc.clone(),
+            };
+            match group {
+                "filter" | "edit" => col1.push(item),
+                "search" | "nav" => col2.push(item),
+                _ => col3.push(item),
+            }
         }
     }
 
@@ -1015,10 +1024,16 @@ mod tests {
 
         let mut custom_sort = sc.clone();
         custom_sort.sort_name = String::from("Ctrl+9");
+        custom_sort.focus_search = String::from("Ctrl+L, Alt+D");
         let ctrl_custom = build_osd_payload(OsdModifier::Ctrl, &custom_sort, false, 10);
         let custom_caps: Vec<&str> = ctrl_custom.columns.iter().flat_map(|c| c.items.iter().map(|i| i.keycap.as_str())).collect();
         assert!(custom_caps.contains(&"9"));
+        assert!(custom_caps.contains(&"L"));
         assert!(!custom_caps.contains(&"1..4"));
+
+        let alt_multi = build_osd_payload(OsdModifier::Alt, &custom_sort, false, 10);
+        let alt_multi_caps: Vec<&str> = alt_multi.columns.iter().flat_map(|c| c.items.iter().map(|i| i.keycap.as_str())).collect();
+        assert!(alt_multi_caps.contains(&"D"));
 
         let cs_zh = build_osd_payload(OsdModifier::CtrlShift, &sc, true, 10);
         let cs_caps: Vec<&str> = cs_zh.columns.iter().flat_map(|c| c.items.iter().map(|i| i.keycap.as_str())).collect();
