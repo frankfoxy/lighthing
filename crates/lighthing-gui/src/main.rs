@@ -8218,22 +8218,22 @@ unsafe extern "system" fn wnd_proc(
                                     "upd.up_to_date.msg",
                                     &[("current", &cur), ("latest", &latest_tag)],
                                 );
-                                MessageBoxW(
-                                    hwnd,
-                                    wide(&msg).as_ptr(),
-                                    wide(st.i18n.t("upd.up_to_date.title")).as_ptr(),
-                                    MB_OK | MB_ICONINFORMATION,
+                                show_modeless_notice(
+                                    st,
+                                    "update_check_status",
+                                    st.i18n.t("upd.up_to_date.title"),
+                                    &msg,
                                 );
                             }
                         }
                         updater::UpdateCheckOutcome::Error(err) => {
                             if res.manual {
                                 let msg = st.i18n.tf("upd.check_err.msg", &[("err", &err)]);
-                                MessageBoxW(
-                                    hwnd,
-                                    wide(&msg).as_ptr(),
-                                    wide(st.i18n.t("upd.check_err.title")).as_ptr(),
-                                    MB_OK | MB_ICONERROR,
+                                show_modeless_notice(
+                                    st,
+                                    "update_check_status",
+                                    st.i18n.t("upd.check_err.title"),
+                                    &msg,
                                 );
                             }
                         }
