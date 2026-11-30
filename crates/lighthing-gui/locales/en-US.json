@@ -163,7 +163,7 @@
   "status.sync.off": "Off",
   "status.tip.sync": "Auto-Refresh: {phase} | {ops} ops/s | Pending: {pending} | Delta: +{added}/-{deleted} (click or {key} to Pause/Resume)",
 
-  "tray.tip": "Lighthing v0.5.1-dev6 — Fast Hybrid File Search",
+  "tray.tip": "Lighthing v0.5.1-dev7 — Fast Hybrid File Search",
   "tray.show": "Show / Hide Window",
   "tray.exit": "Exit Lighthing",
 
@@ -233,7 +233,7 @@
   "dlg.index_info.body": "Index File: {path}\nFile Size: {file_mib} MiB (.lthg v1, CRC32C {crc_ok}, .bak {bak_ok}{recovered})\nStorage Mode: {mode}\nEntries: {entries} ({dirs} folders)  |  Live Delta: +{ov_add} / -{ov_del}\nBlocks: {blocks} (512 entries/block)  |  Extensions: {exts}  |  Trigrams: {trigrams}\nRaw Names: {raw_mib} MiB -> Zstd-3: {comp_mib} MiB ({ratio}x)\nPinyin Index: {pinyin}\n\nProcess Private RAM: {priv_mib} MiB  |  Working Set: {ws_mib} MiB\n\nLive Auto-Refresh & Telemetry:\n  Status: {sync_phase} ({sync_backend})\n  Watched Roots: {watched_roots}\n  Events: {events} total  |  Coalesced Saved: {coalesced}  |  Struct Rate: {ops_sec}/s  |  Modify Rate: {mod_ops}/s  |  CPU: {cpu_pct}%\n  WAL: {wal_frames} frames ({wal_kb} KiB)\n\nSync & I/O Policy ([SyncThrottle] in lighthing.ini):\n  Burst Cooldown: {burst_on} (>{burst_ops} ops/s -> settle {burst_sec}s, max {burst_max}s)\n  Size/Modify Debounce: {track_sz} ({mod_ms} ms settle)  |  FRN/Path Coalescing: {coal_on}\n  Exclude Rules: {excl_on} ({excl_files})",
 
   "dlg.about.title": "About Lighthing",
-  "dlg.about.body": "Lighthing v0.5.1-dev6\n\nUltra-lightweight live NTFS/file search engine in pure Win32 + Rust.\n• Live zero-admin auto-refresh with mutation-rate cooldown & CRC32C WAL\n• Atomic snapshot rebuild & .bak rollback + Exclude rules (*.lnk;~$*)\n• Hybrid (RAM+Disk mmap) & In-RAM modes + configurable Global Hotkey\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini",
+  "dlg.about.body": "Lighthing v0.5.1-dev7\n\nUltra-lightweight live NTFS/file search engine in pure Win32 + Rust.\n• Live zero-admin auto-refresh with mutation-rate cooldown & CRC32C WAL\n• Atomic snapshot rebuild & .bak rollback + Exclude rules (*.lnk;~$*)\n• Hybrid (RAM+Disk mmap) & In-RAM modes + configurable Global Hotkey\n\nRepository: https://github.com/frankfoxy/lighthing\nConfig File: %LOCALAPPDATA%\\Lighthing\\lighthing.ini",
 
   "dlg.btn.ok": "OK",
   "dlg.btn.yes": "Yes",

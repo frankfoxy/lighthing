@@ -5,6 +5,7 @@ mod dialogs;
 mod highlight;
 mod history;
 mod i18n;
+mod image_view;
 mod options_dlg;
 mod osd;
 mod perf_log;
@@ -4868,6 +4869,18 @@ unsafe fn handle_hover_mouse_wheel(st: &mut GuiState, msg: &MSG) -> bool {
         step_search_history_by_wheel(st, delta);
         return true;
     }
+    if st.cfg.show_preview_panel {
+        if let Some(p) = st.preview.as_ref() {
+            let phwnd = p.hwnd();
+            if !phwnd.is_null() && under == phwnd {
+                if msg.hwnd != phwnd {
+                    SendMessageW(phwnd, WM_MOUSEWHEEL, msg.wParam, msg.lParam);
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
     false
 }
 
@@ -6101,6 +6114,14 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
                     .preview
                     .as_mut()
                     .is_some_and(|p| p.is_video_active() && p.handle_video_key(vk, ctrl))
+            {
+                return true;
+            }
+            if !alt
+                && st
+                    .preview
+                    .as_mut()
+                    .is_some_and(|p| p.is_image_active() && p.handle_image_key(vk, ctrl, shift))
             {
                 return true;
             }
