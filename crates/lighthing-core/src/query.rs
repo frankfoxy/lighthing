@@ -1,6 +1,10 @@
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
+use crate::date_query::{
+    parse_bare_date_expr, parse_prefixed_date_expr, strip_date_field_prefix,
+    try_parse_multi_word_date, DateContext,
+};
 use crate::format::{
     contains_ascii_ci, pack_trigram, DirTable, ExtTable, FLAG_IS_DIR, FLAG_NON_ASCII, PARENT_MASK,
 };
@@ -66,6 +70,8 @@ pub struct SearchOptions {
     pub compute_total_size: bool,
     pub future_mtime_mode: FutureMtimeMode,
     pub now_unix_sec: Option<u32>,
+    #[serde(default)]
+    pub tz_offset_sec: Option<i32>,
     #[serde(default = "default_true")]
     pub match_whole_filename_wildcards: bool,
     pub allow_literal_operators: bool,
@@ -104,6 +110,7 @@ impl Default for SearchOptions {
             compute_total_size: false,
             future_mtime_mode: FutureMtimeMode::PushToEnd,
             now_unix_sec: None,
+            tz_offset_sec: None,
             match_whole_filename_wildcards: true,
             allow_literal_operators: false,
             replace_forward_slashes: true,
@@ -205,6 +212,10 @@ pub enum TrigramPlan {
 enum Token {
     Word(String),
     Phrase(String),
+    DateRange {
+        min_sec: Option<u32>,
+        max_sec: Option<u32>,
+    },
     Or,
     Not,
     LParen,
@@ -280,13 +291,43 @@ fn tokenize_with_opts(input: &str, allow_literal_ops: bool) -> Vec<Token> {
     out
 }
 
-pub fn parse_query(input: &str) -> Expr {
-    let tokens = tokenize_with_opts(input, false);
-    if tokens.is_empty() {
-        return Expr::All;
+fn coalesce_date_tokens(tokens: Vec<Token>, date_ctx: &DateContext) -> Vec<Token> {
+    if tokens.len() < 2 {
+        return tokens;
     }
-    let mut pos = 0usize;
-    parse_top(&tokens, &mut pos, false, true, true)
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let Token::Word(w0) = &tokens[i] {
+            let mut words: [&str; 3] = [w0.as_str(), "", ""];
+            let mut w_count = 1usize;
+            for (off, slot) in words.iter_mut().enumerate().skip(1) {
+                if let Some(Token::Word(wn)) = tokens.get(i + off) {
+                    *slot = wn.as_str();
+                    w_count += 1;
+                } else {
+                    break;
+                }
+            }
+            if w_count >= 2 {
+                if let Some((used, dm)) = try_parse_multi_word_date(&words[..w_count], date_ctx) {
+                    out.push(Token::DateRange {
+                        min_sec: dm.min_sec,
+                        max_sec: dm.max_sec,
+                    });
+                    i += used;
+                    continue;
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+pub fn parse_query(input: &str) -> Expr {
+    parse_query_with_opts(input, &SearchOptions::default())
 }
 
 pub fn parse_query_with_opts(input: &str, opts: &SearchOptions) -> Expr {
@@ -301,19 +342,17 @@ pub fn parse_query_with_opts(input: &str, opts: &SearchOptions) -> Expr {
             match_path: opts.match_path,
         };
     }
-    let effective: std::borrow::Cow<'_, str> = if opts.replace_forward_slashes && input.contains('/') {
-        std::borrow::Cow::Owned(input.replace('/', "\\"))
-    } else {
-        std::borrow::Cow::Borrowed(input)
-    };
-    let tokens = tokenize_with_opts(&effective, opts.allow_literal_operators);
+    let tokens = tokenize_with_opts(input, opts.allow_literal_operators);
     if tokens.is_empty() {
         return Expr::All;
     }
+    let date_ctx = DateContext::from_opts(opts);
+    let tokens = coalesce_date_tokens(tokens, &date_ctx);
     let mut pos = 0usize;
     parse_top(
         &tokens,
         &mut pos,
+        &date_ctx,
         opts.or_precedence,
         opts.replace_forward_slashes,
         opts.match_whole_filename_wildcards,
@@ -323,27 +362,29 @@ pub fn parse_query_with_opts(input: &str, opts: &SearchOptions) -> Expr {
 fn parse_top(
     tokens: &[Token],
     pos: &mut usize,
+    date_ctx: &DateContext,
     or_precedence: bool,
     replace_slashes: bool,
     whole_wildcards: bool,
 ) -> Expr {
     if or_precedence {
-        parse_and_outer(tokens, pos, replace_slashes, whole_wildcards)
+        parse_and_outer(tokens, pos, date_ctx, replace_slashes, whole_wildcards)
     } else {
-        parse_or(tokens, pos, replace_slashes, whole_wildcards)
+        parse_or(tokens, pos, date_ctx, replace_slashes, whole_wildcards)
     }
 }
 
 fn parse_or(
     tokens: &[Token],
     pos: &mut usize,
+    date_ctx: &DateContext,
     replace_slashes: bool,
     whole_wildcards: bool,
 ) -> Expr {
-    let mut branches = vec![parse_and(tokens, pos, replace_slashes, whole_wildcards)];
+    let mut branches = vec![parse_and(tokens, pos, date_ctx, replace_slashes, whole_wildcards)];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
-        branches.push(parse_and(tokens, pos, replace_slashes, whole_wildcards));
+        branches.push(parse_and(tokens, pos, date_ctx, replace_slashes, whole_wildcards));
     }
     if branches.len() == 1 {
         branches.pop().unwrap()
@@ -355,6 +396,7 @@ fn parse_or(
 fn parse_and(
     tokens: &[Token],
     pos: &mut usize,
+    date_ctx: &DateContext,
     replace_slashes: bool,
     whole_wildcards: bool,
 ) -> Expr {
@@ -362,7 +404,14 @@ fn parse_and(
     while *pos < tokens.len() {
         match &tokens[*pos] {
             Token::Or | Token::RParen => break,
-            _ => parts.push(parse_not(tokens, pos, false, replace_slashes, whole_wildcards)),
+            _ => parts.push(parse_not(
+                tokens,
+                pos,
+                date_ctx,
+                false,
+                replace_slashes,
+                whole_wildcards,
+            )),
         }
     }
     if parts.is_empty() {
@@ -377,6 +426,7 @@ fn parse_and(
 fn parse_and_outer(
     tokens: &[Token],
     pos: &mut usize,
+    date_ctx: &DateContext,
     replace_slashes: bool,
     whole_wildcards: bool,
 ) -> Expr {
@@ -385,7 +435,13 @@ fn parse_and_outer(
         if tokens[*pos] == Token::RParen {
             break;
         }
-        parts.push(parse_or_inner(tokens, pos, replace_slashes, whole_wildcards));
+        parts.push(parse_or_inner(
+            tokens,
+            pos,
+            date_ctx,
+            replace_slashes,
+            whole_wildcards,
+        ));
     }
     if parts.is_empty() {
         Expr::All
@@ -399,13 +455,28 @@ fn parse_and_outer(
 fn parse_or_inner(
     tokens: &[Token],
     pos: &mut usize,
+    date_ctx: &DateContext,
     replace_slashes: bool,
     whole_wildcards: bool,
 ) -> Expr {
-    let mut branches = vec![parse_not(tokens, pos, true, replace_slashes, whole_wildcards)];
+    let mut branches = vec![parse_not(
+        tokens,
+        pos,
+        date_ctx,
+        true,
+        replace_slashes,
+        whole_wildcards,
+    )];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
-        branches.push(parse_not(tokens, pos, true, replace_slashes, whole_wildcards));
+        branches.push(parse_not(
+            tokens,
+            pos,
+            date_ctx,
+            true,
+            replace_slashes,
+            whole_wildcards,
+        ));
     }
     if branches.len() == 1 {
         branches.pop().unwrap()
@@ -417,22 +488,24 @@ fn parse_or_inner(
 fn parse_not(
     tokens: &[Token],
     pos: &mut usize,
+    date_ctx: &DateContext,
     or_precedence: bool,
     replace_slashes: bool,
     whole_wildcards: bool,
 ) -> Expr {
     if *pos < tokens.len() && tokens[*pos] == Token::Not {
         *pos += 1;
-        let inner = parse_not(tokens, pos, or_precedence, replace_slashes, whole_wildcards);
+        let inner = parse_not(tokens, pos, date_ctx, or_precedence, replace_slashes, whole_wildcards);
         Expr::Not(Box::new(inner))
     } else {
-        parse_atom(tokens, pos, or_precedence, replace_slashes, whole_wildcards)
+        parse_atom(tokens, pos, date_ctx, or_precedence, replace_slashes, whole_wildcards)
     }
 }
 
 fn parse_atom(
     tokens: &[Token],
     pos: &mut usize,
+    date_ctx: &DateContext,
     or_precedence: bool,
     replace_slashes: bool,
     whole_wildcards: bool,
@@ -443,7 +516,14 @@ fn parse_atom(
     match &tokens[*pos] {
         Token::LParen => {
             *pos += 1;
-            let e = parse_top(tokens, pos, or_precedence, replace_slashes, whole_wildcards);
+            let e = parse_top(
+                tokens,
+                pos,
+                date_ctx,
+                or_precedence,
+                replace_slashes,
+                whole_wildcards,
+            );
             if *pos < tokens.len() && tokens[*pos] == Token::RParen {
                 *pos += 1;
             }
@@ -451,17 +531,29 @@ fn parse_atom(
         }
         Token::Phrase(s) => {
             *pos += 1;
-            let lower = s.to_lowercase();
+            let raw = if replace_slashes && s.contains('/') {
+                s.replace('/', "\\")
+            } else {
+                s.clone()
+            };
+            let lower = raw.to_lowercase();
             let is_ascii = lower.is_ascii();
             Expr::Text {
-                raw: s.clone(),
+                raw,
                 lower,
                 is_ascii,
             }
         }
+        Token::DateRange { min_sec, max_sec } => {
+            *pos += 1;
+            Expr::ModifiedRange {
+                min_sec: *min_sec,
+                max_sec: *max_sec,
+            }
+        }
         Token::Word(w) => {
             *pos += 1;
-            parse_word(w, replace_slashes, whole_wildcards)
+            parse_word(w, date_ctx, replace_slashes, whole_wildcards)
         }
         _ => {
             *pos += 1;
@@ -470,7 +562,12 @@ fn parse_atom(
     }
 }
 
-fn parse_word(w: &str, replace_slashes: bool, whole_wildcards: bool) -> Expr {
+fn parse_word(
+    w: &str,
+    date_ctx: &DateContext,
+    replace_slashes: bool,
+    whole_wildcards: bool,
+) -> Expr {
     let wl = w.to_lowercase();
     if wl == "file:" {
         return Expr::FileOnly;
@@ -491,19 +588,41 @@ fn parse_word(w: &str, replace_slashes: bool, whole_wildcards: bool) -> Expr {
         if rest_l.is_empty() {
             return Expr::All;
         }
-        if rest_l.contains('*') || rest_l.contains('?') {
-            return make_wildcard_expr(raw_rest, rest_l, true, replace_slashes, whole_wildcards);
+        let norm_raw = if replace_slashes && raw_rest.contains('/') {
+            raw_rest.replace('/', "\\")
+        } else {
+            raw_rest.to_string()
+        };
+        let norm_lower = if replace_slashes && rest_l.contains('/') {
+            rest_l.replace('/', "\\")
+        } else {
+            rest_l.to_string()
+        };
+        if norm_lower.contains('*') || norm_lower.contains('?') {
+            return make_wildcard_expr(
+                &norm_raw,
+                &norm_lower,
+                true,
+                replace_slashes,
+                whole_wildcards,
+            );
         }
         return Expr::PathText {
-            raw: raw_rest.to_string(),
-            lower: rest_l.to_string(),
+            raw: norm_raw,
+            lower: norm_lower,
         };
     }
     if let Some(rest) = wl.strip_prefix("size:") {
         return parse_size_expr(rest);
     }
-    if let Some(rest) = wl.strip_prefix("dm:") {
-        return parse_dm_expr(rest);
+    if let Some(rest) = strip_date_field_prefix(w) {
+        return match parse_prefixed_date_expr(rest, date_ctx) {
+            Some(dm) => Expr::ModifiedRange {
+                min_sec: dm.min_sec,
+                max_sec: dm.max_sec,
+            },
+            None => Expr::Never,
+        };
     }
     if wl.starts_with("regex:") {
         let pat = &w[6..];
@@ -515,6 +634,12 @@ fn parse_word(w: &str, replace_slashes: bool, whole_wildcards: bool) -> Expr {
                 match_case: false,
                 match_path: false,
             }
+        };
+    }
+    if let Some(dm) = parse_bare_date_expr(w, date_ctx) {
+        return Expr::ModifiedRange {
+            min_sec: dm.min_sec,
+            max_sec: dm.max_sec,
         };
     }
     if wl.contains('*') || wl.contains('?') {
@@ -638,92 +763,6 @@ fn parse_size_expr(rest: &str) -> Expr {
     }
 }
 
-fn ymd_to_unix_sec(y: i64, m: i64, d: i64) -> Option<u32> {
-    if !(1970..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y2 = y - if m <= 2 { 1 } else { 0 };
-    let era = y2.div_euclid(400);
-    let yoe = y2.rem_euclid(400);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    if days < 0 {
-        return Some(0);
-    }
-    Some((days as u64 * 86400).min(u32::MAX as u64) as u32)
-}
-
-fn parse_date_bounds(s: &str) -> Option<(u32, u32)> {
-    let parts: Vec<&str> = s.split('-').collect();
-    match parts.len() {
-        1 => {
-            let y: i64 = parts[0].parse().ok()?;
-            let a = ymd_to_unix_sec(y, 1, 1)?;
-            let b = ymd_to_unix_sec(y + 1, 1, 1)?.saturating_sub(1);
-            Some((a, b))
-        }
-        2 => {
-            let y: i64 = parts[0].parse().ok()?;
-            let m: i64 = parts[1].parse().ok()?;
-            let a = ymd_to_unix_sec(y, m, 1)?;
-            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-            let b = ymd_to_unix_sec(ny, nm, 1)?.saturating_sub(1);
-            Some((a, b))
-        }
-        3 => {
-            let y: i64 = parts[0].parse().ok()?;
-            let m: i64 = parts[1].parse().ok()?;
-            let d: i64 = parts[2].parse().ok()?;
-            let a = ymd_to_unix_sec(y, m, d)?;
-            Some((a, a.saturating_add(86399)))
-        }
-        _ => None,
-    }
-}
-
-fn parse_dm_expr(rest: &str) -> Expr {
-    if rest.is_empty() {
-        return Expr::Never;
-    }
-    if let Some((a, b)) = rest.split_once("..") {
-        let min_sec = if a.is_empty() { None } else { parse_date_bounds(a).map(|x| x.0) };
-        let max_sec = if b.is_empty() { None } else { parse_date_bounds(b).map(|x| x.1) };
-        if (!a.is_empty() && min_sec.is_none()) || (!b.is_empty() && max_sec.is_none()) {
-            return Expr::Never;
-        }
-        return Expr::ModifiedRange { min_sec, max_sec };
-    }
-    if let Some(v) = rest.strip_prefix(">=") {
-        return match parse_date_bounds(v) {
-            Some((a, _)) => Expr::ModifiedRange { min_sec: Some(a), max_sec: None },
-            None => Expr::Never,
-        };
-    }
-    if let Some(v) = rest.strip_prefix("<=") {
-        return match parse_date_bounds(v) {
-            Some((_, b)) => Expr::ModifiedRange { min_sec: None, max_sec: Some(b) },
-            None => Expr::Never,
-        };
-    }
-    if let Some(v) = rest.strip_prefix('>') {
-        return match parse_date_bounds(v) {
-            Some((_, b)) => Expr::ModifiedRange { min_sec: Some(b.saturating_add(1)), max_sec: None },
-            None => Expr::Never,
-        };
-    }
-    if let Some(v) = rest.strip_prefix('<') {
-        return match parse_date_bounds(v) {
-            Some((a, _)) if a > 0 => Expr::ModifiedRange { min_sec: None, max_sec: Some(a - 1) },
-            _ => Expr::Never,
-        };
-    }
-    match parse_date_bounds(rest) {
-        Some((a, b)) => Expr::ModifiedRange { min_sec: Some(a), max_sec: Some(b) },
-        None => Expr::Never,
-    }
-}
-
 pub fn expr_needs_dir_table(e: &Expr, opts: &SearchOptions) -> bool {
     match e {
         Expr::PathText { .. } => true,
@@ -774,6 +813,23 @@ fn coalesce_and_for_full_name(parts: &[Expr]) -> Option<Vec<Expr>> {
     Some(others)
 }
 
+fn compiled_expr_cost(c: &CompiledExpr) -> u8 {
+    match c {
+        CompiledExpr::Pred(
+            CompiledPred::Never
+            | CompiledPred::FileOnly
+            | CompiledPred::FolderOnly
+            | CompiledPred::SizeRange { .. }
+            | CompiledPred::ModifiedRange { .. }
+            | CompiledPred::ExtIds { .. },
+        ) => 0,
+        CompiledExpr::Pred(CompiledPred::PathMask { .. }) => 1,
+        CompiledExpr::Pred(CompiledPred::Text { .. } | CompiledPred::Wildcard { .. }) => 2,
+        CompiledExpr::Pred(CompiledPred::PathExact { .. } | CompiledPred::Regex { .. }) => 3,
+        _ => 4,
+    }
+}
+
 pub fn compile_expr_with_opts(
     expr: &Expr,
     dirs: &DirTable,
@@ -795,13 +851,14 @@ pub fn compile_expr_with_opts(
             } else {
                 parts
             };
-            let compiled: Vec<CompiledExpr> = eff_parts
+            let mut compiled: Vec<CompiledExpr> = eff_parts
                 .iter()
                 .map(|p| compile_expr_with_opts(p, dirs, exts, opts))
                 .collect();
             if compiled.len() == 1 {
                 compiled.into_iter().next().unwrap()
             } else {
+                compiled.sort_by_key(compiled_expr_cost);
                 CompiledExpr::And(compiled)
             }
         }
@@ -969,6 +1026,59 @@ pub fn expr_needs_name_bytes(c: &CompiledExpr) -> bool {
                 | CompiledPred::Regex { .. }
                 | CompiledPred::PathExact { .. }
         ),
+    }
+}
+
+/// If evaluating `c` requires entries to fall within an overall `mtime_sec` range
+/// (and excludes `mtime_sec == 0`), returns `Some((min_sec, max_sec))` so the block
+/// scanner can skip entire 512-entry blocks without decompressing Zstd name data.
+pub fn expr_required_mtime_bounds(c: &CompiledExpr) -> Option<(Option<u32>, Option<u32>)> {
+    match c {
+        CompiledExpr::Pred(CompiledPred::ModifiedRange { min_sec, max_sec }) => {
+            Some((*min_sec, *max_sec))
+        }
+        CompiledExpr::And(parts) => {
+            let mut has_any = false;
+            let mut min_lo: Option<u32> = None;
+            let mut max_hi: Option<u32> = None;
+            for p in parts {
+                if let Some((lo, hi)) = expr_required_mtime_bounds(p) {
+                    has_any = true;
+                    min_lo = match (min_lo, lo) {
+                        (None, x) | (x, None) => x,
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                    };
+                    max_hi = match (max_hi, hi) {
+                        (None, x) | (x, None) => x,
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                    };
+                }
+            }
+            has_any.then_some((min_lo, max_hi))
+        }
+        CompiledExpr::Or(parts) => {
+            if parts.is_empty() {
+                return None;
+            }
+            let mut first = expr_required_mtime_bounds(&parts[0])?;
+            for p in &parts[1..] {
+                let (lo, hi) = expr_required_mtime_bounds(p)?;
+                first.0 = match (first.0, lo) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    _ => None,
+                };
+                first.1 = match (first.1, hi) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+            }
+            if first.0.is_none() && first.1.is_none() {
+                None
+            } else {
+                Some(first)
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1535,6 +1645,19 @@ impl CompiledPathMatcher {
         let mut get_meta = || Some((is_dir, size, mtime_sec));
         eval_expr_on_path_lazy(&self.expr, name, trimmed, &mut get_meta, &self.opts)
     }
+
+    pub fn has_meta_filter(&self) -> bool {
+        expr_contains_size_or_date(&self.expr)
+    }
+}
+
+fn expr_contains_size_or_date(expr: &Expr) -> bool {
+    match expr {
+        Expr::SizeRange { .. } | Expr::ModifiedRange { .. } => true,
+        Expr::And(parts) | Expr::Or(parts) => parts.iter().any(expr_contains_size_or_date),
+        Expr::Not(inner) => expr_contains_size_or_date(inner),
+        _ => false,
+    }
 }
 
 fn expr_needs_meta(expr: &Expr) -> bool {
@@ -2024,5 +2147,103 @@ mod tests {
             ..base
         };
         assert!(!matches_path_query(&slash_off, r"D:\work\docs\spec.pdf", false, Some(1), 100));
+    }
+
+    #[test]
+    fn natural_date_filters_before_after_and_quotes() {
+        use crate::builder::{IndexBuilder, RawInputEntry};
+        use crate::date_query::days_from_civil;
+        use crate::engine::{HybridEngine, StorageMode};
+
+        // 2026-11-30 11:30:00 +08:00 (Monday)
+        let d_today = days_from_civil(2026, 11, 30).unwrap();
+        let d_yest = days_from_civil(2026, 11, 29).unwrap();
+        let d_oct25 = days_from_civil(2026, 10, 25).unwrap();
+        let d_lw = days_from_civil(2026, 11, 24).unwrap(); // Tuesday of last week (Mon Nov 23..Sun Nov 29)
+        let tz = 8 * 3600i64;
+        let now_sec = (d_today * 86_400 + 3 * 3600 + 30 * 60) as u32;
+        let m_today = (d_today * 86_400 - tz + 10 * 3600) as u32;
+        let m_yest = (d_yest * 86_400 - tz + 18 * 3600) as u32;
+        let m_oct25 = (d_oct25 * 86_400 - tz + 12 * 3600) as u32;
+        let m_lw = (d_lw * 86_400 - tz + 9 * 3600) as u32;
+
+        let base = SearchOptions {
+            now_unix_sec: Some(now_sec),
+            tz_offset_sec: Some(tz as i32),
+            ..Default::default()
+        };
+
+        // Prefix & suffix order independence: yesterday *.MP4 == *.MP4 yesterday
+        for q in ["yesterday *.MP4", "*.MP4 yesterday", "昨天 *.MP4", "zuotian *.MP4"] {
+            let opts = SearchOptions { query: q.into(), ..base.clone() };
+            assert!(matches_path_query(&opts, r"D:\vid\clip.MP4", false, Some(10), m_yest), "{q}");
+            assert!(!matches_path_query(&opts, r"D:\vid\clip.MP4", false, Some(10), m_today), "{q}");
+            assert!(!matches_path_query(&opts, r"D:\vid\clip.mkv", false, Some(10), m_yest), "{q}");
+        }
+
+        // 10/25 *.c & 10月25 *.c & *.c 10月25 + replace_forward_slashes=true still works!
+        for q in ["10/25 *.c", "*.c 10/25", "10月25 *.c", "*.c 10月25日", "dm:10-25 *.c"] {
+            let opts = SearchOptions { query: q.into(), ..base.clone() };
+            assert!(matches_path_query(&opts, r"D:\src\main.c", false, Some(10), m_oct25), "{q}");
+            assert!(!matches_path_query(&opts, r"D:\src\main.c", false, Some(10), m_yest), "{q}");
+            assert!(!matches_path_query(&opts, r"D:\src\main.h", false, Some(10), m_oct25), "{q}");
+        }
+
+        // Last week & multi-word Chinese/English & Pinyin
+        for q in ["上周 *.c", "shangzhou *.c", "last week *.c"] {
+            let opts = SearchOptions { query: q.into(), ..base.clone() };
+            assert!(matches_path_query(&opts, r"D:\src\a.c", false, Some(1), m_lw), "{q}");
+            assert!(matches_path_query(&opts, r"D:\src\a.c", false, Some(1), m_yest), "{q}");
+            assert!(!matches_path_query(&opts, r"D:\src\a.c", false, Some(1), m_today), "{q}");
+            assert!(!matches_path_query(&opts, r"D:\src\a.c", false, Some(1), m_oct25), "{q}");
+        }
+
+        // Ranges & comparators
+        let rng = SearchOptions { query: "10/20..10/30 *.c".into(), ..base.clone() };
+        assert!(matches_path_query(&rng, r"D:\src\a.c", false, Some(1), m_oct25));
+        assert!(!matches_path_query(&rng, r"D:\src\a.c", false, Some(1), m_yest));
+
+        let gt = SearchOptions { query: ">yesterday *.MP4".into(), ..base.clone() };
+        assert!(matches_path_query(&gt, r"D:\vid\a.MP4", false, Some(1), m_today));
+        assert!(!matches_path_query(&gt, r"D:\vid\a.MP4", false, Some(1), m_yest));
+
+        // Quoted literal escape: "yesterday" matches literal filename even if mtime != yesterday
+        let quoted = SearchOptions { query: "\"yesterday\"".into(), ..base.clone() };
+        assert!(matches_path_query(&quoted, r"D:\notes\yesterday_todo.txt", false, Some(1), m_oct25));
+        assert!(!matches_path_query(&quoted, r"D:\notes\clip.MP4", false, Some(1), m_yest));
+
+        // HybridEngine end-to-end check with block-level mtime pruning
+        let tmp = std::env::temp_dir().join("lighthing_date_query_test.lthg");
+        let _ = std::fs::remove_file(&tmp);
+        let entries = vec![
+            RawInputEntry {
+                full_path: r"D:\vid\a.MP4".into(),
+                is_dir: false,
+                size: Some(100),
+                mtime_sec: m_yest,
+            },
+            RawInputEntry {
+                full_path: r"D:\vid\b.MP4".into(),
+                is_dir: false,
+                size: Some(100),
+                mtime_sec: m_today,
+            },
+            RawInputEntry {
+                full_path: r"D:\src\foo.c".into(),
+                is_dir: false,
+                size: Some(50),
+                mtime_sec: m_oct25,
+            },
+        ];
+        IndexBuilder::build(entries, &tmp).unwrap();
+        let eng = HybridEngine::open(&tmp, StorageMode::InMemory).unwrap();
+        let r1 = eng.search(&SearchOptions { query: "yesterday *.MP4".into(), ..base.clone() }, None);
+        assert_eq!(r1.hits.len(), 1);
+        assert_eq!(r1.hits[0].name, "a.MP4");
+        let r2 = eng.search(&SearchOptions { query: "10月25 *.c".into(), ..base }, None);
+        assert_eq!(r2.hits.len(), 1);
+        assert_eq!(r2.hits[0].name, "foo.c");
+        drop(eng);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

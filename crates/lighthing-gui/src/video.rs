@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -14,7 +15,9 @@ use windows_sys::Win32::Media::Audio::{
     waveOutWrite, CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_PCM, WAVE_MAPPER,
     WHDR_DONE,
 };
-use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows_sys::Win32::System::Com::{
+    CoFreeUnusedLibrariesEx, CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -351,6 +354,7 @@ pub enum VideoEvent {
         gen: u64,
         path: PathBuf,
     },
+    WorkerStopped,
 }
 
 enum VideoCmd {
@@ -367,6 +371,7 @@ enum VideoCmd {
     SeekToHns(i64),
     SetMuted(bool),
     SetSpeed(f32),
+    TrimIdleHistory,
     Close,
     Shutdown,
 }
@@ -374,39 +379,65 @@ enum VideoCmd {
 pub struct VideoController {
     owner: HWND,
     tx: Option<mpsc::Sender<VideoCmd>>,
+    alive: Option<Arc<AtomicBool>>,
 }
 
 impl VideoController {
     pub fn new(owner: HWND) -> Self {
-        Self { owner, tx: None }
+        Self {
+            owner,
+            tx: None,
+            alive: None,
+        }
     }
 
     #[cfg(test)]
     pub fn is_spawned(&self) -> bool {
         self.tx.is_some()
+            && self
+                .alive
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::Acquire))
     }
 
     fn ensure_worker(&mut self) -> &mpsc::Sender<VideoCmd> {
+        let stale = self
+            .alive
+            .as_ref()
+            .is_some_and(|a| !a.load(Ordering::Acquire));
+        if stale {
+            self.tx = None;
+            self.alive = None;
+        }
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel::<VideoCmd>();
+            let alive = Arc::new(AtomicBool::new(true));
+            let alive_bg = Arc::clone(&alive);
             let owner_val = self.owner as isize;
             let _ = thread::Builder::new()
                 .name(String::from("lighthing-video"))
-                .spawn(move || video_worker_loop(owner_val as HWND, rx));
+                .spawn(move || video_worker_loop(owner_val as HWND, rx, alive_bg));
             self.tx = Some(tx);
+            self.alive = Some(alive);
         }
         self.tx.as_ref().expect("video worker sender initialized")
     }
 
     pub fn open(&mut self, gen: u64, path: PathBuf, max_dim: u32, muted: bool, speed: f32) {
-        let tx = self.ensure_worker();
-        let _ = tx.send(VideoCmd::Open {
+        let cmd = VideoCmd::Open {
             gen,
             path,
             max_dim: max_dim.clamp(320, 960),
             muted,
             speed,
-        });
+        };
+        let tx = self.ensure_worker();
+        if let Err(mpsc::SendError(retry_cmd)) = tx.send(cmd) {
+            self.tx = None;
+            self.alive = None;
+            let tx2 = self.ensure_worker();
+            let _ = tx2.send(retry_cmd);
+        }
     }
 
     pub fn set_playing(&self, playing: bool) {
@@ -445,6 +476,12 @@ impl VideoController {
         }
     }
 
+    pub fn trim_idle_history(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(VideoCmd::TrimIdleHistory);
+        }
+    }
+
     pub fn close(&self) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(VideoCmd::Close);
@@ -452,6 +489,7 @@ impl VideoController {
     }
 
     pub fn shutdown(&mut self) {
+        self.alive = None;
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(VideoCmd::Shutdown);
         }
@@ -1169,6 +1207,21 @@ impl ActiveVideoSession {
         self.hist_pos = self.history.len() - 1;
     }
 
+    fn trim_to_current_frame(&mut self) {
+        if self.playing {
+            return;
+        }
+        let cur = self.cur_frame();
+        self.history.clear();
+        self.history.shrink_to_fit();
+        if let Some(f) = cur {
+            self.history.push_back(f);
+        }
+        self.hist_pos = 0;
+        self.audio_out = None;
+        self.decoder.set_audio_selected(false);
+    }
+
     fn stop_playback(&mut self) {
         self.playing = false;
         self.play_anchor = None;
@@ -1404,15 +1457,23 @@ impl ActiveVideoSession {
     }
 }
 
-fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>) {
+fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>, alive: Arc<AtomicBool>) {
+    const IDLE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
     let co_ok = unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) >= 0 };
     let mf_ok = load_mf_api().is_some_and(|mf| unsafe { (mf.mf_startup)(MF_VERSION, MFSTARTUP_NOSOCKET) >= 0 });
 
     let mut session: Option<ActiveVideoSession> = None;
 
     'outer: loop {
-        // Blocking receive when paused/closed, or decode + paced wait when playing
+        // Blocking receive when paused, timed idle wait when closed so MF shuts down cleanly,
+        // or decode + paced wait when playing.
         let cmd = match session.as_mut() {
+            None => match rx.recv_timeout(IDLE_SHUTDOWN_WAIT) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
+                    break 'outer
+                }
+            },
             Some(s) if s.playing => {
                 let want_audio = !s.muted && s.decoder.meta.has_audio;
                 if want_audio && s.audio_out.is_none() {
@@ -1542,8 +1603,17 @@ fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>) {
         'cmd_loop: loop {
             match cmd {
                 VideoCmd::Shutdown => break 'outer,
+                VideoCmd::TrimIdleHistory => {
+                    if let Some(s) = session.as_mut() {
+                        s.trim_to_current_frame();
+                        lighthing_core::trim_process_heap();
+                    }
+                }
                 VideoCmd::Close => {
                     session = None;
+                    unsafe {
+                        CoFreeUnusedLibrariesEx(0, 0);
+                    }
                     lighthing_core::trim_process_heap();
                 }
                 VideoCmd::Open {
@@ -1714,9 +1784,13 @@ fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>) {
     }
     if co_ok {
         unsafe {
+            CoFreeUnusedLibrariesEx(0, 0);
             CoUninitialize();
         }
     }
+    alive.store(false, Ordering::Release);
+    lighthing_core::trim_process_heap();
+    post_video_event(owner, VideoEvent::WorkerStopped);
 }
 
 fn compute_frame_wait(anchor: &mut Option<(Instant, i64)>, pts_hns: i64, speed: f32) -> Duration {
@@ -1866,7 +1940,14 @@ mod tests {
         let mut ctrl = VideoController::new(null_mut());
         assert!(!ctrl.is_spawned());
         ctrl.close();
+        ctrl.trim_idle_history();
         ctrl.set_playing(false);
+        ctrl.shutdown();
+        assert!(!ctrl.is_spawned());
+
+        // Open on a non-existent path ensures worker spawns & shuts down cleanly when requested.
+        ctrl.open(1, PathBuf::from(r"C:\__nonexistent_lighthing_test__.mp4"), 320, true, 1.0);
+        assert!(ctrl.is_spawned());
         ctrl.shutdown();
         assert!(!ctrl.is_spawned());
 

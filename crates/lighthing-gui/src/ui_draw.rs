@@ -2471,6 +2471,7 @@ pub enum SearchTagKind {
     MatchPath,
     Regex,
     Pinyin,
+    DateFilter,
     Overflow(usize),
 }
 
@@ -2623,6 +2624,9 @@ pub fn paint_search_tag_strip(
             }
             SearchTagKind::Pinyin => {
                 if dark { rgb(52, 211, 153) } else { rgb(5, 150, 105) }
+            }
+            SearchTagKind::DateFilter => {
+                if dark { rgb(251, 191, 36) } else { rgb(217, 119, 6) }
             }
             SearchTagKind::Overflow(_) => {
                 if dark { rgb(148, 163, 184) } else { rgb(100, 116, 139) }

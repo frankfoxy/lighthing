@@ -1,4 +1,4 @@
-use lighthing_core::WholeMatchMode;
+use lighthing_core::{find_date_filter_spans, SearchOptions, WholeMatchMode};
 use regex::{Regex, RegexBuilder};
 
 #[derive(Clone, Debug, Default)]
@@ -46,6 +46,7 @@ impl HighlightMatcher {
         let mut name_terms = Vec::new();
         let mut path_terms = Vec::new();
         let mut first_regex: Option<Regex> = None;
+        let date_spans = find_date_filter_spans(trimmed, &SearchOptions::default());
 
         let bytes = trimmed.as_bytes();
         let mut i = 0usize;
@@ -56,6 +57,14 @@ impl HighlightMatcher {
             }
             if i >= bytes.len() {
                 break;
+            }
+            if let Some(sp) = date_spans
+                .iter()
+                .find(|sp| i >= sp.byte_start && i < sp.byte_end)
+            {
+                i = sp.byte_end;
+                negate_next = false;
+                continue;
             }
             match bytes[i] {
                 b'|' | b'(' | b')' => {
@@ -108,6 +117,11 @@ impl HighlightMatcher {
                             || lower.starts_with("ext:")
                             || lower.starts_with("size:")
                             || lower.starts_with("dm:")
+                            || lower.starts_with("date:")
+                            || lower.starts_with("datemodified:")
+                            || lower.starts_with("modified:")
+                            || lower.starts_with("mtime:")
+                            || lower.starts_with("time:")
                         {
                             // filter modifiers don't highlight text in filename
                         } else if let Some(rest) = tok.strip_prefix("path:") {
@@ -452,5 +466,51 @@ mod tests {
 
         let m_wc = HighlightMatcher::from_query("*.docx", false, WholeMatchMode::Off, false, false, false);
         assert_eq!(m_wc.find_utf16_spans("report.docx", false), vec![(6, 11)]);
+
+        // Date/time keywords & calendar tokens must NOT highlight filenames/paths,
+        // while remaining search terms and quoted literals still highlight normally.
+        let m_dt1 = HighlightMatcher::from_query(
+            "yesterday *.MP4",
+            false,
+            WholeMatchMode::Off,
+            false,
+            false,
+            false,
+        );
+        assert!(m_dt1.find_utf16_spans("yesterday_clip.mkv", false).is_empty());
+        assert_eq!(m_dt1.find_utf16_spans("clip.MP4", false), vec![(4, 8)]);
+
+        let m_dt2 = HighlightMatcher::from_query(
+            "10/25 10月25 *.c",
+            false,
+            WholeMatchMode::Off,
+            true,
+            false,
+            false,
+        );
+        assert!(m_dt2.find_utf16_spans(r"D:\10\25\notes.txt", true).is_empty());
+        assert!(m_dt2.find_utf16_spans("10月25.txt", false).is_empty());
+        assert_eq!(m_dt2.find_utf16_spans("main.c", false), vec![(4, 6)]);
+
+        let m_dt3 = HighlightMatcher::from_query(
+            "last week *.rs",
+            false,
+            WholeMatchMode::Off,
+            false,
+            false,
+            false,
+        );
+        assert!(m_dt3.find_utf16_spans("last_week_plan.txt", false).is_empty());
+        assert_eq!(m_dt3.find_utf16_spans("lib.rs", false), vec![(3, 6)]);
+
+        let m_quoted = HighlightMatcher::from_query(
+            "\"today\" *.log",
+            false,
+            WholeMatchMode::Off,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(m_quoted.find_utf16_spans("today_app.log", false), vec![(0, 5), (9, 13)]);
     }
 }

@@ -130,7 +130,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "lighthing-cli"
-version = "0.5.1-dev3"
+version = "0.5.1-dev4"
 dependencies = [
  "lighthing-core",
  "lighthing-ipc",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "lighthing-core"
-version = "0.5.1-dev3"
+version = "0.5.1-dev4"
 dependencies = [
  "hashbrown",
  "memchr",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "lighthing-gui"
-version = "0.5.1-dev3"
+version = "0.5.1-dev4"
 dependencies = [
  "hashbrown",
  "lighthing-core",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "lighthing-ipc"
-version = "0.5.1-dev3"
+version = "0.5.1-dev4"
 dependencies = [
  "lighthing-core",
  "serde",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "lighthing-ntfs"
-version = "0.5.1-dev3"
+version = "0.5.1-dev4"
 dependencies = [
  "hashbrown",
  "lighthing-core",

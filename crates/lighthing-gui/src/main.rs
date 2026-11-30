@@ -27,10 +27,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use lighthing_core::{
-    configure_desktop_thread_pool, trim_process_heap, CompiledExclude, CompiledPathMatcher,
-    DeltaOverlay, DeltaSnapshot, FutureMtimeMode, HybridEngine, IndexBuilder, IndexWal, ProcessMem,
-    SearchHit, SearchOptions, SharedOverlay, SortKey, StorageMode, VirtualBacking,
-    VirtualSearchResult, WholeMatchMode, DELTA_BIT,
+    configure_desktop_thread_pool, find_date_filter_spans, local_utc_offset_sec,
+    strip_date_filter_tokens, trim_process_heap, trim_process_memory, CompiledExclude,
+    CompiledPathMatcher, DeltaOverlay, DeltaSnapshot, FutureMtimeMode, HybridEngine, IndexBuilder,
+    IndexWal, ProcessMem, SearchHit, SearchOptions, SharedOverlay, SortKey, StorageMode,
+    VirtualBacking, VirtualSearchResult, WholeMatchMode, DELTA_BIT,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
 use lighthing_ntfs::{
@@ -52,6 +53,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Com::CoFreeUnusedLibrariesEx;
 use windows_sys::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
@@ -333,6 +335,7 @@ const TIMER_OSD_HOLD: usize = 9;
 const TIMER_OSD_POLL: usize = 10;
 const TIMER_FOLDER_RESCAN: usize = 11;
 const TIMER_UPDATE_CHECK: usize = 12;
+const TIMER_IDLE_RECLAIM: usize = 13;
 const WM_QUERY_DONE: u32 = WM_APP + 1;
 const WM_INDEX_UPDATED: u32 = WM_APP + 3;
 const WM_REBUILD_DONE: u32 = WM_APP + 4;
@@ -613,6 +616,7 @@ struct GuiState {
     context_menu_open: bool,
     sync_refresh_deferred: bool,
     window_active: bool,
+    was_minimized: bool,
     inactive_since: Option<std::time::Instant>,
     last_auto_compact: Option<std::time::Instant>,
     perf: Arc<perf_log::PerfLogger>,
@@ -658,6 +662,7 @@ struct GuiState {
     update_check_in_flight: bool,
     pending_restart_exe: Option<PathBuf>,
     pending_elevate_restart: bool,
+    active_date_tag_label: Option<String>,
     all_search_tags: Vec<SearchTagItem>,
     search_tags: Vec<SearchTagItem>,
     search_tag_rects: Vec<RECT>,
@@ -1571,7 +1576,9 @@ fn format_mtime(sec: u32) -> String {
     if sec == 0 {
         return String::new();
     }
-    let local = sec as i64 + 8 * 3600;
+    static TZ_OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let tz = *TZ_OFF.get_or_init(|| local_utc_offset_sec() as i64);
+    let local = sec as i64 + tz;
     let days = local.div_euclid(86400);
     let rem = local.rem_euclid(86400);
     let hh = rem / 3600;
@@ -1695,6 +1702,20 @@ fn trigger_live_refresh(st: &mut GuiState) {
     trigger_query_ex(st, true);
 }
 
+fn summarize_date_filter_label(raw_query: &str, opts: &SearchOptions) -> Option<String> {
+    if opts.regex || raw_query.trim().is_empty() {
+        return None;
+    }
+    let spans = find_date_filter_spans(raw_query, opts);
+    if spans.is_empty() {
+        None
+    } else if spans.len() == 1 {
+        Some(spans[0].label.clone())
+    } else {
+        Some(format!("{} +{}", spans[0].label, spans.len() - 1))
+    }
+}
+
 fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
     st.debounce_pending = false;
     if !is_live_refresh {
@@ -1725,6 +1746,7 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
             st.cfg.future_mtime_sort
         },
         now_unix_sec: None,
+        tz_offset_sec: None,
         match_case: st.match_case,
         whole_word: st.whole_mode == WholeMatchMode::Word,
         whole_name: st.whole_mode == WholeMatchMode::FullName,
@@ -1753,6 +1775,11 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         },
         compute_total_size: false,
     };
+    let date_tag = summarize_date_filter_label(&raw, &opts);
+    if date_tag != st.active_date_tag_label {
+        st.active_date_tag_label = date_tag;
+        layout_children(st);
+    }
     st.active_opts = opts.clone();
     if hide_empty {
         let gen = st.req_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1830,11 +1857,7 @@ fn changes_affect_active_query(
         return true;
     }
     let matcher = CompiledPathMatcher::from_opts(&st.active_opts);
-    let q_lower = q_trimmed.to_ascii_lowercase();
-    let has_meta_filter = q_lower.contains("size:")
-        || q_lower.contains("dm:")
-        || q_lower.contains("datemodified:")
-        || q_lower.contains("date:");
+    let has_meta_filter = matcher.has_meta_filter();
     changes.iter().any(|c| {
         if c.is_remove {
             // Removing a directory cascades to its descendants whose paths may match the active query.
@@ -2921,6 +2944,12 @@ fn layout_children(st: &mut GuiState) {
             st.regex,
             st.pinyin,
         );
+        if let Some(ref d_label) = st.active_date_tag_label {
+            st.all_search_tags.push(SearchTagItem {
+                kind: SearchTagKind::DateFilter,
+                label: d_label.clone(),
+            });
+        }
         let max_tags_w = (total_edit_w - hist_w - scale(140, dpi)).max(0);
         let (fitted_tags, tag_rects, tags_w) =
             if st.hwnd_tag_strip.is_null() || st.all_search_tags.is_empty() || max_tags_w < scale(36, dpi) {
@@ -3058,6 +3087,29 @@ fn auto_fit_path_column(st: &GuiState) {
     }
 }
 
+fn perform_idle_reclaim(st: &mut GuiState, aggressive: bool) {
+    let hidden_or_min = unsafe { IsWindowVisible(st.hwnd_main) == 0 || IsIconic(st.hwnd_main) != 0 };
+    if let Some(p) = st.preview.as_mut() {
+        if aggressive || hidden_or_min {
+            if hidden_or_min || !st.cfg.show_preview_panel {
+                p.unload_and_shutdown();
+            } else {
+                p.reclaim_idle(false);
+            }
+        } else {
+            p.reclaim_idle(!st.cfg.show_preview_panel);
+        }
+    }
+    st.snap.clear_cache();
+    unsafe {
+        CoFreeUnusedLibrariesEx(0, 0);
+    }
+    trim_process_memory(hidden_or_min || !st.window_active);
+    if !hidden_or_min {
+        update_status_bar(st);
+    }
+}
+
 fn hide_main_window(st: &mut GuiState) {
     st.osd_shown_for_alt = false;
     dismiss_shortcut_osd(st);
@@ -3065,11 +3117,15 @@ fn hide_main_window(st: &mut GuiState) {
     commit_current_query_to_history(st);
     save_search_history(&st.search_history);
     if let Some(p) = st.preview.as_mut() {
-        p.unload_and_clear();
+        p.unload_and_shutdown();
     }
     st.snap.clear_cache();
-    trim_process_heap();
     unsafe {
+        CoFreeUnusedLibrariesEx(0, 0);
+    }
+    trim_process_memory(true);
+    unsafe {
+        let _ = SetTimer(st.hwnd_main, TIMER_IDLE_RECLAIM, 800, None);
         ShowWindow(st.hwnd_main, SW_HIDE);
     }
 }
@@ -3273,8 +3329,13 @@ fn set_preview_panel_visible(st: &mut GuiState, show: bool) {
 
     if !show {
         if let Some(p) = st.preview.as_mut() {
-            p.unload_and_clear();
+            p.unload_and_shutdown();
         }
+        unsafe {
+            CoFreeUnusedLibrariesEx(0, 0);
+            let _ = SetTimer(st.hwnd_main, TIMER_IDLE_RECLAIM, 600, None);
+        }
+        trim_process_heap();
     }
     layout_children(st);
     unsafe {
@@ -3287,7 +3348,12 @@ fn set_preview_panel_visible(st: &mut GuiState, show: bool) {
     }
     sync_menu_checks(st);
     if show {
+        unsafe {
+            let _ = KillTimer(st.hwnd_main, TIMER_IDLE_RECLAIM);
+        }
         refresh_preview_now(st, true);
+    } else {
+        update_status_bar(st);
     }
 }
 
@@ -6395,6 +6461,13 @@ fn search_tag_tooltip(st: &GuiState, item: &SearchTagItem) -> String {
             "search.tip.tag_toggle",
             &[("label", "Pinyin"), ("key", &sc.toggle_pinyin)],
         ),
+        SearchTagKind::DateFilter => {
+            if st.i18n.lang_code().starts_with("zh") {
+                format!("日期筛选：{}（点击移除）", item.label)
+            } else {
+                format!("Date filter: {} (click to clear)", item.label)
+            }
+        }
         SearchTagKind::Overflow(hidden) => {
             let start = st.all_search_tags.len().saturating_sub(hidden);
             let hidden_names: Vec<&str> = st.all_search_tags[start..]
@@ -6428,6 +6501,14 @@ unsafe fn toggle_search_tag_kind(st: &mut GuiState, kind: SearchTagKind) {
         SearchTagKind::MatchPath => handle_command(st, CMD_SEARCH_PATH),
         SearchTagKind::Regex => handle_command(st, CMD_SEARCH_REGEX),
         SearchTagKind::Pinyin => handle_command(st, CMD_SEARCH_PINYIN),
+        SearchTagKind::DateFilter => {
+            let raw = get_edit_text(st.hwnd_edit);
+            let cleaned = strip_date_filter_tokens(&raw, &st.active_opts);
+            SetWindowTextW(st.hwnd_edit, wide(&cleaned).as_ptr());
+            let end_pos = cleaned.encode_utf16().count() as isize;
+            SendMessageW(st.hwnd_edit, EM_SETSEL, end_pos as usize, end_pos);
+            trigger_query(st);
+        }
         SearchTagKind::Overflow(_) => {}
     }
 }
@@ -7214,6 +7295,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 if active {
                     st.inactive_since = None;
+                    let _ = KillTimer(hwnd, TIMER_IDLE_RECLAIM);
                     if !st.smoke_test
                         && st.cfg.focus_search_on_activate
                         && !st.context_menu_open
@@ -7221,6 +7303,11 @@ unsafe extern "system" fn wnd_proc(
                         && !st.hwnd_edit.is_null()
                     {
                         SetFocus(st.hwnd_edit);
+                    }
+                    if st.cfg.show_preview_panel
+                        && st.preview.as_ref().is_some_and(|p| p.is_empty())
+                    {
+                        schedule_preview_debounce(st, true);
                     }
                     if st.sync_refresh_deferred {
                         st.sync_refresh_deferred = false;
@@ -7234,6 +7321,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(p) = st.preview.as_mut() {
                         p.on_main_deactivate();
                     }
+                    let _ = SetTimer(hwnd, TIMER_IDLE_RECLAIM, 5000, None);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -7789,16 +7877,31 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 if wparam == SIZE_MINIMIZED {
+                    st.was_minimized = true;
                     st.osd_shown_for_alt = false;
                     dismiss_shortcut_osd(st);
                     hide_search_tip(st);
                     if let Some(p) = st.preview.as_mut() {
-                        p.pause_video();
+                        p.unload_and_shutdown();
                     }
-                    trim_process_heap();
+                    st.snap.clear_cache();
+                    CoFreeUnusedLibrariesEx(0, 0);
+                    trim_process_memory(true);
+                    let _ = SetTimer(hwnd, TIMER_IDLE_RECLAIM, 800, None);
                     return 0;
                 }
+                let restored_from_min = st.was_minimized;
+                st.was_minimized = false;
+                if restored_from_min {
+                    let _ = KillTimer(hwnd, TIMER_IDLE_RECLAIM);
+                }
                 layout_children(st);
+                if restored_from_min
+                    && st.cfg.show_preview_panel
+                    && st.preview.as_ref().is_some_and(|p| p.is_empty())
+                {
+                    schedule_preview_debounce(st, true);
+                }
                 if wparam == SIZE_MAXIMIZED as usize || (wparam == 0 && st.cfg.window_maximized) {
                     capture_window_geometry(st, true);
                 }
@@ -7942,6 +8045,12 @@ unsafe extern "system" fn wnd_proc(
                     if !st.smoke_test && !st.update_check_in_flight && st.cfg.auto_check_updates {
                         st.update_check_in_flight = true;
                         updater::spawn_update_check(hwnd, APP_VERSION, false);
+                    }
+                } else if wparam == TIMER_IDLE_RECLAIM {
+                    KillTimer(hwnd, TIMER_IDLE_RECLAIM);
+                    let hidden_or_min = IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0;
+                    if !st.window_active || hidden_or_min || !st.cfg.show_preview_panel {
+                        perform_idle_reclaim(st, hidden_or_min);
                     }
                 } else if wparam == TIMER_WSL_PROGRESS {
                     KillTimer(hwnd, TIMER_WSL_PROGRESS);
@@ -8380,10 +8489,18 @@ unsafe extern "system" fn wnd_proc(
         video::WM_VIDEO_EVENT => {
             if lparam != 0 {
                 let ev = *Box::from_raw(lparam as *mut video::VideoEvent);
+                let is_stopped = matches!(ev, video::VideoEvent::WorkerStopped);
                 if !ptr.is_null() {
                     let st = &mut *ptr;
                     if let Some(p) = st.preview.as_mut() {
                         p.apply_video_event(ev);
+                    }
+                    if is_stopped {
+                        let hidden_or_min = IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0;
+                        trim_process_memory(!st.window_active || hidden_or_min);
+                        if !hidden_or_min {
+                            update_status_bar(st);
+                        }
                     }
                 }
             }
@@ -9519,6 +9636,7 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_HIST_COMMIT);
                 let _ = KillTimer(hwnd, TIMER_FOLDER_RESCAN);
                 let _ = KillTimer(hwnd, TIMER_UPDATE_CHECK);
+                let _ = KillTimer(hwnd, TIMER_IDLE_RECLAIM);
                 if !st.smoke_test && st.cfg.enable_search_history {
                     commit_current_query_to_history(st);
                     save_search_history(&st.search_history);
@@ -10327,6 +10445,7 @@ fn main() {
         update_check_in_flight: false,
         pending_restart_exe: None,
         pending_elevate_restart: false,
+        active_date_tag_label: None,
         all_search_tags: Vec::new(),
         search_tags: Vec::new(),
         search_tag_rects: Vec::new(),
@@ -10400,6 +10519,7 @@ fn main() {
         context_menu_open: false,
         sync_refresh_deferred: false,
         window_active: true,
+        was_minimized: false,
         inactive_since: None,
         last_auto_compact: None,
         perf: Arc::clone(&perf),

@@ -12,11 +12,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, GetProcessHeap, HeapCompact, MapViewOfFile, UnmapViewOfFile,
-    FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
+    CreateFileMappingW, GetProcessHeap, GetProcessHeaps, HeapCompact, MapViewOfFile,
+    UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -867,14 +867,50 @@ impl ProcessMem {
     }
 }
 
-/// Coalesces free blocks in the default Windows NT process heap and returns
-/// decommittable pages back to the OS.
+/// Coalesces free blocks across all NT heaps owned by the current process (including
+/// secondary private heaps created by Media Foundation, COM decoders, UCRT, and GDI+)
+/// and returns decommittable pages back to the OS.
 pub fn trim_process_heap() {
     unsafe {
-        let h = GetProcessHeap();
-        if !h.is_null() {
-            let _ = HeapCompact(h, 0);
+        let mut stack_heaps: [HANDLE; 64] = [null_mut(); 64];
+        let count = GetProcessHeaps(stack_heaps.len() as u32, stack_heaps.as_mut_ptr()) as usize;
+        if count == 0 {
+            let h = GetProcessHeap();
+            if !h.is_null() {
+                let _ = HeapCompact(h, 0);
+            }
+            return;
         }
+        if count <= stack_heaps.len() {
+            for &h in &stack_heaps[..count] {
+                if !h.is_null() {
+                    let _ = HeapCompact(h, 0);
+                }
+            }
+        } else {
+            let mut heap_buf = vec![null_mut(); count];
+            let got = GetProcessHeaps(count as u32, heap_buf.as_mut_ptr()) as usize;
+            for &h in &heap_buf[..got.min(heap_buf.len())] {
+                if !h.is_null() {
+                    let _ = HeapCompact(h, 0);
+                }
+            }
+        }
+    }
+}
+
+/// Asks Windows to trim unreferenced working-set pages for this process when idle/hidden.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// Compacts all process heaps and optionally trims the OS working set.
+pub fn trim_process_memory(trim_ws: bool) {
+    trim_process_heap();
+    if trim_ws {
+        trim_working_set();
     }
 }
 

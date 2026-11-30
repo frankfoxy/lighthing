@@ -30,8 +30,8 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     ImageLockModeRead, InterpolationModeHighQualityBicubic, Rect as GpRect,
 };
 use windows_sys::Win32::System::Com::{
-    CLSIDFromString, CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    CLSIDFromString, CoCreateInstance, CoFreeUnusedLibrariesEx, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -400,6 +400,11 @@ struct PreviewWorkerReq {
     max_dim: u32,
     max_text_kb: usize,
     shell_available: bool,
+}
+
+enum PreviewWorkerMsg {
+    Load(PreviewWorkerReq),
+    Reclaim,
 }
 
 fn utf8_trim_tail_incomplete(bytes: &[u8]) -> &[u8] {
@@ -1672,21 +1677,71 @@ fn run_worker_job(req: &PreviewWorkerReq) -> PreviewContent {
     }
 }
 
-fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<PreviewWorkerReq> {
-    let (tx, rx) = mpsc::channel::<PreviewWorkerReq>();
+fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<PreviewWorkerMsg> {
+    let (tx, rx) = mpsc::channel::<PreviewWorkerMsg>();
     let owner_raw = owner as isize;
     thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         }
-        while let Ok(mut req) = rx.recv() {
-            while let Ok(newer) = rx.try_recv() {
-                req = newer;
+        let mut needs_reclaim = false;
+        loop {
+            let first = if needs_reclaim {
+                match rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(m) => m,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        unsafe {
+                            CoFreeUnusedLibrariesEx(0, 0);
+                        }
+                        lighthing_core::trim_process_heap();
+                        needs_reclaim = false;
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(m) => m,
+                    Err(_) => break,
+                }
+            };
+
+            let mut latest_req: Option<PreviewWorkerReq> = None;
+            let mut do_reclaim = false;
+            match first {
+                PreviewWorkerMsg::Load(r) => latest_req = Some(r),
+                PreviewWorkerMsg::Reclaim => do_reclaim = true,
             }
+            while let Ok(newer) = rx.try_recv() {
+                match newer {
+                    PreviewWorkerMsg::Load(r) => {
+                        latest_req = Some(r);
+                        do_reclaim = false;
+                    }
+                    PreviewWorkerMsg::Reclaim => {
+                        do_reclaim = true;
+                    }
+                }
+            }
+
+            if do_reclaim && latest_req.is_none() {
+                unsafe {
+                    CoFreeUnusedLibrariesEx(0, 0);
+                }
+                lighthing_core::trim_process_heap();
+                needs_reclaim = false;
+                continue;
+            }
+
+            let Some(req) = latest_req else {
+                continue;
+            };
             if req.gen != gen_slot.load(Ordering::Acquire) {
+                needs_reclaim = true;
                 continue;
             }
             let content = run_worker_job(&req);
+            needs_reclaim = true;
             if req.gen != gen_slot.load(Ordering::Acquire) {
                 continue;
             }
@@ -1701,6 +1756,7 @@ fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<P
             }
         }
         unsafe {
+            CoFreeUnusedLibrariesEx(0, 0);
             CoUninitialize();
         }
     });
@@ -1726,8 +1782,11 @@ fn fmt_mtime_short(sec: i64) -> String {
     if sec <= 0 {
         return String::from("-");
     }
-    let days_total = sec / 86_400;
-    let rem = sec % 86_400;
+    static TZ_OFF: OnceLock<i64> = OnceLock::new();
+    let tz = *TZ_OFF.get_or_init(|| lighthing_core::local_utc_offset_sec() as i64);
+    let local = sec + tz;
+    let days_total = local.div_euclid(86_400);
+    let rem = local.rem_euclid(86_400);
     let hh = rem / 3600;
     let mm = (rem % 3600) / 60;
     let z = days_total + 719_468;
@@ -1992,7 +2051,7 @@ struct PaneState {
     cfg_shell_enabled: bool,
     cfg_max_text_kb: usize,
     gen_slot: Arc<AtomicU64>,
-    tx: mpsc::Sender<PreviewWorkerReq>,
+    tx: mpsc::Sender<PreviewWorkerMsg>,
     video_ctrl: VideoController,
     vid_muted: bool,
     vid_speed: f32,
@@ -4059,7 +4118,7 @@ unsafe fn start_preview_load(
         return;
     }
 
-    let _ = st.tx.send(PreviewWorkerReq {
+    let _ = st.tx.send(PreviewWorkerMsg::Load(PreviewWorkerReq {
         gen,
         path: path.to_path_buf(),
         is_dir,
@@ -4067,7 +4126,7 @@ unsafe fn start_preview_load(
         max_dim,
         max_text_kb,
         shell_available: st.shell_available,
-    });
+    }));
 }
 
 pub struct PreviewPane {
@@ -4466,6 +4525,7 @@ impl PreviewPane {
             st.shell_available = false;
             st.scroll_line = 0;
             st.visual_rows.clear();
+            st.visual_rows.shrink_to_fit();
             st.sel_anchor = None;
             st.sel_caret = None;
             st.sel_dragging = false;
@@ -4476,25 +4536,48 @@ impl PreviewPane {
         }
     }
 
+    pub fn unload_and_shutdown(&mut self) {
+        self.unload_and_clear();
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.video_ctrl.shutdown();
+            let _ = st.tx.send(PreviewWorkerMsg::Reclaim);
+            CoFreeUnusedLibrariesEx(0, 0);
+        }
+    }
+
+    pub fn reclaim_idle(&mut self, unload_preview: bool) {
+        if unload_preview {
+            self.unload_and_shutdown();
+            return;
+        }
+        unsafe {
+            let st = &mut *self.state_ptr;
+            match &st.content {
+                PreviewContent::Video(v) => {
+                    if !v.playing {
+                        st.video_ctrl.trim_idle_history();
+                    }
+                }
+                _ => {
+                    st.video_ctrl.shutdown();
+                }
+            }
+            let _ = st.tx.send(PreviewWorkerMsg::Reclaim);
+            CoFreeUnusedLibrariesEx(0, 0);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        unsafe { matches!((*self.state_ptr).content, PreviewContent::Empty) }
+    }
+
     pub fn update_shortcuts(&mut self, flip_shortcut: &str, close_shortcut: &str, is_zh: bool) {
         unsafe {
             let st = &mut *self.state_ptr;
             st.sc_flip_dock = flip_shortcut.to_string();
             st.sc_close_preview = close_shortcut.to_string();
             st.is_zh = is_zh;
-        }
-    }
-
-    pub fn pause_video(&mut self) {
-        unsafe {
-            let st = &mut *self.state_ptr;
-            if let PreviewContent::Video(v) = &mut st.content {
-                if v.playing {
-                    v.playing = false;
-                    st.video_ctrl.set_playing(false);
-                    InvalidateRect(st.hwnd, null(), 0);
-                }
-            }
         }
     }
 
@@ -4588,7 +4671,7 @@ impl PreviewPane {
                     }
                     let b = pane_body_rect(st);
                     let max_dim = ((b.right - b.left).max(b.bottom - b.top).clamp(256, 1280)) as u32;
-                    let _ = st.tx.send(PreviewWorkerReq {
+                    let _ = st.tx.send(PreviewWorkerMsg::Load(PreviewWorkerReq {
                         gen,
                         path,
                         is_dir: st.current_is_dir,
@@ -4596,7 +4679,11 @@ impl PreviewPane {
                         max_dim,
                         max_text_kb: st.cfg_max_text_kb,
                         shell_available: st.shell_available,
-                    });
+                    }));
+                }
+                VideoEvent::WorkerStopped => {
+                    CoFreeUnusedLibrariesEx(0, 0);
+                    lighthing_core::trim_process_heap();
                 }
             }
         }

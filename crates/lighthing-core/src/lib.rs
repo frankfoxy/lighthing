@@ -1,4 +1,5 @@
 pub mod builder;
+pub mod date_query;
 pub mod efu;
 pub mod engine;
 pub mod filter;
@@ -9,13 +10,19 @@ pub mod query;
 pub mod wal;
 
 pub use builder::{BuildSummary, IndexBuilder, RawInputEntry};
+pub use date_query::{
+    find_date_filter_spans, local_utc_offset_sec, strip_date_filter_tokens, DateTokenSpan,
+};
 pub use efu::{parse_efu_csv, parse_efu_file};
 pub use engine::{
     HybridEngine, PreparedInRam, SearchHit, SearchStats, StorageMode, VirtualBacking,
     VirtualSearchResult, DELTA_BIT,
 };
 pub use filter::{CompiledExclude, ExcludeConfig};
-pub use format::{crc32c, trim_process_heap, DirTable, ExtTable, FileHeader, ProcessMem};
+pub use format::{
+    crc32c, trim_process_heap, trim_process_memory, trim_working_set, DirTable, ExtTable,
+    FileHeader, ProcessMem,
+};
 pub use overlay::{DeltaEntry, DeltaOverlay, DeltaSnapshot, SharedOverlay};
 pub use pinyin::{find_pinyin_byte_spans, matches_pinyin};
 pub use query::{

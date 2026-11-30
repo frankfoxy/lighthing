@@ -215,7 +215,7 @@ pub fn run_mcp_server(index_path: &Path, mode: StorageMode) -> io::Result<()> {
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "query": { "type": "string", "description": "Search query (supports space=AND, |=OR, !=NOT, ext:, path:, size:, dm:)" },
+                                "query": { "type": "string", "description": "Search query (supports space=AND, |=OR, !=NOT, ext:, path:, size:, dm:, natural dates like today/yesterday/今天/10/25/10月25)" },
                                 "ext": { "type": "string", "description": "Comma or semicolon separated extensions, e.g. 'rs,toml' or 'v;sv'" },
                                 "in_dir": { "type": "string", "description": "Filter entries whose path contains this substring" },
                                 "files_only": { "type": "boolean" },

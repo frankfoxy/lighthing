@@ -22,9 +22,10 @@ use crate::overlay::{normalize_win_path, DeltaSnapshot};
 use crate::pinyin::{letter_mask_of_name, PinyinIndex};
 use crate::query::{
     as_single_ext_query, as_single_text_query, build_trigram_plan, compile_expr_with_opts,
-    eval_entry_with_dir, expr_needs_dir_table, expr_needs_name_bytes, expr_required_pinyin_mask,
-    expr_uses_pinyin, parse_query_with_opts, scan_block_substr, CompiledExpr, CompiledPathMatcher,
-    CompiledPred, FutureMtimeMode, SearchOptions, SortKey, TrigramPlan,
+    eval_entry_with_dir, expr_needs_dir_table, expr_needs_name_bytes, expr_required_mtime_bounds,
+    expr_required_pinyin_mask, expr_uses_pinyin, parse_query_with_opts, scan_block_substr,
+    CompiledExpr, CompiledPathMatcher, CompiledPred, FutureMtimeMode, SearchOptions, SortKey,
+    TrigramPlan,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2612,7 +2613,7 @@ impl HybridEngine {
         let pinyin_active = opts.pinyin && expr_uses_pinyin(compiled);
         let plan = build_trigram_plan(compiled);
         let mut plan_ssd_bytes = 0u64;
-        let cand_blocks_opt = if cold_ssd {
+        let mut cand_blocks_opt = if cold_ssd {
             let dh = DirectHandle::open(&self.path).unwrap();
             let mut buf = AlignedBuf::new(256 * 1024);
             let mut wrap = Some((&dh, &mut buf));
@@ -2623,6 +2624,42 @@ impl HybridEngine {
         };
         if is_cancelled(cancel) {
             return None;
+        }
+
+        let single_text =
+            as_single_text_query(compiled).filter(|(s, asc)| is_byte_scan_safe(s, *asc));
+        let single_ext = as_single_ext_query(compiled);
+        let meta_only = !expr_needs_name_bytes(compiled);
+
+        // Pre-prune 512-entry blocks via flat mtimes slice whenever a date filter constrains mtime.
+        if !meta_only {
+            if let Some((min_mt, max_mt)) = expr_required_mtime_bounds(compiled) {
+                if min_mt.is_some() || max_mt.is_some() {
+                    let mtimes = self.mtime_sec_slice();
+                    let block_matches = |b: usize| -> bool {
+                        let start = b * BLOCK_SIZE;
+                        let end = (start + BLOCK_SIZE).min(mtimes.len());
+                        mtimes[start..end].iter().any(|&mt| {
+                            mt != 0
+                                && !is_excluded_future_mtime(mt, opts, max_valid)
+                                && min_mt.is_none_or(|lo| mt >= lo)
+                                && max_mt.is_none_or(|hi| mt <= hi)
+                        })
+                    };
+                    match &mut cand_blocks_opt {
+                        Some(blocks) => blocks.retain(|&b| block_matches(b as usize)),
+                        None if nb <= u16::MAX as usize => {
+                            let filtered: Vec<u16> = (0..nb)
+                                .into_par_iter()
+                                .filter(|&b| block_matches(b))
+                                .map(|b| b as u16)
+                                .collect();
+                            cand_blocks_opt = Some(filtered);
+                        }
+                        None => {}
+                    }
+                }
+            }
         }
 
         let skip_pass1 = cand_blocks_opt.as_ref().is_some_and(Vec::is_empty);
@@ -2643,11 +2680,6 @@ impl HybridEngine {
                 };
             return Some((total_hits, total_size, keys, 0, plan_ssd_bytes));
         }
-
-        let single_text =
-            as_single_text_query(compiled).filter(|(s, asc)| is_byte_scan_safe(s, *asc));
-        let single_ext = as_single_ext_query(compiled);
-        let meta_only = !expr_needs_name_bytes(compiled);
         let dir_ranks = if opts.sort == SortKey::Path {
             Some(self.get_dir_ranks())
         } else {
