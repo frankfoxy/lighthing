@@ -14,6 +14,7 @@ pub struct HighlightMatcher {
 }
 
 impl HighlightMatcher {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_query(
         raw_query: &str,
         match_case: bool,
@@ -21,6 +22,7 @@ impl HighlightMatcher {
         match_path: bool,
         is_regex: bool,
         pinyin: bool,
+        natural_date_keywords: bool,
     ) -> Self {
         let trimmed = raw_query.trim();
         if trimmed.is_empty() {
@@ -46,7 +48,13 @@ impl HighlightMatcher {
         let mut name_terms = Vec::new();
         let mut path_terms = Vec::new();
         let mut first_regex: Option<Regex> = None;
-        let date_spans = find_date_filter_spans(trimmed, &SearchOptions::default());
+        let date_spans = find_date_filter_spans(
+            trimmed,
+            &SearchOptions {
+                natural_date_keywords,
+                ..Default::default()
+            },
+        );
 
         let bytes = trimmed.as_bytes();
         let mut i = 0usize;
@@ -428,17 +436,18 @@ mod tests {
             false,
             false,
             false,
+            true,
         );
         assert!(m.is_active());
         assert_eq!(m.find_utf16_spans("FPGA_spi_fpga.v", false), vec![(0, 4), (9, 13)]);
         assert_eq!(m.find_utf16_spans("old_fpga.v", false), vec![(4, 8)]);
         assert!(m.find_utf16_spans("D:\\Specs\\FPGA", true) == vec![(3, 8)]);
 
-        let m2 = HighlightMatcher::from_query("设计", false, WholeMatchMode::Off, false, false, false);
+        let m2 = HighlightMatcher::from_query("设计", false, WholeMatchMode::Off, false, false, false, true);
         let text = "项目架构设计文档.pdf";
         assert_eq!(m2.find_utf16_spans(text, false), vec![(4, 6)]);
 
-        let m_ww = HighlightMatcher::from_query("fpga", false, WholeMatchMode::Word, false, false, false);
+        let m_ww = HighlightMatcher::from_query("fpga", false, WholeMatchMode::Word, false, false, false, true);
         assert!(m_ww.find_utf16_spans("fpga_top.v", false).is_empty());
         assert_eq!(m_ww.find_utf16_spans("fpga-top.v", false), vec![(0, 4)]);
 
@@ -449,22 +458,23 @@ mod tests {
             false,
             false,
             false,
+            true,
         );
         assert_eq!(m_full.find_utf16_spans("Program Files", false), vec![(0, 13)]);
         assert!(m_full.find_utf16_spans("Program Files (x86)", false).is_empty());
 
-        let m_py = HighlightMatcher::from_query("fpga wd", false, WholeMatchMode::Off, false, false, true);
+        let m_py = HighlightMatcher::from_query("fpga wd", false, WholeMatchMode::Off, false, false, true, true);
         assert_eq!(
             m_py.find_utf16_spans("FPGA设计文档.pdf", false),
             vec![(0, 4), (6, 8)]
         );
-        let m_py_full = HighlightMatcher::from_query("wendang", false, WholeMatchMode::Off, false, false, true);
+        let m_py_full = HighlightMatcher::from_query("wendang", false, WholeMatchMode::Off, false, false, true, true);
         assert_eq!(
             m_py_full.find_utf16_spans("FPGA设计文档.pdf", false),
             vec![(6, 8)]
         );
 
-        let m_wc = HighlightMatcher::from_query("*.docx", false, WholeMatchMode::Off, false, false, false);
+        let m_wc = HighlightMatcher::from_query("*.docx", false, WholeMatchMode::Off, false, false, false, true);
         assert_eq!(m_wc.find_utf16_spans("report.docx", false), vec![(6, 11)]);
 
         // Date/time keywords & calendar tokens must NOT highlight filenames/paths,
@@ -476,6 +486,7 @@ mod tests {
             false,
             false,
             false,
+            true,
         );
         assert!(m_dt1.find_utf16_spans("yesterday_clip.mkv", false).is_empty());
         assert_eq!(m_dt1.find_utf16_spans("clip.MP4", false), vec![(4, 8)]);
@@ -487,6 +498,7 @@ mod tests {
             true,
             false,
             false,
+            true,
         );
         assert!(m_dt2.find_utf16_spans(r"D:\10\25\notes.txt", true).is_empty());
         assert!(m_dt2.find_utf16_spans("10月25.txt", false).is_empty());
@@ -499,6 +511,7 @@ mod tests {
             false,
             false,
             false,
+            true,
         );
         assert!(m_dt3.find_utf16_spans("last_week_plan.txt", false).is_empty());
         assert_eq!(m_dt3.find_utf16_spans("lib.rs", false), vec![(3, 6)]);
@@ -510,7 +523,23 @@ mod tests {
             false,
             false,
             false,
+            true,
         );
         assert_eq!(m_quoted.find_utf16_spans("today_app.log", false), vec![(0, 5), (9, 13)]);
+
+        // When natural_date_keywords is false, bare date words highlight normally while dm: stays skipped
+        let m_dt_off = HighlightMatcher::from_query(
+            "dm:yesterday yesterday *.MP4",
+            false,
+            WholeMatchMode::Off,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            m_dt_off.find_utf16_spans("yesterday_clip.MP4", false),
+            vec![(0, 9), (14, 18)]
+        );
     }
 }

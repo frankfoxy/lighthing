@@ -77,6 +77,8 @@ pub struct SearchOptions {
     pub allow_literal_operators: bool,
     #[serde(default = "default_true")]
     pub replace_forward_slashes: bool,
+    #[serde(default = "default_true")]
+    pub natural_date_keywords: bool,
     pub or_precedence: bool,
 }
 
@@ -114,6 +116,7 @@ impl Default for SearchOptions {
             match_whole_filename_wildcards: true,
             allow_literal_operators: false,
             replace_forward_slashes: true,
+            natural_date_keywords: true,
             or_precedence: false,
         }
     }
@@ -347,7 +350,11 @@ pub fn parse_query_with_opts(input: &str, opts: &SearchOptions) -> Expr {
         return Expr::All;
     }
     let date_ctx = DateContext::from_opts(opts);
-    let tokens = coalesce_date_tokens(tokens, &date_ctx);
+    let tokens = if opts.natural_date_keywords {
+        coalesce_date_tokens(tokens, &date_ctx)
+    } else {
+        tokens
+    };
     let mut pos = 0usize;
     parse_top(
         &tokens,
@@ -356,6 +363,7 @@ pub fn parse_query_with_opts(input: &str, opts: &SearchOptions) -> Expr {
         opts.or_precedence,
         opts.replace_forward_slashes,
         opts.match_whole_filename_wildcards,
+        opts.natural_date_keywords,
     )
 }
 
@@ -366,11 +374,26 @@ fn parse_top(
     or_precedence: bool,
     replace_slashes: bool,
     whole_wildcards: bool,
+    natural_date_keywords: bool,
 ) -> Expr {
     if or_precedence {
-        parse_and_outer(tokens, pos, date_ctx, replace_slashes, whole_wildcards)
+        parse_and_outer(
+            tokens,
+            pos,
+            date_ctx,
+            replace_slashes,
+            whole_wildcards,
+            natural_date_keywords,
+        )
     } else {
-        parse_or(tokens, pos, date_ctx, replace_slashes, whole_wildcards)
+        parse_or(
+            tokens,
+            pos,
+            date_ctx,
+            replace_slashes,
+            whole_wildcards,
+            natural_date_keywords,
+        )
     }
 }
 
@@ -380,11 +403,26 @@ fn parse_or(
     date_ctx: &DateContext,
     replace_slashes: bool,
     whole_wildcards: bool,
+    natural_date_keywords: bool,
 ) -> Expr {
-    let mut branches = vec![parse_and(tokens, pos, date_ctx, replace_slashes, whole_wildcards)];
+    let mut branches = vec![parse_and(
+        tokens,
+        pos,
+        date_ctx,
+        replace_slashes,
+        whole_wildcards,
+        natural_date_keywords,
+    )];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
-        branches.push(parse_and(tokens, pos, date_ctx, replace_slashes, whole_wildcards));
+        branches.push(parse_and(
+            tokens,
+            pos,
+            date_ctx,
+            replace_slashes,
+            whole_wildcards,
+            natural_date_keywords,
+        ));
     }
     if branches.len() == 1 {
         branches.pop().unwrap()
@@ -399,6 +437,7 @@ fn parse_and(
     date_ctx: &DateContext,
     replace_slashes: bool,
     whole_wildcards: bool,
+    natural_date_keywords: bool,
 ) -> Expr {
     let mut parts = Vec::new();
     while *pos < tokens.len() {
@@ -411,6 +450,7 @@ fn parse_and(
                 false,
                 replace_slashes,
                 whole_wildcards,
+                natural_date_keywords,
             )),
         }
     }
@@ -429,6 +469,7 @@ fn parse_and_outer(
     date_ctx: &DateContext,
     replace_slashes: bool,
     whole_wildcards: bool,
+    natural_date_keywords: bool,
 ) -> Expr {
     let mut parts = Vec::new();
     while *pos < tokens.len() {
@@ -441,6 +482,7 @@ fn parse_and_outer(
             date_ctx,
             replace_slashes,
             whole_wildcards,
+            natural_date_keywords,
         ));
     }
     if parts.is_empty() {
@@ -458,6 +500,7 @@ fn parse_or_inner(
     date_ctx: &DateContext,
     replace_slashes: bool,
     whole_wildcards: bool,
+    natural_date_keywords: bool,
 ) -> Expr {
     let mut branches = vec![parse_not(
         tokens,
@@ -466,6 +509,7 @@ fn parse_or_inner(
         true,
         replace_slashes,
         whole_wildcards,
+        natural_date_keywords,
     )];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
@@ -476,6 +520,7 @@ fn parse_or_inner(
             true,
             replace_slashes,
             whole_wildcards,
+            natural_date_keywords,
         ));
     }
     if branches.len() == 1 {
@@ -492,16 +537,34 @@ fn parse_not(
     or_precedence: bool,
     replace_slashes: bool,
     whole_wildcards: bool,
+    natural_date_keywords: bool,
 ) -> Expr {
     if *pos < tokens.len() && tokens[*pos] == Token::Not {
         *pos += 1;
-        let inner = parse_not(tokens, pos, date_ctx, or_precedence, replace_slashes, whole_wildcards);
+        let inner = parse_not(
+            tokens,
+            pos,
+            date_ctx,
+            or_precedence,
+            replace_slashes,
+            whole_wildcards,
+            natural_date_keywords,
+        );
         Expr::Not(Box::new(inner))
     } else {
-        parse_atom(tokens, pos, date_ctx, or_precedence, replace_slashes, whole_wildcards)
+        parse_atom(
+            tokens,
+            pos,
+            date_ctx,
+            or_precedence,
+            replace_slashes,
+            whole_wildcards,
+            natural_date_keywords,
+        )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_atom(
     tokens: &[Token],
     pos: &mut usize,
@@ -509,6 +572,7 @@ fn parse_atom(
     or_precedence: bool,
     replace_slashes: bool,
     whole_wildcards: bool,
+    natural_date_keywords: bool,
 ) -> Expr {
     if *pos >= tokens.len() {
         return Expr::All;
@@ -523,6 +587,7 @@ fn parse_atom(
                 or_precedence,
                 replace_slashes,
                 whole_wildcards,
+                natural_date_keywords,
             );
             if *pos < tokens.len() && tokens[*pos] == Token::RParen {
                 *pos += 1;
@@ -553,7 +618,7 @@ fn parse_atom(
         }
         Token::Word(w) => {
             *pos += 1;
-            parse_word(w, date_ctx, replace_slashes, whole_wildcards)
+            parse_word(w, date_ctx, replace_slashes, whole_wildcards, natural_date_keywords)
         }
         _ => {
             *pos += 1;
@@ -567,6 +632,7 @@ fn parse_word(
     date_ctx: &DateContext,
     replace_slashes: bool,
     whole_wildcards: bool,
+    natural_date_keywords: bool,
 ) -> Expr {
     let wl = w.to_lowercase();
     if wl == "file:" {
@@ -636,11 +702,13 @@ fn parse_word(
             }
         };
     }
-    if let Some(dm) = parse_bare_date_expr(w, date_ctx) {
-        return Expr::ModifiedRange {
-            min_sec: dm.min_sec,
-            max_sec: dm.max_sec,
-        };
+    if natural_date_keywords {
+        if let Some(dm) = parse_bare_date_expr(w, date_ctx) {
+            return Expr::ModifiedRange {
+                min_sec: dm.min_sec,
+                max_sec: dm.max_sec,
+            };
+        }
     }
     if wl.contains('*') || wl.contains('?') {
         return make_wildcard_expr(w, &wl, false, replace_slashes, whole_wildcards);
@@ -2240,10 +2308,35 @@ mod tests {
         let r1 = eng.search(&SearchOptions { query: "yesterday *.MP4".into(), ..base.clone() }, None);
         assert_eq!(r1.hits.len(), 1);
         assert_eq!(r1.hits[0].name, "a.MP4");
-        let r2 = eng.search(&SearchOptions { query: "10月25 *.c".into(), ..base }, None);
+        let r2 = eng.search(&SearchOptions { query: "10月25 *.c".into(), ..base.clone() }, None);
         assert_eq!(r2.hits.len(), 1);
         assert_eq!(r2.hits[0].name, "foo.c");
         drop(eng);
         let _ = std::fs::remove_file(&tmp);
+
+        // Disabling `natural_date_keywords` treats bare date words/patterns as literal text/path,
+        // while explicit prefixed modifiers (`dm:`, `日期:`) still filter by date.
+        let off = SearchOptions {
+            natural_date_keywords: false,
+            ..base
+        };
+        let off_yest = SearchOptions { query: "yesterday".into(), ..off.clone() };
+        assert!(matches_path_query(&off_yest, r"D:\notes\yesterday_todo.txt", false, Some(1), m_oct25));
+        assert!(!matches_path_query(&off_yest, r"D:\vid\clip.MP4", false, Some(1), m_yest));
+
+        let off_md = SearchOptions { query: "10/25 *.c".into(), ..off.clone() };
+        assert!(matches_path_query(&off_md, r"D:\logs\10\25\a.c", false, Some(1), m_today));
+        assert!(!matches_path_query(&off_md, r"D:\src\a.c", false, Some(1), m_oct25));
+
+        let off_mw = SearchOptions { query: "last week".into(), ..off.clone() };
+        assert!(matches_path_query(&off_mw, r"D:\docs\last_week_notes.txt", false, Some(1), m_oct25));
+
+        let off_pref = SearchOptions { query: "dm:yesterday *.MP4".into(), ..off.clone() };
+        assert!(matches_path_query(&off_pref, r"D:\vid\a.MP4", false, Some(1), m_yest));
+        assert!(!matches_path_query(&off_pref, r"D:\vid\a.MP4", false, Some(1), m_today));
+
+        let off_pref_zh = SearchOptions { query: "日期:10月25 *.c".into(), ..off };
+        assert!(matches_path_query(&off_pref_zh, r"D:\src\a.c", false, Some(1), m_oct25));
+        assert!(!matches_path_query(&off_pref_zh, r"D:\src\a.c", false, Some(1), m_yest));
     }
 }

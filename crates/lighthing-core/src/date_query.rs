@@ -1084,7 +1084,7 @@ pub fn find_date_filter_spans(input: &str, opts: &SearchOptions) -> Vec<DateToke
                     }
                 }
 
-                if w_count >= 2 {
+                if opts.natural_date_keywords && w_count >= 2 {
                     if let Some((used, dm)) = try_parse_multi_word_date(&w_slice[..w_count], &ctx) {
                         let span_start = pending_not.map_or(start, |(ns, _)| ns);
                         out.push(DateTokenSpan {
@@ -1121,19 +1121,21 @@ pub fn find_date_filter_spans(input: &str, opts: &SearchOptions) -> Vec<DateToke
                     continue;
                 }
 
-                if let Some(dm) = parse_bare_date_expr(text, &ctx) {
-                    let span_start = pending_not.map_or(start, |(ns, _)| ns);
-                    out.push(DateTokenSpan {
-                        byte_start: span_start,
-                        byte_end: end,
-                        negated: pending_not.is_some(),
-                        min_sec: dm.min_sec,
-                        max_sec: dm.max_sec,
-                        label: dm.display,
-                    });
-                    pending_not = None;
-                    idx += 1;
-                    continue;
+                if opts.natural_date_keywords {
+                    if let Some(dm) = parse_bare_date_expr(text, &ctx) {
+                        let span_start = pending_not.map_or(start, |(ns, _)| ns);
+                        out.push(DateTokenSpan {
+                            byte_start: span_start,
+                            byte_end: end,
+                            negated: pending_not.is_some(),
+                            min_sec: dm.min_sec,
+                            max_sec: dm.max_sec,
+                            label: dm.display,
+                        });
+                        pending_not = None;
+                        idx += 1;
+                        continue;
+                    }
                 }
 
                 pending_not = None;
@@ -1285,5 +1287,13 @@ mod tests {
         assert_eq!(strip_date_filter_tokens("yesterday *.MP4", &opts), "*.MP4");
         assert_eq!(strip_date_filter_tokens("*.c 10月25", &opts), "*.c");
         assert!(find_date_filter_spans("\"yesterday\" *.MP4", &opts).is_empty());
+
+        let disabled = SearchOptions {
+            natural_date_keywords: false,
+            ..opts
+        };
+        assert!(find_date_filter_spans("yesterday 10/25 *.MP4", &disabled).is_empty());
+        assert_eq!(find_date_filter_spans("dm:yesterday 10/25 *.MP4", &disabled).len(), 1);
+        assert_eq!(strip_date_filter_tokens("yesterday *.MP4", &disabled), "yesterday *.MP4");
     }
 }

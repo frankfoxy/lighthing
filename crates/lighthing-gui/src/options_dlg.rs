@@ -203,6 +203,7 @@ const ID_SRC_WHOLE_WC: usize = 1165;
 const ID_SRC_LIT_OPS: usize = 1166;
 const ID_SRC_SLASHES: usize = 1167;
 const ID_SRC_OP_PREC: usize = 1168;
+const ID_SRC_DATE_KW: usize = 1169;
 
 // Page 4: Results
 const ID_RES_SCROLL: usize = 1151;
@@ -471,6 +472,7 @@ struct OptionsState {
     hwnd_src_whole_wc: HWND,
     hwnd_src_lit_ops: HWND,
     hwnd_src_slashes: HWND,
+    hwnd_src_date_kw: HWND,
     hwnd_src_op_prec: HWND,
 
     // Page 4: Results
@@ -1205,6 +1207,7 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             set_chk(st.hwnd_src_whole_wc, st.cfg.match_whole_filename_wildcards);
             set_chk(st.hwnd_src_lit_ops, st.cfg.allow_literal_operators);
             set_chk(st.hwnd_src_slashes, st.cfg.replace_forward_slashes);
+            set_chk(st.hwnd_src_date_kw, st.cfg.natural_date_keywords);
             SendMessageW(st.hwnd_src_op_prec, CB_SETCURSEL, if st.cfg.operator_or_precedence { 1 } else { 0 }, 0);
         }
         4 => {
@@ -1432,6 +1435,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.cfg.match_whole_filename_wildcards = get_chk(st.hwnd_src_whole_wc);
         st.cfg.allow_literal_operators = get_chk(st.hwnd_src_lit_ops);
         st.cfg.replace_forward_slashes = get_chk(st.hwnd_src_slashes);
+        st.cfg.natural_date_keywords = get_chk(st.hwnd_src_date_kw);
         st.cfg.operator_or_precedence = SendMessageW(st.hwnd_src_op_prec, CB_GETCURSEL, 0, 0) == 1;
     }
 
@@ -2174,6 +2178,19 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             st.hwnd_src_lit_ops = make_chk(ID_SRC_LIT_OPS, px, sy, pw, tr(is_zh, "Allow literal AND / OR / NOT operators", "支持英文关键字 AND / OR / NOT 逻辑运算符"), &mut ctrls);
             sy += scale(24, dpi);
             st.hwnd_src_slashes = make_chk(ID_SRC_SLASHES, px, sy, pw, tr(is_zh, "Replace forward slashes (/) with backslashes (\\)", "自动将正斜杠 (/) 视作路径反斜杠 (\\)"), &mut ctrls);
+            sy += scale(24, dpi);
+            st.hwnd_src_date_kw = make_chk(
+                ID_SRC_DATE_KW,
+                px,
+                sy,
+                pw,
+                tr(
+                    is_zh,
+                    "Enable natural date/time keyword filtering (today, yesterday, 10/25, ...)",
+                    "启用自然语言日期关键词筛选（today / 昨天 / 上周 / 10/25 / 10月25 等）",
+                ),
+                &mut ctrls,
+            );
             sy += scale(28, dpi);
 
             make_lbl(px, sy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Operator precedence:", "逻辑运算符优先级："), &mut ctrls);
@@ -3877,6 +3894,7 @@ pub fn open_options_window(
         hwnd_src_whole_wc: null_mut(),
         hwnd_src_lit_ops: null_mut(),
         hwnd_src_slashes: null_mut(),
+        hwnd_src_date_kw: null_mut(),
         hwnd_src_op_prec: null_mut(),
         hwnd_scroll: null_mut(),
         hwnd_future_mtime: null_mut(),

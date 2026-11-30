@@ -282,6 +282,7 @@ pub struct AppConfig {
     pub match_whole_filename_wildcards: bool,
     pub allow_literal_operators: bool,
     pub replace_forward_slashes: bool,
+    pub natural_date_keywords: bool,
     pub operator_or_precedence: bool,
     // Stage 2: Results
     pub hide_results_when_empty: bool,
@@ -767,6 +768,7 @@ impl Default for AppConfig {
             match_whole_filename_wildcards: true,
             allow_literal_operators: false,
             replace_forward_slashes: true,
+            natural_date_keywords: true,
             operator_or_precedence: false,
             hide_results_when_empty: false,
             clear_selection_on_search: true,
@@ -1288,6 +1290,11 @@ impl AppConfig {
                     self.replace_forward_slashes = b;
                 }
             }
+            "natural_date_keywords" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.natural_date_keywords = b;
+                }
+            }
             "operator_or_precedence" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.operator_or_precedence = b;
@@ -1617,6 +1624,7 @@ impl AppConfig {
         let s_whole_wc = self.match_whole_filename_wildcards;
         let s_lit_ops = self.allow_literal_operators;
         let s_slashes = self.replace_forward_slashes;
+        let s_date_kw = self.natural_date_keywords;
         let s_or_prec = self.operator_or_precedence;
         let r_hide_empty = self.hide_results_when_empty;
         let r_clear_sel = self.clear_selection_on_search;
@@ -1813,6 +1821,7 @@ focus_search_on_activate = {s_focus_act}
 match_whole_filename_wildcards = {s_whole_wc}
 allow_literal_operators = {s_lit_ops}
 replace_forward_slashes = {s_slashes}
+natural_date_keywords = {s_date_kw}
 operator_or_precedence = {s_or_prec}
 
 [Results]
@@ -2657,6 +2666,7 @@ mod tests {
             home_filter: 2,
             home_search: "ext:rs".into(),
             search_delay_ms: 250,
+            natural_date_keywords: false,
             operator_or_precedence: true,
             hide_results_when_empty: true,
             open_path_dblclk_path_col: false,

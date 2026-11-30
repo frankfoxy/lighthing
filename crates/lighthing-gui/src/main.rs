@@ -1724,6 +1724,11 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         st.preserved_visible_eids.clear();
     }
     let (raw, full_q) = composed_query_parts(st);
+    let natural_date_kw = if st.smoke_test {
+        true
+    } else {
+        st.cfg.natural_date_keywords
+    };
     st.matcher = HighlightMatcher::from_query(
         &raw,
         st.match_case,
@@ -1731,6 +1736,7 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         st.match_path,
         st.regex,
         st.pinyin,
+        natural_date_kw,
     );
     let hide_empty = !st.smoke_test && st.cfg.hide_results_when_empty && full_q.trim().is_empty();
     let opts = SearchOptions {
@@ -1768,6 +1774,7 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         } else {
             st.cfg.replace_forward_slashes
         },
+        natural_date_keywords: natural_date_kw,
         or_precedence: if st.smoke_test {
             false
         } else {
@@ -8261,6 +8268,7 @@ unsafe extern "system" fn wnd_proc(
                         || old_cfg.match_whole_filename_wildcards != new_cfg.match_whole_filename_wildcards
                         || old_cfg.allow_literal_operators != new_cfg.allow_literal_operators
                         || old_cfg.replace_forward_slashes != new_cfg.replace_forward_slashes
+                        || old_cfg.natural_date_keywords != new_cfg.natural_date_keywords
                         || old_cfg.operator_or_precedence != new_cfg.operator_or_precedence
                         || pinyin_changed;
                     let sync_changed = old_cfg.auto_refresh != new_cfg.auto_refresh
