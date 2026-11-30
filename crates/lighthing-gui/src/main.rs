@@ -29,10 +29,10 @@ use std::thread;
 
 use lighthing_core::{
     configure_desktop_thread_pool, find_date_filter_spans, local_utc_offset_sec,
-    strip_date_filter_tokens, trim_process_heap, trim_process_memory, CompiledExclude,
-    CompiledPathMatcher, DeltaOverlay, DeltaSnapshot, FutureMtimeMode, HybridEngine, IndexBuilder,
-    IndexWal, ProcessMem, SearchHit, SearchOptions, SharedOverlay, SortKey, StorageMode,
-    VirtualBacking, VirtualSearchResult, WholeMatchMode, DELTA_BIT,
+    matches_path_query_lazy, strip_date_filter_tokens, trim_process_heap, trim_process_memory,
+    CompiledExclude, CompiledPathMatcher, DeltaOverlay, DeltaSnapshot, FutureMtimeMode, HybridEngine,
+    IndexBuilder, IndexWal, ProcessMem, SearchHit, SearchOptions, SharedOverlay, SortKey,
+    StorageMode, VirtualBacking, VirtualSearchResult, WholeMatchMode, DELTA_BIT,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
 use lighthing_ntfs::{
@@ -220,6 +220,7 @@ const CMD_VIEW_SORT_SIZE: usize = 2242;
 const CMD_VIEW_SORT_MOD: usize = 2243;
 const CMD_VIEW_REFRESH: usize = 2244;
 const CMD_VIEW_SORT_FOLDERS_FIRST: usize = 2245;
+const CMD_VIEW_SORT_BOOST_HIST: usize = 2253;
 const CMD_VIEW_SORT_FUTURE_END: usize = 2246;
 const CMD_VIEW_SORT_FUTURE_EXCLUDE: usize = 2247;
 const CMD_VIEW_SORT_FUTURE_NORMAL: usize = 2248;
@@ -398,7 +399,8 @@ struct QueryReq {
     opts: SearchOptions,
     is_live_refresh: bool,
     mode_switch_only: bool,
-    run_candidates: Vec<String>,
+    want_best_run: bool,
+    boost_history: bool,
 }
 
 struct QueryResultPayload {
@@ -412,7 +414,9 @@ struct QueryResultPayload {
     is_refining: bool,
     live_added: usize,
     live_deleted: usize,
+    best_run_hit: Option<RunRecord>,
     best_run_eid: Option<u32>,
+    boosted_eids: Vec<u32>,
 }
 
 struct ExportOutcome {
@@ -457,6 +461,8 @@ struct VirtualSnapshot {
     engine: Arc<RwLock<HybridEngine>>,
     overlay_snap: Arc<DeltaSnapshot>,
     result: VirtualSearchResult,
+    pinned_eids: Vec<u32>,
+    pinned_all_pos_sorted: Vec<usize>,
     cache: Vec<Option<(usize, SearchHit)>>,
     disp_buf: Vec<u16>,
     mode_label: &'static str,
@@ -483,6 +489,8 @@ impl VirtualSnapshot {
                 blocks_total: 0,
                 ssd_bytes_read: 0,
             },
+            pinned_eids: Vec::new(),
+            pinned_all_pos_sorted: Vec::new(),
             cache: vec![None; 256],
             disp_buf: Vec::with_capacity(512),
             mode_label: "Hybrid",
@@ -495,11 +503,122 @@ impl VirtualSnapshot {
         }
     }
 
+    fn rebuild_pinned_positions(&mut self) {
+        self.pinned_all_pos_sorted.clear();
+        if let VirtualBacking::AllById { total, ascending } = &self.result.backing {
+            for &eid in &self.pinned_eids {
+                if (eid & DELTA_BIT) == 0 && (eid as usize) < *total {
+                    let pos = if *ascending {
+                        eid as usize
+                    } else {
+                        *total - 1 - eid as usize
+                    };
+                    self.pinned_all_pos_sorted.push(pos);
+                }
+            }
+            self.pinned_all_pos_sorted.sort_unstable();
+            self.pinned_all_pos_sorted.dedup();
+        }
+    }
+
+    fn set_result(&mut self, mut result: VirtualSearchResult, boosted_eids: &[u32], cap: usize) {
+        self.pinned_eids.clear();
+        self.pinned_all_pos_sorted.clear();
+        if !boosted_eids.is_empty() {
+            let mut dedup_boost = Vec::with_capacity(boosted_eids.len());
+            for &eid in boosted_eids {
+                if !dedup_boost.contains(&eid) {
+                    dedup_boost.push(eid);
+                }
+            }
+            match &mut result.backing {
+                VirtualBacking::HitIds(ids) => {
+                    ids.retain(|eid| !dedup_boost.contains(eid));
+                    let mut merged = Vec::with_capacity((dedup_boost.len() + ids.len()).min(cap.max(dedup_boost.len())));
+                    merged.extend_from_slice(&dedup_boost);
+                    merged.extend_from_slice(ids);
+                    if cap > 0 && merged.len() > cap.max(dedup_boost.len()) {
+                        merged.truncate(cap.max(dedup_boost.len()));
+                    }
+                    *ids = merged;
+                    result.total_hits = result.total_hits.max(ids.len());
+                }
+                VirtualBacking::AllById { .. } => {
+                    self.pinned_eids = dedup_boost;
+                }
+            }
+        }
+        self.result = result;
+        self.rebuild_pinned_positions();
+        self.clear_cache();
+    }
+
+    fn visible_count(&self) -> usize {
+        match &self.result.backing {
+            VirtualBacking::AllById { total, .. } => {
+                self.pinned_eids.len() + total.saturating_sub(self.pinned_all_pos_sorted.len())
+            }
+            VirtualBacking::HitIds(ids) => ids.len(),
+        }
+    }
+
+    fn entry_id_at(&self, row: usize) -> Option<u32> {
+        match &self.result.backing {
+            VirtualBacking::AllById { total, ascending } => {
+                if row < self.pinned_eids.len() {
+                    return Some(self.pinned_eids[row]);
+                }
+                let avail_tail = total.saturating_sub(self.pinned_all_pos_sorted.len());
+                let k = row - self.pinned_eids.len();
+                if k >= avail_tail {
+                    return None;
+                }
+                let mut pos = k;
+                for &skip in &self.pinned_all_pos_sorted {
+                    if skip <= pos {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if pos >= *total {
+                    None
+                } else if *ascending {
+                    Some(pos as u32)
+                } else {
+                    Some((*total - 1 - pos) as u32)
+                }
+            }
+            VirtualBacking::HitIds(ids) => ids.get(row).copied(),
+        }
+    }
+
+    fn row_of_eid(&self, eid: u32) -> Option<usize> {
+        if let Some(p) = self.pinned_eids.iter().position(|&id| id == eid) {
+            return Some(p);
+        }
+        match &self.result.backing {
+            VirtualBacking::AllById { total, ascending } => {
+                if (eid & DELTA_BIT) != 0 || (eid as usize) >= *total {
+                    return None;
+                }
+                let orig_pos = if *ascending {
+                    eid as usize
+                } else {
+                    *total - 1 - eid as usize
+                };
+                let skipped_before = self.pinned_all_pos_sorted.partition_point(|&s| s < orig_pos);
+                Some(self.pinned_eids.len() + orig_pos - skipped_before)
+            }
+            VirtualBacking::HitIds(ids) => ids.iter().position(|&id| id == eid),
+        }
+    }
+
     fn get_row(&mut self, row: usize) -> Option<&SearchHit> {
         let slot = row & 255;
         let hit_match = self.cache[slot].as_ref().is_some_and(|(r, _)| *r == row);
         if !hit_match {
-            let eid = self.result.entry_id_at(row)?;
+            let eid = self.entry_id_at(row)?;
             let hit = {
                 let eng = self.engine.read().unwrap();
                 eng.materialize_entry(eid, Some(&*self.overlay_snap))
@@ -516,7 +635,16 @@ impl VirtualSnapshot {
     }
 
     fn prune_deleted_rows(&mut self) -> usize {
-        let removed = match &mut self.result.backing {
+        let mut removed = 0usize;
+        if !self.pinned_eids.is_empty() {
+            let before = self.pinned_eids.len();
+            self.pinned_eids.retain(|eid| !self.overlay_snap.is_entry_id_deleted(*eid));
+            removed += before - self.pinned_eids.len();
+            if removed > 0 {
+                self.rebuild_pinned_positions();
+            }
+        }
+        let backing_removed = match &mut self.result.backing {
             VirtualBacking::HitIds(ids) => {
                 let before = ids.len();
                 ids.retain(|eid| !self.overlay_snap.is_entry_id_deleted(*eid));
@@ -524,8 +652,9 @@ impl VirtualSnapshot {
             }
             VirtualBacking::AllById { .. } => 0,
         };
+        removed += backing_removed;
         if removed > 0 {
-            self.result.total_hits = self.result.total_hits.saturating_sub(removed);
+            self.result.total_hits = self.result.total_hits.saturating_sub(backing_removed);
             self.clear_cache();
         }
         removed
@@ -1680,7 +1809,8 @@ fn trigger_mode_switch(st: &mut GuiState) {
         opts: st.active_opts.clone(),
         is_live_refresh: false,
         mode_switch_only: true,
-        run_candidates: Vec::new(),
+        want_best_run: false,
+        boost_history: false,
     });
 }
 
@@ -1688,10 +1818,10 @@ fn trigger_live_refresh(st: &mut GuiState) {
     let top = unsafe { SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize };
     st.preserved_top_index = top;
     {
-        let total = st.snap.result.visible_count();
+        let total = st.snap.visible_count();
         let end = (top + 64).min(total);
         st.preserved_visible_eids = (top..end)
-            .filter_map(|r| st.snap.result.entry_id_at(r))
+            .filter_map(|r| st.snap.entry_id_at(r))
             .collect();
     }
     if st.preserved_sel_paths.is_empty() {
@@ -1794,15 +1924,18 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         let gen = st.req_gen.fetch_add(1, Ordering::SeqCst) + 1;
         st.current_gen = gen;
         st.snap.gen = gen;
-        st.snap.result = VirtualSearchResult {
-            backing: VirtualBacking::HitIds(Vec::new()),
-            total_hits: 0,
-            elapsed_ms: 0.0,
-            blocks_scanned: 0,
-            blocks_total: 0,
-            ssd_bytes_read: 0,
-        };
-        st.snap.clear_cache();
+        st.snap.set_result(
+            VirtualSearchResult {
+                backing: VirtualBacking::HitIds(Vec::new()),
+                total_hits: 0,
+                elapsed_ms: 0.0,
+                blocks_scanned: 0,
+                blocks_total: 0,
+                ssd_bytes_read: 0,
+            },
+            &[],
+            0,
+        );
         st.snap.is_refining = false;
         st.best_run_hit = None;
         st.best_run_eid = None;
@@ -1820,16 +1953,12 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         update_status_bar(st);
         return;
     }
-    let mut run_candidates: Vec<String> = Vec::new();
-    if !is_live_refresh {
-        if st.cfg.run_count_enter_top && st.cfg.enable_run_history && !raw.trim().is_empty() {
-            let hist = st.run_history.lock().unwrap();
-            let recs = hist.matching_records_for_query(&opts, 16);
-            st.best_run_hit = recs.first().cloned();
-            run_candidates = recs.into_iter().map(|r| r.full_path).collect();
-        } else {
-            st.best_run_hit = None;
-        }
+    let want_best_run =
+        !st.smoke_test && st.cfg.run_count_enter_top && st.cfg.enable_run_history && !raw.trim().is_empty();
+    let boost_history =
+        !st.smoke_test && st.cfg.enable_run_history && st.cfg.sort_boost_run_history && st.sort == SortKey::Name;
+    if !is_live_refresh && !want_best_run {
+        st.best_run_hit = None;
         st.best_run_eid = None;
     }
 
@@ -1846,7 +1975,8 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         opts,
         is_live_refresh,
         mode_switch_only: false,
-        run_candidates,
+        want_best_run,
+        boost_history,
     });
 }
 
@@ -2013,7 +2143,7 @@ fn update_status_bar(st: &mut GuiState) {
     let (left_text, ram_text, priv_mib_str) = {
         let mem = ProcessMem::current();
         let total = st.snap.result.total_hits.to_string();
-        let view = st.snap.result.visible_count().to_string();
+        let view = st.snap.visible_count().to_string();
         let first_ms = format!("{:.2}", st.snap.first_paint_ms);
         let full_ms = format!("{:.2}", st.snap.result.elapsed_ms);
         let timing = if st.snap.is_refining {
@@ -2021,7 +2151,7 @@ fn update_status_bar(st: &mut GuiState) {
                 "status.items_progress",
                 &[("total", &total), ("view", &view), ("first_ms", &first_ms)],
             )
-        } else if st.snap.result.visible_count() > FAST_PREVIEW_CAP
+        } else if st.snap.visible_count() > FAST_PREVIEW_CAP
             && st.snap.first_paint_ms > 0.0
             && matches!(st.snap.result.backing, VirtualBacking::HitIds(_))
         {
@@ -3446,6 +3576,7 @@ fn build_main_menu(
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_MOD, wide(&menu_label(t("menu.view.sort.modified"), &sc.sort_modified)).as_ptr());
         AppendMenuW(m_sort, MF_SEPARATOR, 0, null());
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_FOLDERS_FIRST, wide(&menu_label(t("menu.view.sort.folders_first"), &sc.toggle_folders_first)).as_ptr());
+        AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_BOOST_HIST, wide(t("menu.view.sort.boost_history")).as_ptr());
         AppendMenuW(m_sort, MF_SEPARATOR, 0, null());
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_FUTURE_END, wide(t("menu.view.sort.future_end")).as_ptr());
         AppendMenuW(m_sort, MF_STRING, CMD_VIEW_SORT_FUTURE_EXCLUDE, wide(t("menu.view.sort.future_exclude")).as_ptr());
@@ -3727,6 +3858,11 @@ fn sync_menu_checks(st: &GuiState) {
         };
         CheckMenuRadioItem(m, CMD_VIEW_SORT_NAME as u32, CMD_VIEW_SORT_MOD as u32, sort_id as u32, MF_BYCOMMAND);
         CheckMenuItem(m, CMD_VIEW_SORT_FOLDERS_FIRST as u32, MF_BYCOMMAND | check_flag(st.cfg.folders_first));
+        CheckMenuItem(
+            m,
+            CMD_VIEW_SORT_BOOST_HIST as u32,
+            MF_BYCOMMAND | check_flag(st.cfg.enable_run_history && st.cfg.sort_boost_run_history),
+        );
         let future_id = match st.cfg.future_mtime_sort {
             FutureMtimeMode::PushToEnd => CMD_VIEW_SORT_FUTURE_END,
             FutureMtimeMode::Exclude => CMD_VIEW_SORT_FUTURE_EXCLUDE,
@@ -3853,7 +3989,7 @@ fn apply_instant_visual_prune(
             SendMessageW(
                 st.hwnd_list,
                 LVM_SETITEMCOUNT,
-                st.snap.result.visible_count(),
+                st.snap.visible_count(),
                 (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM,
             );
             InvalidateRect(st.hwnd_list, null(), 0);
@@ -4918,6 +5054,9 @@ fn set_sort_column(st: &mut GuiState, col: SortKey) {
             SortKey::Modified => !st.cfg.sort_date_desc_first,
         };
     }
+    st.cfg.last_sort = st.sort;
+    st.cfg.last_sort_ascending = st.ascending;
+    st.save_config();
     let col_idx = match st.sort {
         SortKey::Name => 0,
         SortKey::Path => 4,
@@ -4985,7 +5124,7 @@ unsafe fn scroll_list_row_with_align(
 
 fn select_list_row_aligned(st: &mut GuiState, row: usize, align: Option<EnterScrollAlign>) {
     clear_list_selection(st.hwnd_list);
-    let total = st.snap.result.visible_count();
+    let total = st.snap.visible_count();
     unsafe {
         let set = LVITEMW {
             stateMask: LVIS_SELECTED | LVIS_FOCUSED,
@@ -5011,25 +5150,11 @@ fn select_list_row(st: &mut GuiState, row: usize) {
 
 fn best_run_eid_in_result(st: &GuiState) -> Option<usize> {
     let eid = st.best_run_eid?;
-    match &st.snap.result.backing {
-        VirtualBacking::AllById { total, ascending } => {
-            if (eid & DELTA_BIT) != 0 {
-                None
-            } else {
-                let idx = eid as usize;
-                if idx < *total {
-                    Some(if *ascending { idx } else { *total - 1 - idx })
-                } else {
-                    None
-                }
-            }
-        }
-        VirtualBacking::HitIds(ids) => ids.iter().position(|&id| id == eid),
-    }
+    st.snap.row_of_eid(eid)
 }
 
 fn find_best_run_count_row(st: &GuiState) -> Option<usize> {
-    let visible = st.snap.result.visible_count();
+    let visible = st.snap.visible_count();
     if visible == 0 {
         return None;
     }
@@ -5040,7 +5165,7 @@ fn find_best_run_count_row(st: &GuiState) -> Option<usize> {
 }
 
 fn select_list_row_relative(st: &mut GuiState, delta: isize) {
-    let count = st.snap.result.visible_count();
+    let count = st.snap.visible_count();
     if count == 0 {
         return;
     }
@@ -5158,9 +5283,9 @@ fn export_results_dialog(st: &GuiState) {
             _ => String::from("csv"),
         });
 
-    let rows_count = st.snap.result.visible_count();
+    let rows_count = st.snap.visible_count();
     let eids: Vec<u32> = (0..rows_count)
-        .filter_map(|idx| st.snap.result.entry_id_at(idx))
+        .filter_map(|idx| st.snap.entry_id_at(idx))
         .collect();
     let ov_snap = Arc::clone(&st.snap.overlay_snap);
     let eng_arc = Arc::clone(&st.engine);
@@ -5566,6 +5691,9 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         CMD_VIEW_SORT_MOD => set_sort_column(st, SortKey::Modified),
         CMD_VIEW_SORT_INVERT => {
             st.ascending = !st.ascending;
+            st.cfg.last_sort = st.sort;
+            st.cfg.last_sort_ascending = st.ascending;
+            st.save_config();
             let col_idx = match st.sort {
                 SortKey::Name => 0,
                 SortKey::Path => 4,
@@ -5577,6 +5705,12 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
         }
         CMD_VIEW_SORT_FOLDERS_FIRST => {
             st.cfg.folders_first = !st.cfg.folders_first;
+            st.save_config();
+            sync_menu_checks(st);
+            trigger_query(st);
+        }
+        CMD_VIEW_SORT_BOOST_HIST => {
+            st.cfg.sort_boost_run_history = !st.cfg.sort_boost_run_history;
             st.save_config();
             sync_menu_checks(st);
             trigger_query(st);
@@ -7297,8 +7431,16 @@ unsafe fn capture_window_geometry(st: &mut GuiState, save_now: bool) {
     if st.smoke_test || st.hwnd_main.is_null() || IsIconic(st.hwnd_main) != 0 {
         return;
     }
+    let mut changed = false;
+    if st.cfg.last_sort != st.sort || st.cfg.last_sort_ascending != st.ascending {
+        st.cfg.last_sort = st.sort;
+        st.cfg.last_sort_ascending = st.ascending;
+        changed = true;
+    }
     let zoomed = IsZoomed(st.hwnd_main) != 0;
-    let mut changed = st.cfg.window_maximized != zoomed;
+    if st.cfg.window_maximized != zoomed {
+        changed = true;
+    }
     st.cfg.window_maximized = zoomed;
 
     if !zoomed {
@@ -8311,6 +8453,8 @@ unsafe extern "system" fn wnd_proc(
                     let mode_changed = old_cfg.storage_mode != new_cfg.storage_mode;
                     let query_changed = old_cfg.folders_first != new_cfg.folders_first
                         || old_cfg.future_mtime_sort != new_cfg.future_mtime_sort
+                        || old_cfg.sort_boost_run_history != new_cfg.sort_boost_run_history
+                        || old_cfg.enable_run_history != new_cfg.enable_run_history
                         || old_cfg.hide_results_when_empty != new_cfg.hide_results_when_empty
                         || old_cfg.match_whole_filename_wildcards != new_cfg.match_whole_filename_wildcards
                         || old_cfg.allow_literal_operators != new_cfg.allow_literal_operators
@@ -8329,6 +8473,8 @@ unsafe extern "system" fn wnd_proc(
                     let efu_changed = old_cfg.file_lists != new_cfg.file_lists;
 
                     st.cfg = new_cfg;
+                    st.cfg.last_sort = st.sort;
+                    st.cfg.last_sort_ascending = st.ascending;
                     st.mode = st.cfg.storage_mode;
                     if pinyin_changed {
                         st.pinyin = st.cfg.pinyin_search;
@@ -8841,7 +8987,7 @@ unsafe extern "system" fn wnd_proc(
                             SendMessageW(
                                 st.hwnd_list,
                                 LVM_SETITEMCOUNT,
-                                st.snap.result.visible_count(),
+                                st.snap.visible_count(),
                                 (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM,
                             );
                             InvalidateRect(st.hwnd_list, null(), 0);
@@ -9431,8 +9577,13 @@ unsafe extern "system" fn wnd_proc(
                         update_status_bar(st);
                         return 0;
                     }
-                    st.snap.result = p.result;
+                    let cap = if stage == STAGE_RESET && p.is_refining {
+                        FAST_PREVIEW_CAP
+                    } else {
+                        VIRTUAL_ID_CAP
+                    };
                     st.snap.overlay_snap = p.overlay_snap;
+                    st.snap.set_result(p.result, &p.boosted_eids, cap);
                     st.snap.mode_label = p.mode_label;
                     st.snap.total_items = p.total_items;
                     st.snap.first_paint_ms = p.first_paint_ms;
@@ -9441,11 +9592,11 @@ unsafe extern "system" fn wnd_proc(
                     st.snap.last_ov_added = p.live_added;
                     st.snap.last_ov_deleted = p.live_deleted;
                     if stage != STAGE_LIVE_UPDATE {
+                        st.best_run_hit = p.best_run_hit;
                         st.best_run_eid = p.best_run_eid;
                     }
-                    st.snap.clear_cache();
 
-                    let show_n = st.snap.result.visible_count();
+                    let show_n = st.snap.visible_count();
                     let is_refining = st.snap.is_refining;
 
                     if stage == STAGE_LIVE_UPDATE {
@@ -9457,7 +9608,7 @@ unsafe extern "system" fn wnd_proc(
                             if show_n == old_count && cur_top == st.preserved_top_index {
                                 let end = (cur_top + 64).min(show_n);
                                 let cur_eids: Vec<u32> = (cur_top..end)
-                                    .filter_map(|r| st.snap.result.entry_id_at(r))
+                                    .filter_map(|r| st.snap.entry_id_at(r))
                                     .collect();
                                 cur_eids == st.preserved_visible_eids
                             } else {
@@ -9824,9 +9975,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut explicit_index: Option<PathBuf> = None;
     let mut mode = cfg.storage_mode;
-    let mut sort = SortKey::Name;
+    let mut sort = cfg.last_sort;
     let mut cli_sort_set = false;
-    let mut ascending = true;
+    let mut cli_desc_set = false;
+    let mut ascending = cfg.last_sort_ascending;
     let mut initial_query = String::new();
     let mut smoke_test = false;
     let mut new_window = false;
@@ -9875,9 +10027,17 @@ fn main() {
                         "modified" | "dm" => SortKey::Modified,
                         _ => SortKey::Name,
                     };
+                    ascending = match sort {
+                        SortKey::Name | SortKey::Path => true,
+                        SortKey::Size => !cfg.sort_size_desc_first,
+                        SortKey::Modified => !cfg.sort_date_desc_first,
+                    };
                 }
             }
-            "--desc" => ascending = false,
+            "--desc" => {
+                cli_desc_set = true;
+                ascending = false;
+            }
             "--query" => {
                 i += 1;
                 if i < args.len() {
@@ -9904,6 +10064,13 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+    if cli_desc_set {
+        ascending = false;
+    }
+    if smoke_test && !cli_sort_set {
+        sort = SortKey::Name;
+        ascending = !cli_desc_set;
     }
 
     if let Some(opt_csv) = import_history {
@@ -10094,6 +10261,9 @@ fn main() {
         InitCommonControlsEx(&icc);
     }
 
+    let run_history = Arc::new(Mutex::new(RunHistory::load_default()));
+    let hist_bg = Arc::clone(&run_history);
+
     let (req_tx, req_rx) = mpsc::channel::<QueryReq>();
     let req_gen = Arc::new(AtomicU64::new(0));
     let req_gen_bg = Arc::clone(&req_gen);
@@ -10111,37 +10281,67 @@ fn main() {
         }
     }
 
-    let resolve_best_run_eid =
-        |eng: &HybridEngine, ov: &DeltaSnapshot, candidates: &[String]| -> Option<u32> {
-            if candidates.is_empty() {
-                return None;
-            }
-            let norms: Vec<String> = candidates
-                .iter()
-                .map(|c| lighthing_core::overlay::normalize_win_path(c))
-                .collect();
-            if ov.has_live_added() {
-                for norm in &norms {
-                    if let Some(idx) = (0..ov.added_len()).rev().find(|&idx| {
-                        ov.added_get(idx).is_some_and(|e| {
-                            !e.deleted && e.full_path().eq_ignore_ascii_case(norm)
-                        })
-                    }) {
-                        return Some(DELTA_BIT | (idx as u32));
-                    }
-                }
-            }
-            let refs: Vec<&str> = norms.iter().map(String::as_str).collect();
-            let base_lists = eng.find_all_entry_ids_by_paths_batch(&refs);
-            for ids in base_lists {
-                for gid in ids {
+    let resolve_matching_run_history = move |eng: &HybridEngine,
+                                             ov: &DeltaSnapshot,
+                                             opts: &SearchOptions,
+                                             max_n: usize|
+     -> Vec<(RunRecord, u32)> {
+        if max_n == 0 {
+            return Vec::new();
+        }
+        let recs = hist_bg.lock().unwrap().sorted_entries("");
+        if recs.is_empty() {
+            return Vec::new();
+        }
+        let norms: Vec<String> = recs
+            .iter()
+            .map(|r| lighthing_core::overlay::normalize_win_path(&r.full_path))
+            .collect();
+        let refs: Vec<&str> = norms.iter().map(String::as_str).collect();
+        let base_lists = eng.find_all_entry_ids_by_paths_batch(&refs);
+        let has_live_added = ov.has_live_added();
+
+        let mut out: Vec<(RunRecord, u32)> = Vec::with_capacity(max_n.min(recs.len()));
+        let mut seen_eids: Vec<u32> = Vec::with_capacity(max_n);
+        for (idx, rec) in recs.iter().enumerate() {
+            let mut eid_opt: Option<u32> = None;
+            if let Some(ids) = base_lists.get(idx) {
+                for &gid in ids {
                     if !ov.is_deleted(gid as usize) {
-                        return Some(gid);
+                        eid_opt = Some(gid);
+                        break;
                     }
                 }
             }
-            None
-        };
+            if eid_opt.is_none() && has_live_added {
+                let norm = &norms[idx];
+                if let Some(ov_idx) = (0..ov.added_len()).rev().find(|&k| {
+                    ov.added_get(k)
+                        .is_some_and(|e| !e.deleted && e.full_path().eq_ignore_ascii_case(norm))
+                }) {
+                    eid_opt = Some(DELTA_BIT | (ov_idx as u32));
+                }
+            }
+            let Some(eid) = eid_opt else {
+                continue;
+            };
+            if seen_eids.contains(&eid) {
+                continue;
+            }
+            let matched = matches_path_query_lazy(opts, &rec.full_path, || {
+                let h = eng.materialize_entry(eid, Some(ov));
+                Some((h.is_dir, h.size, h.mtime_sec))
+            });
+            if matched {
+                seen_eids.push(eid);
+                out.push((rec.clone(), eid));
+                if out.len() >= max_n {
+                    break;
+                }
+            }
+        }
+        out
+    };
 
     let worker = thread::spawn(move || {
         unsafe {
@@ -10233,7 +10433,9 @@ fn main() {
                     is_refining: false,
                     live_added,
                     live_deleted,
+                    best_run_hit: None,
                     best_run_eid: None,
+                    boosted_eids: Vec::new(),
                 });
                 continue;
             }
@@ -10252,9 +10454,19 @@ fn main() {
                         ov_ref,
                         Some((&req_gen_bg, req.gen)),
                     );
-                    res.map(|r| (r, eng.mode().label(), eng.total_entries()))
+                    res.map(|r| {
+                        let boosted = if req.boost_history {
+                            resolve_matching_run_history(&eng, &ov_snap, &req.opts, 32)
+                                .into_iter()
+                                .map(|(_, id)| id)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (r, eng.mode().label(), eng.total_entries(), boosted)
+                    })
                 };
-                let Some((res, mode_label, total_items)) = search_res else {
+                let Some((res, mode_label, total_items, boosted)) = search_res else {
                     continue;
                 };
                 if req.gen != req_gen_bg.load(Ordering::Acquire) {
@@ -10271,7 +10483,9 @@ fn main() {
                     is_refining: false,
                     live_added,
                     live_deleted,
+                    best_run_hit: None,
                     best_run_eid: None,
+                    boosted_eids: boosted,
                 });
                 continue;
             }
@@ -10280,6 +10494,13 @@ fn main() {
             let has_delta1 = ov_snap1.has_live_added() || ov_snap1.deleted_count() > 0;
             let live_added1 = ov_snap1.live_added_count();
             let live_deleted1 = ov_snap1.deleted_count();
+            let hist_need = if req.boost_history {
+                32
+            } else if req.want_best_run {
+                1
+            } else {
+                0
+            };
             let stage1 = {
                 let eng = eng_bg.read().unwrap();
                 let ov_ref = if has_delta1 { Some(&*ov_snap1) } else { None };
@@ -10290,16 +10511,30 @@ fn main() {
                     Some((&req_gen_bg, req.gen)),
                 );
                 res.map(|r| {
-                    let best_eid = resolve_best_run_eid(&eng, &ov_snap1, &req.run_candidates);
-                    (r, eng.mode().label(), eng.total_entries(), best_eid)
+                    let matched = resolve_matching_run_history(&eng, &ov_snap1, &req.opts, hist_need);
+                    let best_pair = if req.want_best_run {
+                        matched.first().map(|(rec, id)| (rec.clone(), *id))
+                    } else {
+                        None
+                    };
+                    let boosted = if req.boost_history {
+                        matched.into_iter().map(|(_, id)| id).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (r, eng.mode().label(), eng.total_entries(), best_pair, boosted)
                 })
             };
-            let Some((res1, mode_label, total_items, best_run_eid1)) = stage1 else {
+            let Some((res1, mode_label, total_items, best_pair1, boosted1)) = stage1 else {
                 continue;
             };
             if req.gen != req_gen_bg.load(Ordering::Acquire) {
                 continue;
             }
+            let (best_hit1, best_eid1) = match best_pair1 {
+                Some((h, id)) => (Some(h), Some(id)),
+                None => (None, None),
+            };
             let first_ms = res1.elapsed_ms;
             let needs_stage2 = res1.total_hits > FAST_PREVIEW_CAP
                 && matches!(res1.backing, VirtualBacking::HitIds(_))
@@ -10316,7 +10551,9 @@ fn main() {
                 is_refining: needs_stage2,
                 live_added: live_added1,
                 live_deleted: live_deleted1,
-                best_run_eid: best_run_eid1,
+                best_run_hit: best_hit1.clone(),
+                best_run_eid: best_eid1,
+                boosted_eids: boosted1.clone(),
             });
 
             if needs_stage2 {
@@ -10350,7 +10587,9 @@ fn main() {
                     is_refining: false,
                     live_added: live_added1,
                     live_deleted: live_deleted1,
-                    best_run_eid: best_run_eid1,
+                    best_run_hit: best_hit1,
+                    best_run_eid: best_eid1,
+                    boosted_eids: boosted1,
                 });
             }
         }
@@ -10384,7 +10623,6 @@ fn main() {
     };
     enable_dark_menus(dark);
     let pal = ThemePalette::for_config(dark, &cfg);
-    let run_history = Arc::new(Mutex::new(RunHistory::load_default()));
 
     if !smoke_test {
         if !cli_sort_set && cfg.home_sort >= 0 {
@@ -10997,5 +11235,108 @@ mod tests {
             right_open.preview_rect,
             Some((main_w_goal + strip, 0, preview_w_px, content_h))
         );
+    }
+
+    #[test]
+    fn pinned_history_snapshot_all_by_id_and_hit_ids_bijection() {
+        let dir = std::env::temp_dir().join(format!(
+            "lighthing_snap_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let idx_p = dir.join("test.lthg");
+        let items = vec![
+            lighthing_core::RawInputEntry {
+                full_path: r"C:\a.txt".into(),
+                is_dir: false,
+                size: Some(10),
+                mtime_sec: 100,
+            },
+            lighthing_core::RawInputEntry {
+                full_path: r"C:\b.txt".into(),
+                is_dir: false,
+                size: Some(20),
+                mtime_sec: 200,
+            },
+            lighthing_core::RawInputEntry {
+                full_path: r"C:\c.txt".into(),
+                is_dir: false,
+                size: Some(30),
+                mtime_sec: 300,
+            },
+        ];
+        lighthing_core::IndexBuilder::build(items, &idx_p).unwrap();
+        let (eng, _) = HybridEngine::open_with_fallback(&idx_p, StorageMode::SsdMmap).unwrap();
+        let ov = DeltaOverlay::new(eng.total_entries());
+        let shared_eng = Arc::new(RwLock::new(eng));
+        let shared_ov = Arc::new(SharedOverlay::new(ov));
+
+        // 1. AllById ascending (total = 6): pin eids [4, 1, DELTA|0]
+        let mut snap = VirtualSnapshot::new(Arc::clone(&shared_eng), shared_ov.snapshot());
+        snap.set_result(
+            VirtualSearchResult {
+                backing: VirtualBacking::AllById { total: 6, ascending: true },
+                total_hits: 6,
+                elapsed_ms: 0.0,
+                blocks_scanned: 1,
+                blocks_total: 1,
+                ssd_bytes_read: 0,
+            },
+            &[4, 1, DELTA_BIT],
+            100,
+        );
+        // Expected order: [4, 1, DELTA|0, 0, 2, 3, 5] (7 items total)
+        assert_eq!(snap.visible_count(), 7);
+        let got: Vec<u32> = (0..7).map(|r| snap.entry_id_at(r).unwrap()).collect();
+        assert_eq!(got, vec![4, 1, DELTA_BIT, 0, 2, 3, 5]);
+        assert_eq!(snap.entry_id_at(7), None);
+        for (row, &eid) in got.iter().enumerate() {
+            assert_eq!(snap.row_of_eid(eid), Some(row));
+        }
+
+        // 2. AllById descending (total = 5): original order [4, 3, 2, 1, 0], pin [0, 3]
+        snap.set_result(
+            VirtualSearchResult {
+                backing: VirtualBacking::AllById { total: 5, ascending: false },
+                total_hits: 5,
+                elapsed_ms: 0.0,
+                blocks_scanned: 1,
+                blocks_total: 1,
+                ssd_bytes_read: 0,
+            },
+            &[0, 3],
+            100,
+        );
+        let got_desc: Vec<u32> = (0..5).map(|r| snap.entry_id_at(r).unwrap()).collect();
+        assert_eq!(got_desc, vec![0, 3, 4, 2, 1]);
+        for (row, &eid) in got_desc.iter().enumerate() {
+            assert_eq!(snap.row_of_eid(eid), Some(row));
+        }
+
+        // 3. HitIds dedup + prepend
+        snap.set_result(
+            VirtualSearchResult {
+                backing: VirtualBacking::HitIds(vec![10, 20, 30, 40]),
+                total_hits: 4,
+                elapsed_ms: 0.0,
+                blocks_scanned: 1,
+                blocks_total: 1,
+                ssd_bytes_read: 0,
+            },
+            &[30, 99, 10],
+            100,
+        );
+        let got_hits: Vec<u32> = (0..snap.visible_count())
+            .map(|r| snap.entry_id_at(r).unwrap())
+            .collect();
+        assert_eq!(got_hits, vec![30, 99, 10, 20, 40]);
+
+        drop(snap);
+        drop(shared_eng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lighthing_core::{ExcludeConfig, FutureMtimeMode, StorageMode, WholeMatchMode};
+use lighthing_core::{ExcludeConfig, FutureMtimeMode, SortKey, StorageMode, WholeMatchMode};
 use lighthing_ntfs::SyncThrottlePolicy;
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +213,8 @@ pub struct AppConfig {
     pub regex: bool,
     pub filter_index: usize,
     pub last_active_filter: usize,
+    pub last_sort: SortKey,
+    pub last_sort_ascending: bool,
     pub folders_first: bool,
     pub future_mtime_sort: FutureMtimeMode,
     pub ime_default_off: bool,
@@ -274,6 +276,7 @@ pub struct AppConfig {
     pub home_filter: i32,
     pub home_sort: i32,
     pub home_search: String,
+    pub sort_boost_run_history: bool,
     // Stage 2: Search
     pub search_as_you_type: bool,
     pub search_delay_ms: u32,
@@ -704,6 +707,8 @@ impl Default for AppConfig {
             regex: false,
             filter_index: 0,
             last_active_filter: 1,
+            last_sort: SortKey::Name,
+            last_sort_ascending: true,
             folders_first: false,
             future_mtime_sort: FutureMtimeMode::PushToEnd,
             ime_default_off: true,
@@ -761,6 +766,7 @@ impl Default for AppConfig {
             home_filter: -1,
             home_sort: -1,
             home_search: String::new(),
+            sort_boost_run_history: true,
             search_as_you_type: true,
             search_delay_ms: 0,
             select_search_on_click: false,
@@ -978,6 +984,17 @@ impl AppConfig {
             "last_active_filter" => {
                 if let Ok(n) = val.parse::<usize>() {
                     self.last_active_filter = n.clamp(1, 9);
+                }
+            }
+            "last_sort" => match val.trim().to_ascii_lowercase().as_str() {
+                "path" => self.last_sort = SortKey::Path,
+                "size" => self.last_sort = SortKey::Size,
+                "modified" | "dm" | "date" => self.last_sort = SortKey::Modified,
+                _ => self.last_sort = SortKey::Name,
+            },
+            "last_sort_ascending" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.last_sort_ascending = b;
                 }
             }
             "folders_first" => {
@@ -1254,6 +1271,11 @@ impl AppConfig {
             }
             "home_search" => {
                 self.home_search = val.to_string();
+            }
+            "sort_boost_run_history" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.sort_boost_run_history = b;
+                }
             }
             "search_as_you_type" => {
                 if let Some(b) = parse_ini_bool(val) {
@@ -1617,6 +1639,14 @@ impl AppConfig {
         let h_flt = self.home_filter.clamp(-1, 9);
         let h_srt = self.home_sort.clamp(-1, 3);
         let h_q = &self.home_search;
+        let h_boost_hist = self.sort_boost_run_history;
+        let last_sort_str = match self.last_sort {
+            SortKey::Name => "name",
+            SortKey::Path => "path",
+            SortKey::Size => "size",
+            SortKey::Modified => "modified",
+        };
+        let last_sort_asc = self.last_sort_ascending;
         let s_as_type = self.search_as_you_type;
         let s_delay = self.search_delay_ms.min(5000);
         let s_sel_click = self.select_search_on_click;
@@ -1694,6 +1724,8 @@ match_path = {}
 regex = {}
 filter_index = {}
 last_active_filter = {}
+last_sort = {last_sort_str}
+last_sort_ascending = {last_sort_asc}
 folders_first = {}
 ; push-to-end | exclude | normal
 future_mtime_sort = {future_mtime}
@@ -1812,6 +1844,7 @@ home_pinyin = {h_py}
 home_filter = {h_flt}
 home_sort = {h_srt}
 home_search = {h_q}
+sort_boost_run_history = {h_boost_hist}
 
 [Search]
 search_as_you_type = {s_as_type}
@@ -2641,7 +2674,10 @@ mod tests {
             regex: true,
             filter_index: 4,
             last_active_filter: 4,
+            last_sort: SortKey::Modified,
+            last_sort_ascending: false,
             folders_first: true,
+            sort_boost_run_history: false,
             enter_scroll_align: EnterScrollAlign::Bottom,
             future_mtime_sort: FutureMtimeMode::Exclude,
             storage_mode: StorageMode::InMemory,

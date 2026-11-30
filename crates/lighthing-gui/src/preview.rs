@@ -76,7 +76,7 @@ use crate::config::AppConfig;
 use crate::i18n::I18n;
 use crate::image_view::{
     paint_image_footer_bar, paint_image_loupe, paint_image_minimap, paint_image_viewport,
-    ImageViewState, PixelSample,
+    ImageViewState, LoupeMode,
 };
 use crate::shell::{copy_bgra_image_to_clipboard, copy_text_to_clipboard};
 use crate::theme::{
@@ -2640,10 +2640,13 @@ unsafe fn paint_pane(st: &mut PaneState) {
             right: (w - scale(4, dpi)).max(scale(4, dpi) + 1),
             bottom: (h - scale(28, dpi)).max(hdr_h + scale(5, dpi)),
         };
-        let is_1to1 = if let PreviewContent::Image(im) = &st.content {
-            !st.img_view.fit_mode && (st.img_view.effective_zoom(im, &est_vp) - 1.0).abs() < 0.02
+        let (is_1to1, loupe_active) = if let PreviewContent::Image(im) = &st.content {
+            (
+                !st.img_view.fit_mode && (st.img_view.effective_zoom(im, &est_vp) - 1.0).abs() < 0.02,
+                st.img_view.is_loupe_active(im, &est_vp),
+            )
         } else {
-            false
+            (false, false)
         };
         let idle_bg = if st.dark { rgb(38, 40, 46) } else { rgb(230, 233, 238) };
         let blue_hot = if st.dark { rgb(46, 82, 132) } else { rgb(205, 224, 250) };
@@ -2653,7 +2656,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
 
         fill_pill(
             &st.btn_img_loupe_rect,
-            if st.hot_img_loupe { amber_hot } else if st.img_view.loupe_on { amber_act } else { idle_bg },
+            if st.hot_img_loupe { amber_hot } else if loupe_active { amber_act } else { idle_bg },
         );
         fill_pill(
             &st.btn_img_1to1_rect,
@@ -2717,16 +2720,19 @@ unsafe fn paint_pane(st: &mut PaneState) {
             right: (w - scale(4, dpi)).max(scale(4, dpi) + 1),
             bottom: (h - scale(28, dpi)).max(hdr_h + scale(5, dpi)),
         };
-        let is_1to1 = if let PreviewContent::Image(im) = &st.content {
-            !st.img_view.fit_mode && (st.img_view.effective_zoom(im, &est_vp) - 1.0).abs() < 0.02
+        let (is_1to1, loupe_active) = if let PreviewContent::Image(im) = &st.content {
+            (
+                !st.img_view.fit_mode && (st.img_view.effective_zoom(im, &est_vp) - 1.0).abs() < 0.02,
+                st.img_view.is_loupe_active(im, &est_vp),
+            )
         } else {
-            false
+            (false, false)
         };
         let active_blue = if st.dark { rgb(125, 211, 252) } else { rgb(29, 78, 216) };
         let active_amber = if st.dark { rgb(251, 191, 36) } else { rgb(180, 83, 9) };
 
         let img_btns: [(&RECT, &str, bool, u32); 4] = [
-            (&st.btn_img_loupe_rect, if st.is_zh { "取色" } else { "Loupe" }, st.img_view.loupe_on || st.hot_img_loupe, active_amber),
+            (&st.btn_img_loupe_rect, if st.is_zh { "取色" } else { "Loupe" }, loupe_active || st.hot_img_loupe, active_amber),
             (&st.btn_img_1to1_rect, "1:1", is_1to1 || st.hot_img_1to1, active_blue),
             (&st.btn_img_fit_rect, if st.is_zh { "适配" } else { "Fit" }, st.img_view.fit_mode || st.hot_img_fit, active_blue),
             (&st.btn_img_map_rect, if st.is_zh { "鸟瞰" } else { "Map" }, st.img_view.minimap_on || st.hot_img_map, active_blue),
@@ -2896,24 +2902,16 @@ unsafe fn paint_pane(st: &mut PaneState) {
             paint_image_viewport(hdc, &img_rc, im, &mut st.img_view, st.dark, dpi);
             paint_image_minimap(hdc, &img_rc, im, &mut st.img_view, st.dark, dpi);
 
-            let hovered_sample: Option<PixelSample> =
-                if !st.img_view.panning && !st.img_view.minimap_dragging {
-                    st.img_view
-                        .hover_pt
-                        .filter(|&pt| pt_in_rect(&img_rc, pt) && !pt_in_rect(&st.img_view.minimap_rc, pt))
-                        .and_then(|pt| st.img_view.sample_pixel_at_screen(pt, im, &img_rc))
-                } else {
-                    None
-                };
-
-            if st.img_view.loupe_on {
-                if let Some(ref smp) = hovered_sample {
+            let active_pair = st.img_view.active_sample(im, &img_rc);
+            if st.img_view.is_loupe_active(im, &img_rc) {
+                if let Some((ref smp, anchor_pt)) = active_pair {
                     paint_image_loupe(
                         hdc,
                         &img_rc,
                         im,
                         &st.img_view,
                         smp,
+                        anchor_pt,
                         st.dark,
                         dpi,
                         st.font_mono,
@@ -2936,7 +2934,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
                 &foot_rc,
                 im,
                 &st.img_view,
-                hovered_sample.as_ref(),
+                active_pair.as_ref().map(|(s, _)| s),
                 eff_zoom,
                 &size_str,
                 &mtime_str,
@@ -3633,16 +3631,16 @@ unsafe fn copy_current_image_to_clipboard(st: &mut PaneState) -> bool {
 
 unsafe fn show_image_context_menu(st: &mut PaneState, client_pt: POINT) {
     let canvas_rc = st.img_view.canvas_rc;
-    let sample = if let PreviewContent::Image(im) = &st.content {
-        if pt_in_rect(&canvas_rc, client_pt) && !pt_in_rect(&st.img_view.minimap_rc, client_pt) {
+    let (sample, has_alpha, loupe_active) = if let PreviewContent::Image(im) = &st.content {
+        let smp = if pt_in_rect(&canvas_rc, client_pt) && !pt_in_rect(&st.img_view.minimap_rc, client_pt) {
             st.img_view.sample_pixel_at_screen(client_pt, im, &canvas_rc)
         } else {
-            None
-        }
+            st.img_view.active_sample(im, &canvas_rc).map(|(s, _)| s)
+        };
+        (smp, im.has_alpha, st.img_view.is_loupe_active(im, &canvas_rc))
     } else {
         return;
     };
-    let has_alpha = matches!(&st.content, PreviewContent::Image(im) if im.has_alpha);
 
     let hmenu = CreatePopupMenu();
     if hmenu.is_null() {
@@ -3680,7 +3678,7 @@ unsafe fn show_image_context_menu(st: &mut PaneState, client_pt: POINT) {
     let lbl_map = if st.is_zh { "右下角鸟瞰窗口\tM" } else { "Bird's-Eye Minimap\tM" };
     AppendMenuW(
         hmenu,
-        MF_STRING | if st.img_view.loupe_on { MF_CHECKED } else { 0 },
+        MF_STRING | if loupe_active { MF_CHECKED } else { 0 },
         IDM_IMG_LOUPE,
         wide(lbl_loupe).as_ptr(),
     );
@@ -3736,8 +3734,10 @@ unsafe fn show_image_context_menu(st: &mut PaneState, client_pt: POINT) {
             let _ = copy_current_image_to_clipboard(st);
         }
         IDM_IMG_LOUPE => {
-            st.img_view.loupe_on = !st.img_view.loupe_on;
-            InvalidateRect(st.hwnd, null(), 0);
+            if let PreviewContent::Image(im) = &st.content {
+                st.img_view.toggle_loupe(im, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+            }
         }
         IDM_IMG_MINIMAP => {
             st.img_view.minimap_on = !st.img_view.minimap_on;
@@ -3767,14 +3767,12 @@ unsafe fn handle_image_key_inner(st: &mut PaneState, vk: u16, ctrl: bool, shift:
     if ctrl && !shift && vk == b'C' as u16 {
         return copy_current_image_to_clipboard(st);
     }
+    let canvas_rc = st.img_view.canvas_rc;
     if ctrl && shift && vk == b'C' as u16 {
-        let canvas_rc = st.img_view.canvas_rc;
         let summary = if let PreviewContent::Image(im) = &st.content {
             st.img_view
-                .hover_pt
-                .filter(|&pt| pt_in_rect(&canvas_rc, pt))
-                .and_then(|pt| st.img_view.sample_pixel_at_screen(pt, im, &canvas_rc))
-                .map(|s| s.clipboard_summary(im.has_alpha))
+                .active_sample(im, &canvas_rc)
+                .map(|(s, _)| s.clipboard_summary(im.has_alpha))
         } else {
             None
         };
@@ -3786,10 +3784,36 @@ unsafe fn handle_image_key_inner(st: &mut PaneState, vk: u16, ctrl: bool, shift:
         }
         return false;
     }
+
+    // Handle pixel stepping (↑↓←→ = 1px, Shift+↑↓←→ = 5px, Ctrl+↑↓←→ = 10px) BEFORE `if ctrl`!
+    if matches!(vk, 0x25..=0x28) {
+        let (dx, dy) = match vk {
+            0x25 => (-1, 0),
+            0x27 => (1, 0),
+            0x26 => (0, -1),
+            0x28 => (0, 1),
+            _ => (0, 0),
+        };
+        let step = if ctrl { 10 } else if shift { 5 } else { 1 };
+        if let PreviewContent::Image(im) = &st.content {
+            if st.img_view.loupe_mode != LoupeMode::ForceOff {
+                if st.img_view.step_inspected_pixel(dx, dy, step, im, &canvas_rc) {
+                    InvalidateRect(st.hwnd, null(), 0);
+                    return true;
+                }
+            } else if st.img_view.is_pannable(im, &canvas_rc) {
+                let pan_step = (step as f64) * st.img_view.effective_zoom(im, &canvas_rc).max(4.0);
+                st.img_view.pan_by_screen_delta((dx as f64) * pan_step, (dy as f64) * pan_step, im, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+        }
+        return false;
+    }
+
     if ctrl {
         return false;
     }
-    let canvas_rc = st.img_view.canvas_rc;
     let default_anchor = POINT {
         x: (canvas_rc.left + canvas_rc.right) / 2,
         y: (canvas_rc.top + canvas_rc.bottom) / 2,
@@ -3822,7 +3846,7 @@ unsafe fn handle_image_key_inner(st: &mut PaneState, vk: u16, ctrl: bool, shift:
             true
         }
         0x4C => {
-            st.img_view.loupe_on = !st.img_view.loupe_on;
+            st.img_view.toggle_loupe(im, &canvas_rc);
             InvalidateRect(st.hwnd, null(), 0);
             true
         }
@@ -3831,33 +3855,17 @@ unsafe fn handle_image_key_inner(st: &mut PaneState, vk: u16, ctrl: bool, shift:
             InvalidateRect(st.hwnd, null(), 0);
             true
         }
-        0x25 if st.img_view.is_pannable(im, &canvas_rc) => {
-            st.img_view.pan_by_screen_delta(-48.0, 0.0, im, &canvas_rc);
-            InvalidateRect(st.hwnd, null(), 0);
-            true
-        }
-        0x27 if st.img_view.is_pannable(im, &canvas_rc) => {
-            st.img_view.pan_by_screen_delta(48.0, 0.0, im, &canvas_rc);
-            InvalidateRect(st.hwnd, null(), 0);
-            true
-        }
-        0x26 if st.img_view.is_pannable(im, &canvas_rc) => {
-            st.img_view.pan_by_screen_delta(0.0, -48.0, im, &canvas_rc);
-            InvalidateRect(st.hwnd, null(), 0);
-            true
-        }
-        0x28 if st.img_view.is_pannable(im, &canvas_rc) => {
-            st.img_view.pan_by_screen_delta(0.0, 48.0, im, &canvas_rc);
-            InvalidateRect(st.hwnd, null(), 0);
-            true
-        }
         0x1B => {
-            if st.img_view.loupe_on {
-                st.img_view.loupe_on = false;
+            if st.img_view.is_loupe_active(im, &canvas_rc) {
+                st.img_view.loupe_mode = LoupeMode::ForceOff;
+                st.img_view.inspected_px = None;
                 InvalidateRect(st.hwnd, null(), 0);
                 true
             } else if !st.img_view.fit_mode {
                 st.img_view.set_fit(im);
+                if st.img_view.loupe_mode == LoupeMode::ForceOff {
+                    st.img_view.loupe_mode = LoupeMode::Auto;
+                }
                 InvalidateRect(st.hwnd, null(), 0);
                 true
             } else {
@@ -3979,6 +3987,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             let new_img_hover = if matches!(st.content, PreviewContent::Image(_))
                 && pt_in_rect(&canvas_rc, pt)
             {
+                st.img_view.inspected_px = None;
                 Some(pt)
             } else {
                 None
@@ -4005,15 +4014,20 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 let owned_tip: String;
                 let (tip_key, tip_rc, tip_txt): (usize, RECT, &str) = if hil {
+                    let loupe_on_now = if let PreviewContent::Image(im) = &st.content {
+                        st.img_view.is_loupe_active(im, &canvas_rc)
+                    } else {
+                        false
+                    };
                     (
                         10_010usize,
                         st.btn_img_loupe_rect,
-                        if st.img_view.loupe_on {
-                            if st.is_zh { "像素放大镜：开启 (L / 中键切换，查看 X/Y 与 RGB/HEX)" } else { "Pixel Loupe: ON (L / Middle-click — inspect X/Y & RGB/HEX)" }
+                        if loupe_on_now {
+                            if st.is_zh { "像素放大镜：开启（放大自动跟随鼠标，↑↓←→ 1px / Ctrl±10px，L 或中键切换）" } else { "Pixel Loupe: ON (auto on zoom; Arrows ±1px / Ctrl±10px; L / Middle-click to toggle)" }
                         } else if st.is_zh {
-                            "像素放大镜：关闭 (按 L 或鼠标中键开启)"
+                            "像素放大镜：关闭（放大自动开启，或按 L / 鼠标中键立即显示）"
                         } else {
-                            "Pixel Loupe: OFF (Press L or Middle-click)"
+                            "Pixel Loupe: OFF (auto on zoom, or press L / Middle-click)"
                         },
                     )
                 } else if hi1 {
@@ -4173,7 +4187,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 if pt_in_rect(&st.img_view.minimap_rc, pt) {
                     SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 } else if pt_in_rect(&canvas_rc, pt) {
-                    let cur_id = if st.img_view.loupe_on {
+                    let cur_id = if st.img_view.is_loupe_active(im, &canvas_rc) {
                         IDC_CROSS_ID as *const u16
                     } else if st.img_view.is_pannable(im, &canvas_rc) {
                         IDC_SIZEALL_ID as *const u16
@@ -4312,6 +4326,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             let minimap_rc = st.img_view.minimap_rc;
             if let PreviewContent::Image(im) = &st.content {
                 if pt_in_rect(&minimap_rc, pt) {
+                    st.img_view.inspected_px = None;
                     st.img_view.minimap_dragging = true;
                     st.img_view.pan_to_minimap_pt(pt, im, &canvas_rc);
                     SetCapture(hwnd);
@@ -4320,6 +4335,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                     return 0;
                 }
                 if pt_in_rect(&canvas_rc, pt) && st.img_view.is_pannable(im, &canvas_rc) {
+                    st.img_view.inspected_px = None;
                     st.img_view.begin_pan(pt, im, &canvas_rc);
                     SetCapture(hwnd);
                     SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL_ID as *const u16));
@@ -4468,8 +4484,11 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                     start_preview_load(st, &p, (is_dir, sz, mt), shell_on, max_kb, true);
                 }
             } else if pt_in_rect(&st.btn_img_loupe_rect, pt) {
-                st.img_view.loupe_on = !st.img_view.loupe_on;
-                InvalidateRect(hwnd, null(), 0);
+                let canvas_rc = st.img_view.canvas_rc;
+                if let PreviewContent::Image(im) = &st.content {
+                    st.img_view.toggle_loupe(im, &canvas_rc);
+                    InvalidateRect(hwnd, null(), 0);
+                }
             } else if pt_in_rect(&st.btn_img_1to1_rect, pt) {
                 let canvas_rc = st.img_view.canvas_rc;
                 if let PreviewContent::Image(im) = &st.content {
@@ -4499,11 +4518,15 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
             };
-            if matches!(st.content, PreviewContent::Image(_)) && pt_in_rect(&st.img_view.canvas_rc, pt) {
-                st.img_view.loupe_on = !st.img_view.loupe_on;
-                st.img_view.hover_pt = Some(pt);
-                InvalidateRect(hwnd, null(), 0);
-                return 0;
+            let canvas_rc = st.img_view.canvas_rc;
+            if let PreviewContent::Image(im) = &st.content {
+                if pt_in_rect(&canvas_rc, pt) {
+                    st.img_view.inspected_px = None;
+                    st.img_view.toggle_loupe(im, &canvas_rc);
+                    st.img_view.hover_pt = Some(pt);
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -4575,6 +4598,7 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                         y: (canvas_rc.top + canvas_rc.bottom) / 2,
                     }
                 };
+                st.img_view.inspected_px = None;
                 st.img_view.zoom_at_point(anchor, delta, im, &canvas_rc);
                 st.img_view.hover_pt = if pt_in_rect(&canvas_rc, pt) { Some(pt) } else { None };
                 InvalidateRect(hwnd, null(), 0);

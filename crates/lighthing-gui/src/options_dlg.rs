@@ -193,6 +193,7 @@ const ID_HOME_PINYIN: usize = 1145;
 const ID_HOME_FILTER: usize = 1146;
 const ID_HOME_SORT: usize = 1147;
 const ID_HOME_SEARCH: usize = 1148;
+const ID_HOME_BOOST_HIST: usize = 1149;
 
 // Page 3: Search
 const ID_SRC_AS_TYPE: usize = 1161;
@@ -463,6 +464,7 @@ struct OptionsState {
     hwnd_home_filter: HWND,
     hwnd_home_sort: HWND,
     hwnd_home_search: HWND,
+    hwnd_home_boost_hist: HWND,
 
     // Page 3: Search
     hwnd_src_as_type: HWND,
@@ -1198,6 +1200,7 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             let hs_idx = if st.cfg.home_sort < 0 { 0 } else { (st.cfg.home_sort as usize + 1).min(4) };
             SendMessageW(st.hwnd_home_sort, CB_SETCURSEL, hs_idx, 0);
             SetWindowTextW(st.hwnd_home_search, wide(&st.cfg.home_search).as_ptr());
+            set_chk(st.hwnd_home_boost_hist, st.cfg.sort_boost_run_history);
         }
         3 => {
             set_chk(st.hwnd_src_as_type, st.cfg.search_as_you_type);
@@ -1423,6 +1426,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         let hs_sel = SendMessageW(st.hwnd_home_sort, CB_GETCURSEL, 0, 0);
         st.cfg.home_sort = if hs_sel <= 0 { -1 } else { (hs_sel as i32 - 1).clamp(0, 3) };
         st.cfg.home_search = edit_text(st.hwnd_home_search);
+        st.cfg.sort_boost_run_history = get_chk(st.hwnd_home_boost_hist);
     }
 
     if st.page_created[3] {
@@ -2150,6 +2154,19 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
 
             make_lbl(px, hmy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Default search:", "默认初始搜索词："), &mut ctrls);
             st.hwnd_home_search = make_edit(ID_HOME_SEARCH, ctrl_x, hmy, ctrl_w, scale(23, dpi), 0, &mut ctrls);
+            hmy += row_h + scale(4, dpi);
+            st.hwnd_home_boost_hist = make_chk(
+                ID_HOME_BOOST_HIST,
+                px,
+                hmy,
+                pw,
+                tr(
+                    is_zh,
+                    "Prioritize Run History in default sort (by run count / recency)",
+                    "默认排序优先置顶历史记录（按运行次数 / 最近打开）",
+                ),
+                &mut ctrls,
+            );
         }
         3 => {
             let mut sy = top_y;
@@ -3887,6 +3904,7 @@ pub fn open_options_window(
         hwnd_home_filter: null_mut(),
         hwnd_home_sort: null_mut(),
         hwnd_home_search: null_mut(),
+        hwnd_home_boost_hist: null_mut(),
         hwnd_src_as_type: null_mut(),
         hwnd_src_delay: null_mut(),
         hwnd_src_sel_click: null_mut(),

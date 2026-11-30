@@ -1,13 +1,14 @@
+use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, IntersectClipRect, LineTo,
-    MoveToEx, RestoreDC, SaveDC, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, FillRect, IntersectClipRect, LineTo, MoveToEx, RestoreDC, SaveDC,
+    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 
 use crate::preview::DecodedImage;
@@ -67,6 +68,14 @@ impl PixelSample {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoupeMode {
+    #[default]
+    Auto,
+    ForceOn,
+    ForceOff,
+}
+
 pub struct ImageViewState {
     pub fit_mode: bool,
     pub zoom: f64,
@@ -78,7 +87,8 @@ pub struct ImageViewState {
     pub pan_start_cx: f64,
     pub pan_start_cy: f64,
     pub minimap_dragging: bool,
-    pub loupe_on: bool,
+    pub loupe_mode: LoupeMode,
+    pub inspected_px: Option<(i32, i32)>,
     pub minimap_on: bool,
     pub hover_pt: Option<POINT>,
     pub canvas_rc: RECT,
@@ -104,7 +114,8 @@ impl Default for ImageViewState {
             pan_start_cx: 0.0,
             pan_start_cy: 0.0,
             minimap_dragging: false,
-            loupe_on: false,
+            loupe_mode: LoupeMode::Auto,
+            inspected_px: None,
             minimap_on: true,
             hover_pt: None,
             canvas_rc: zero,
@@ -128,11 +139,35 @@ impl ImageViewState {
         self.center_init = false;
         self.panning = false;
         self.minimap_dragging = false;
+        self.inspected_px = None;
+        if self.loupe_mode == LoupeMode::ForceOff {
+            self.loupe_mode = LoupeMode::Auto;
+        }
         self.hover_pt = None;
         self.minimap_rc = zero;
         self.minimap_img_rc = zero;
         self.copied_flash_text = None;
         self.copied_flash_until = None;
+    }
+
+    pub fn is_loupe_active(&self, img: &DecodedImage, vp_rc: &RECT) -> bool {
+        match self.loupe_mode {
+            LoupeMode::ForceOn => true,
+            LoupeMode::ForceOff => false,
+            LoupeMode::Auto => {
+                !self.fit_mode
+                    && self.effective_zoom(img, vp_rc) > Self::fit_zoom(img.width, img.height, vp_rc) * 1.05
+            }
+        }
+    }
+
+    pub fn toggle_loupe(&mut self, img: &DecodedImage, vp_rc: &RECT) {
+        if self.is_loupe_active(img, vp_rc) {
+            self.loupe_mode = LoupeMode::ForceOff;
+            self.inspected_px = None;
+        } else {
+            self.loupe_mode = LoupeMode::ForceOn;
+        }
     }
 
     pub fn clear_buffers(&mut self) {
@@ -368,21 +403,15 @@ impl ImageViewState {
         self.clamp_pan(img, vp_rc);
     }
 
-    pub fn sample_pixel_at_screen(
-        &self,
-        pt: POINT,
-        img: &DecodedImage,
-        vp_rc: &RECT,
-    ) -> Option<PixelSample> {
-        if img.width <= 0 || img.height <= 0 || img.bgra.len() < (img.width as usize) * (img.height as usize) * 4 {
+    pub fn sample_pixel_at_buf(&self, bx: i32, by: i32, img: &DecodedImage) -> Option<PixelSample> {
+        if img.width <= 0
+            || img.height <= 0
+            || img.bgra.len() < (img.width as usize) * (img.height as usize) * 4
+        {
             return None;
         }
-        let (ix, iy) = self.screen_to_image(pt, img, vp_rc);
-        if ix < 0.0 || iy < 0.0 || ix >= img.width as f64 || iy >= img.height as f64 {
-            return None;
-        }
-        let bx = (ix.floor() as i32).clamp(0, img.width - 1);
-        let by = (iy.floor() as i32).clamp(0, img.height - 1);
+        let bx = bx.clamp(0, img.width - 1);
+        let by = by.clamp(0, img.height - 1);
         let idx = ((by as usize) * (img.width as usize) + (bx as usize)) * 4;
         let b = img.bgra[idx];
         let g = img.bgra[idx + 1];
@@ -411,6 +440,129 @@ impl ImageViewState {
             luma,
             approx_coord,
         })
+    }
+
+    pub fn sample_pixel_at_screen(
+        &self,
+        pt: POINT,
+        img: &DecodedImage,
+        vp_rc: &RECT,
+    ) -> Option<PixelSample> {
+        if img.width <= 0
+            || img.height <= 0
+            || img.bgra.len() < (img.width as usize) * (img.height as usize) * 4
+        {
+            return None;
+        }
+        let (ix, iy) = self.screen_to_image(pt, img, vp_rc);
+        if ix < 0.0 || iy < 0.0 || ix >= img.width as f64 || iy >= img.height as f64 {
+            return None;
+        }
+        let bx = (ix.floor() as i32).clamp(0, img.width - 1);
+        let by = (iy.floor() as i32).clamp(0, img.height - 1);
+        self.sample_pixel_at_buf(bx, by, img)
+    }
+
+    pub fn active_sample(&self, img: &DecodedImage, vp_rc: &RECT) -> Option<(PixelSample, POINT)> {
+        if self.panning || self.minimap_dragging {
+            return None;
+        }
+        if let Some((bx, by)) = self.inspected_px {
+            let s = self.sample_pixel_at_buf(bx, by, img)?;
+            let (sx, sy) = self.image_to_screen(s.buf_x as f64 + 0.5, s.buf_y as f64 + 0.5, img, vp_rc);
+            return Some((
+                s,
+                POINT {
+                    x: sx.round() as i32,
+                    y: sy.round() as i32,
+                },
+            ));
+        }
+        let pt = self.hover_pt?;
+        let in_vp = pt.x >= vp_rc.left
+            && pt.x < vp_rc.right
+            && pt.y >= vp_rc.top
+            && pt.y < vp_rc.bottom;
+        let in_minimap = self.minimap_rc.right > self.minimap_rc.left
+            && pt.x >= self.minimap_rc.left
+            && pt.x < self.minimap_rc.right
+            && pt.y >= self.minimap_rc.top
+            && pt.y < self.minimap_rc.bottom;
+        if !in_vp || in_minimap {
+            return None;
+        }
+        self.sample_pixel_at_screen(pt, img, vp_rc).map(|s| (s, pt))
+    }
+
+    pub fn step_inspected_pixel(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        step: i32,
+        img: &DecodedImage,
+        vp_rc: &RECT,
+    ) -> bool {
+        if img.width <= 0 || img.height <= 0 || step <= 0 {
+            return false;
+        }
+        self.ensure_center(img, vp_rc);
+        let (bx, by) = if let Some((px, py)) = self.inspected_px {
+            (px, py)
+        } else if let Some(hp) = self.hover_pt {
+            if let Some(s) = self.sample_pixel_at_screen(hp, img, vp_rc) {
+                (s.buf_x, s.buf_y)
+            } else {
+                (
+                    (self.center_x.floor() as i32).clamp(0, img.width - 1),
+                    (self.center_y.floor() as i32).clamp(0, img.height - 1),
+                )
+            }
+        } else {
+            (
+                (self.center_x.floor() as i32).clamp(0, img.width - 1),
+                (self.center_y.floor() as i32).clamp(0, img.height - 1),
+            )
+        };
+
+        let nx = (bx + dx * step).clamp(0, img.width - 1);
+        let ny = (by + dy * step).clamp(0, img.height - 1);
+        self.inspected_px = Some((nx, ny));
+        if !self.is_loupe_active(img, vp_rc) {
+            self.loupe_mode = LoupeMode::ForceOn;
+        }
+
+        if self.is_pannable(img, vp_rc) {
+            let z = self.effective_zoom(img, vp_rc);
+            let (sx, sy) = self.image_to_screen(nx as f64 + 0.5, ny as f64 + 0.5, img, vp_rc);
+            let mx = ((vp_rc.right - vp_rc.left) / 5).clamp(16, 84) as f64;
+            let my = ((vp_rc.bottom - vp_rc.top) / 5).clamp(16, 84) as f64;
+            let min_sx = vp_rc.left as f64 + mx;
+            let max_sx = vp_rc.right as f64 - mx;
+            let min_sy = vp_rc.top as f64 + my;
+            let max_sy = vp_rc.bottom as f64 - my;
+            if min_sx < max_sx {
+                if sx < min_sx {
+                    self.center_x += (sx - min_sx) / z;
+                } else if sx > max_sx {
+                    self.center_x += (sx - max_sx) / z;
+                }
+            }
+            if min_sy < max_sy {
+                if sy < min_sy {
+                    self.center_y += (sy - min_sy) / z;
+                } else if sy > max_sy {
+                    self.center_y += (sy - max_sy) / z;
+                }
+            }
+            self.clamp_pan(img, vp_rc);
+        }
+
+        let (nsx, nsy) = self.image_to_screen(nx as f64 + 0.5, ny as f64 + 0.5, img, vp_rc);
+        self.hover_pt = Some(POINT {
+            x: nsx.round() as i32,
+            y: nsy.round() as i32,
+        });
+        true
     }
 }
 
@@ -648,31 +800,23 @@ pub unsafe fn paint_image_viewport(
         RestoreDC(hdc, saved);
     }
 
-    // Active pixel cell highlight on main canvas when loupe is enabled and pixels are visible
-    if view.loupe_on && !view.panning && !view.minimap_dragging && z >= 3.0 {
-        if let Some(hp) = view.hover_pt {
-            let in_minimap = hp.x >= view.minimap_rc.left
-                && hp.x < view.minimap_rc.right
-                && hp.y >= view.minimap_rc.top
-                && hp.y < view.minimap_rc.bottom;
-            if !in_minimap {
-                if let Some(s) = view.sample_pixel_at_screen(hp, img, vp_rc) {
-                    let (px0, py0) = view.image_to_screen(s.buf_x as f64, s.buf_y as f64, img, vp_rc);
-                    let (px1, py1) =
-                        view.image_to_screen((s.buf_x + 1) as f64, (s.buf_y + 1) as f64, img, vp_rc);
-                    let rx0 = px0.round() as i32;
-                    let ry0 = py0.round() as i32;
-                    let rx1 = (px1.round() as i32 - 1).max(rx0 + 1);
-                    let ry1 = (py1.round() as i32 - 1).max(ry0 + 1);
-                    let saved = SaveDC(hdc);
-                    IntersectClipRect(hdc, dst_x0, dst_y0, dst_x1, dst_y1);
-                    draw_rect_outline(hdc, rx0, ry0, rx1, ry1, rgb(56, 189, 248));
-                    if rx1 - rx0 >= 4 && ry1 - ry0 >= 4 {
-                        draw_rect_outline(hdc, rx0 + 1, ry0 + 1, rx1 - 1, ry1 - 1, rgb(255, 255, 255));
-                    }
-                    RestoreDC(hdc, saved);
-                }
+    // Active pixel cell highlight on main canvas when loupe is active and pixels are visible
+    if view.is_loupe_active(img, vp_rc) && z >= 3.0 {
+        if let Some((s, _)) = view.active_sample(img, vp_rc) {
+            let (px0, py0) = view.image_to_screen(s.buf_x as f64, s.buf_y as f64, img, vp_rc);
+            let (px1, py1) =
+                view.image_to_screen((s.buf_x + 1) as f64, (s.buf_y + 1) as f64, img, vp_rc);
+            let rx0 = px0.round() as i32;
+            let ry0 = py0.round() as i32;
+            let rx1 = (px1.round() as i32 - 1).max(rx0 + 1);
+            let ry1 = (py1.round() as i32 - 1).max(ry0 + 1);
+            let saved = SaveDC(hdc);
+            IntersectClipRect(hdc, dst_x0, dst_y0, dst_x1, dst_y1);
+            draw_rect_outline(hdc, rx0, ry0, rx1, ry1, rgb(56, 189, 248));
+            if rx1 - rx0 >= 4 && ry1 - ry0 >= 4 {
+                draw_rect_outline(hdc, rx0 + 1, ry0 + 1, rx1 - 1, ry1 - 1, rgb(255, 255, 255));
             }
+            RestoreDC(hdc, saved);
         }
     }
 
@@ -867,6 +1011,26 @@ pub unsafe fn paint_image_minimap(
     draw_rect_outline(hdc, vx_l, vy_t, vx_r, vy_b, rgb(125, 211, 252));
 }
 
+#[inline]
+fn blend_bgra(buf: &mut [u8], idx: usize, r: u8, g: u8, b: u8, alpha: f64) {
+    if alpha <= 0.001 {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    buf[idx] = ((buf[idx] as f64 * inv) + (b as f64 * a)).round().clamp(0.0, 255.0) as u8;
+    buf[idx + 1] = ((buf[idx + 1] as f64 * inv) + (g as f64 * a)).round().clamp(0.0, 255.0) as u8;
+    buf[idx + 2] = ((buf[idx + 2] as f64 * inv) + (r as f64 * a)).round().clamp(0.0, 255.0) as u8;
+    buf[idx + 3] = 255;
+}
+
+#[inline]
+fn sdf_round_rect(dx: f64, dy: f64, half_w: f64, half_h: f64, radius: f64) -> f64 {
+    let qx = dx.abs() - (half_w - radius);
+    let qy = dy.abs() - (half_h - radius);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn paint_image_loupe(
     hdc: HDC,
@@ -874,244 +1038,345 @@ pub unsafe fn paint_image_loupe(
     img: &DecodedImage,
     view: &ImageViewState,
     sample: &PixelSample,
+    anchor_pt: POINT,
     dark: bool,
     dpi: u32,
     font_mono: HFONT,
     font_micro: HFONT,
 ) {
-    let Some(cursor_pt) = view.hover_pt else {
-        return;
-    };
     if img.width <= 0 || img.height <= 0 {
         return;
     }
 
-    const GRID_N: i32 = 9;
-    let half = GRID_N / 2;
-    let cell = scale(13, dpi).max(9);
-    let grid_px = cell * GRID_N;
-    let axis_band = scale(13, dpi).max(11);
-    let pad = scale(8, dpi);
-    let info_h = scale(48, dpi);
-
-    let card_w = pad * 2 + axis_band + grid_px;
-    let card_h = pad * 2 + axis_band + grid_px + scale(6, dpi) + info_h;
     let vp_w = vp_rc.right - vp_rc.left;
     let vp_h = vp_rc.bottom - vp_rc.top;
-    if vp_w < card_w + 16 || vp_h < card_h + 16 {
+    let rad = scale(74, dpi).clamp(48, 120);
+    if vp_w < rad * 2 + 12 || vp_h < rad * 2 + 12 {
         return;
     }
 
-    let offset = scale(18, dpi);
-    let mut cx = cursor_pt.x + offset;
-    let mut cy = cursor_pt.y + offset;
-    if cx + card_w > vp_rc.right - 6 {
-        cx = cursor_pt.x - offset - card_w;
-    }
-    if cy + card_h > vp_rc.bottom - 6 {
-        cy = cursor_pt.y - offset - card_h;
-    }
-    // Avoid overlapping active bottom-right minimap
-    let mut card_rc = RECT {
-        left: cx.clamp(vp_rc.left + 6, vp_rc.right - card_w - 6),
-        top: cy.clamp(vp_rc.top + 6, vp_rc.bottom - card_h - 6),
-        right: 0,
-        bottom: 0,
-    };
-    card_rc.right = card_rc.left + card_w;
-    card_rc.bottom = card_rc.top + card_h;
+    let cell = (((rad * 2) / 10).max(11)) as f64;
+    let shadow_r = scale(12, dpi);
+    let shadow_dy = scale(5, dpi);
 
-    if view.minimap_rc.right > view.minimap_rc.left && rects_overlap(&card_rc, &view.minimap_rc) {
-        let alt_left = (view.minimap_rc.left - card_w - scale(8, dpi)).max(vp_rc.left + 6);
-        let alt_top = (view.minimap_rc.top - card_h - scale(8, dpi)).max(vp_rc.top + 6);
-        if cursor_pt.x > alt_left + card_w || alt_top <= vp_rc.top + 6 {
-            card_rc.left = alt_left;
-            card_rc.right = alt_left + card_w;
+    // Floating dark-glass pill docked cleanly beneath (or above) circular ring
+    let pill_w = scale(292, dpi).min(vp_w - 12).max(160);
+    let pill_h = scale(42, dpi).max(34);
+    let pill_gap = scale(10, dpi);
+    let pill_rad = scale(9, dpi) as f64;
+
+    let cx = anchor_pt.x;
+    let cy = anchor_pt.y;
+    let pill_x = (cx - pill_w / 2).clamp(vp_rc.left + 6, vp_rc.right - pill_w - 6);
+    let mut pill_y = cy + rad + pill_gap;
+    let mut pill_rc = RECT {
+        left: pill_x,
+        top: pill_y,
+        right: pill_x + pill_w,
+        bottom: pill_y + pill_h,
+    };
+    let overlaps_map =
+        view.minimap_rc.right > view.minimap_rc.left && rects_overlap(&pill_rc, &view.minimap_rc);
+    if pill_rc.bottom > vp_rc.bottom - 4 || overlaps_map {
+        let alt_y = cy - rad - pill_gap - pill_h;
+        if alt_y >= vp_rc.top + 4 {
+            pill_y = alt_y;
+            pill_rc.top = pill_y;
+            pill_rc.bottom = pill_y + pill_h;
         } else {
-            card_rc.top = alt_top;
-            card_rc.bottom = alt_top + card_h;
+            pill_y = pill_y.clamp(vp_rc.top + 4, vp_rc.bottom - pill_h - 4);
+            pill_rc.top = pill_y;
+            pill_rc.bottom = pill_y + pill_h;
         }
     }
 
-    // Floating HUD card background + shadow hairline
-    let bg_col = if dark { rgb(20, 22, 27) } else { rgb(28, 32, 38) };
-    let border_col = if dark { rgb(78, 86, 102) } else { rgb(92, 100, 118) };
-    let b_bg = CreateSolidBrush(bg_col);
-    FillRect(hdc, &card_rc, b_bg);
-    DeleteObject(b_bg as _);
-    draw_rect_outline(
-        hdc,
-        card_rc.left,
-        card_rc.top,
-        card_rc.right - 1,
-        card_rc.bottom - 1,
-        border_col,
-    );
-
-    let grid_x0 = card_rc.left + pad + axis_band;
-    let grid_y0 = card_rc.top + pad + axis_band;
-
-    // Top X axis header + Left Y axis header
-    SetBkMode(hdc, TRANSPARENT as i32);
-    let old_f = SelectObject(hdc, font_micro as _);
-    SetTextColor(hdc, rgb(125, 211, 252));
-    let mut rx_lbl = RECT {
-        left: grid_x0,
-        top: card_rc.top + pad / 2,
-        right: grid_x0 + grid_px,
-        bottom: grid_y0 - 2,
+    // Tight bounding box enclosing both circular optical lens and floating pill, clipped to viewport
+    let raw_left = (cx - rad - shadow_r).min(pill_rc.left - 8);
+    let raw_top = (cy - rad - shadow_r).min(pill_rc.top - 8);
+    let raw_right = (cx + rad + shadow_r + 1).max(pill_rc.right + 8);
+    let raw_bottom = (cy + rad + shadow_r + shadow_dy + 1).max(pill_rc.bottom + 10);
+    let bb = RECT {
+        left: raw_left.max(vp_rc.left),
+        top: raw_top.max(vp_rc.top),
+        right: raw_right.min(vp_rc.right),
+        bottom: raw_bottom.min(vp_rc.bottom),
     };
-    let wx = wide(&format!("X:{}", sample.x));
-    DrawTextW(
-        hdc,
-        wx.as_ptr(),
-        (wx.len() - 1) as i32,
-        &mut rx_lbl,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    let bw = bb.right - bb.left;
+    let bh = bb.bottom - bb.top;
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
 
-    let mut ry_lbl = RECT {
-        left: card_rc.left + 2,
-        top: grid_y0 + half * cell,
-        right: grid_x0 - 2,
-        bottom: grid_y0 + (half + 1) * cell,
+    let mem_dc = CreateCompatibleDC(hdc);
+    if mem_dc.is_null() {
+        return;
+    }
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: bw,
+        biHeight: -bh,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
     };
-    let wy = wide("Y");
-    DrawTextW(
-        hdc,
-        wy.as_ptr(),
-        (wy.len() - 1) as i32,
-        &mut ry_lbl,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-
-    // Axis guide ticks pointing to center column & center row
-    let tick_col = rgb(56, 189, 248);
-    let p_tick = CreatePen(PS_SOLID, 1, tick_col);
-    let old_pen = SelectObject(hdc, p_tick as _);
-    let mid_col_x = grid_x0 + half * cell + cell / 2;
-    let mid_row_y = grid_y0 + half * cell + cell / 2;
-    MoveToEx(hdc, mid_col_x, grid_y0 - 3, null_mut());
-    LineTo(hdc, mid_col_x, grid_y0);
-    MoveToEx(hdc, grid_x0 - 3, mid_row_y, null_mut());
-    LineTo(hdc, grid_x0, mid_row_y);
-    SelectObject(hdc, old_pen);
-    DeleteObject(p_tick as _);
-
-    // Paint 9x9 magnified pixel blocks
-    for dy in -half..=half {
-        for dx in -half..=half {
-            let px_x = sample.buf_x + dx;
-            let px_y = sample.buf_y + dy;
-            let cell_rc = RECT {
-                left: grid_x0 + (dx + half) * cell,
-                top: grid_y0 + (dy + half) * cell,
-                right: grid_x0 + (dx + half + 1) * cell,
-                bottom: grid_y0 + (dy + half + 1) * cell,
-            };
-            let fill_col = if px_x < 0 || px_y < 0 || px_x >= img.width || px_y >= img.height {
-                if ((dx + dy) & 1) == 0 {
-                    rgb(26, 28, 34)
-                } else {
-                    rgb(38, 40, 48)
-                }
-            } else {
-                let (b, g, r, a) = sample_bgra_clamped(img, px_x, px_y);
-                let (fb, fg, fr) = if !img.has_alpha || a == 255 {
-                    (b, g, r)
-                } else {
-                    let chk = if ((dx + dy) & 1) == 0 {
-                        (38, 40, 46)
-                    } else {
-                        (54, 56, 64)
-                    };
-                    composite_alpha(b, g, r, a, chk)
-                };
-                rgb(fr, fg, fb)
-            };
-            let br = CreateSolidBrush(fill_col);
-            FillRect(hdc, &cell_rc, br);
-            DeleteObject(br as _);
+    let mut bits_ptr: *mut c_void = null_mut();
+    let hbmp = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0);
+    if hbmp.is_null() || bits_ptr.is_null() {
+        if !hbmp.is_null() {
+            DeleteObject(hbmp as _);
         }
+        DeleteDC(mem_dc);
+        return;
     }
+    let old_bmp = SelectObject(mem_dc, hbmp as _);
+    BitBlt(mem_dc, 0, 0, bw, bh, hdc, bb.left, bb.top, SRCCOPY);
 
-    // 1px internal pixel grid lines
-    let grid_pen = CreatePen(PS_SOLID, 1, rgb(44, 48, 56));
-    let old_pen2 = SelectObject(hdc, grid_pen as _);
-    for i in 0..=GRID_N {
-        let x = grid_x0 + i * cell;
-        MoveToEx(hdc, x, grid_y0, null_mut());
-        LineTo(hdc, x, grid_y0 + grid_px);
-        let y = grid_y0 + i * cell;
-        MoveToEx(hdc, grid_x0, y, null_mut());
-        LineTo(hdc, grid_x0 + grid_px, y);
-    }
-    SelectObject(hdc, old_pen2);
-    DeleteObject(grid_pen as _);
+    let buf = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (bw as usize) * (bh as usize) * 4);
+    let cx_l = (cx - bb.left) as f64 + 0.5;
+    let cy_l = (cy - bb.top) as f64 + 0.5;
+    let rad_f = rad as f64;
+    let sh_r = shadow_r as f64;
+    let sh_dy = shadow_dy as f64;
 
-    // Center pixel double-contrast reticle
-    let cx0 = grid_x0 + half * cell;
-    let cy0 = grid_y0 + half * cell;
-    let cx1 = cx0 + cell - 1;
-    let cy1 = cy0 + cell - 1;
-    draw_rect_outline(hdc, cx0, cy0, cx1, cy1, rgb(56, 189, 248));
-    if cell >= 6 {
-        draw_rect_outline(hdc, cx0 + 1, cy0 + 1, cx1 - 1, cy1 - 1, rgb(255, 255, 255));
-    }
-
-    // Bottom readout block: Swatch + X/Y, RGB(A), #HEX + Luma Y
-    let info_top = grid_y0 + grid_px + scale(6, dpi);
-    let sw_sz = scale(14, dpi).max(10);
-    let sw_rc = RECT {
-        left: card_rc.left + pad,
-        top: info_top + scale(2, dpi),
-        right: card_rc.left + pad + sw_sz,
-        bottom: info_top + scale(2, dpi) + sw_sz,
-    };
-    let (sw_b, sw_g, sw_r) = composite_alpha(sample.b, sample.g, sample.r, sample.a, (24, 26, 30));
-    let b_sw = CreateSolidBrush(rgb(sw_r, sw_g, sw_b));
-    FillRect(hdc, &sw_rc, b_sw);
-    DeleteObject(b_sw as _);
-    draw_rect_outline(hdc, sw_rc.left, sw_rc.top, sw_rc.right, sw_rc.bottom, rgb(220, 224, 232));
-
-    SelectObject(hdc, font_mono as _);
-    SetTextColor(hdc, rgb(242, 244, 248));
-    let text_x = sw_rc.right + scale(6, dpi);
-    let row_h = (info_h / 3).max(13);
-
-    let line1 = if sample.approx_coord {
-        format!("~X:{:<4} ~Y:{}", sample.x, sample.y)
+    // Live accent color for outer ring (boost slightly if near-black so bezel always reads clearly)
+    let (ar, ag, ab) = if sample.luma < 56 {
+        (56u8, 189u8, 248u8)
     } else {
-        format!("X:{:<5} Y:{}", sample.x, sample.y)
+        (sample.r, sample.g, sample.b)
     };
-    let line2 = if img.has_alpha {
+
+    let pill_cx = (pill_rc.left - bb.left) as f64 + pill_w as f64 * 0.5;
+    let pill_cy = (pill_rc.top - bb.top) as f64 + pill_h as f64 * 0.5;
+    let pill_hw = pill_w as f64 * 0.5;
+    let pill_hh = pill_h as f64 * 0.5;
+
+    let sw_sz = scale(24, dpi).clamp(16, pill_h - 10);
+    let sw_left = pill_rc.left + scale(9, dpi) - bb.left;
+    let sw_top = pill_rc.top + (pill_h - sw_sz) / 2 - bb.top;
+    let sw_cx = sw_left as f64 + sw_sz as f64 * 0.5;
+    let sw_cy = sw_top as f64 + sw_sz as f64 * 0.5;
+    let sw_h = sw_sz as f64 * 0.5;
+    let (sw_b, sw_g, sw_r) = composite_alpha(sample.b, sample.g, sample.r, sample.a, (24, 26, 30));
+
+    let fill_rgb = if dark { (17u8, 20u8, 27u8) } else { (22u8, 26u8, 34u8) };
+    let border_rgb = if dark { (56u8, 66u8, 84u8) } else { (78u8, 88u8, 106u8) };
+    let tick_len = scale(7, dpi) as f64;
+
+    for ly in 0..bh {
+        let py_f = ly as f64 + 0.5;
+        let ry = py_f - cy_l;
+        let dy_sh = py_f - (cy_l + sh_dy);
+        let p_dy = py_f - pill_cy;
+        let p_dy_sh = py_f - (pill_cy + 3.0);
+
+        for lx in 0..bw {
+            let px_f = lx as f64 + 0.5;
+            let rx = px_f - cx_l;
+            let idx = ((ly as usize) * (bw as usize) + (lx as usize)) * 4;
+
+            // 1. Optical circular lens + bezel + drop shadow
+            let d_sh = rx.hypot(dy_sh);
+            let d = rx.hypot(ry);
+            if d_sh > rad_f - 2.0 && d_sh < rad_f + sh_r && d >= rad_f {
+                let t = 1.0 - ((d_sh - (rad_f - 2.0)) / (sh_r + 2.0)).clamp(0.0, 1.0);
+                blend_bgra(buf, idx, 0, 0, 0, 0.58 * t * t);
+            }
+
+            if d <= rad_f + 3.0 {
+                // Interior pixel neighborhood (11x11 centered at cursor/inspected pixel)
+                if d < rad_f - 1.4 {
+                    let fx = rx / cell + 5.5;
+                    let fy = ry / cell + 5.5;
+                    let gx = fx.floor() as i32 - 5;
+                    let gy = fy.floor() as i32 - 5;
+                    let ux = fx - fx.floor();
+                    let uy = fy - fy.floor();
+
+                    let px_x = sample.buf_x + gx;
+                    let px_y = sample.buf_y + gy;
+                    let (mut pr, mut pg, mut pb) =
+                        if px_x < 0 || px_y < 0 || px_x >= img.width || px_y >= img.height {
+                            if ((gx + gy) & 1) == 0 { (24u8, 26u8, 32u8) } else { (36u8, 39u8, 47u8) }
+                        } else {
+                            let (b, g, r, a) = sample_bgra_clamped(img, px_x, px_y);
+                            if !img.has_alpha || a == 255 {
+                                (r, g, b)
+                            } else {
+                                let chk = if ((gx + gy) & 1) == 0 {
+                                    (36, 39, 46)
+                                } else {
+                                    (52, 56, 64)
+                                };
+                                let (cb, cg, cr) = composite_alpha(b, g, r, a, chk);
+                                (cr, cg, cb)
+                            }
+                        };
+
+                    // Subtle 1px cell gridlines
+                    let on_grid = ux * cell < 1.0 || uy * cell < 1.0;
+                    if on_grid && !(gx == 0 && gy == 0) {
+                        pr = ((pr as u32 * 68 + 15 * 32) / 100) as u8;
+                        pg = ((pg as u32 * 68 + 23 * 32) / 100) as u8;
+                        pb = ((pb as u32 * 68 + 42 * 32) / 100) as u8;
+                    }
+
+                    // Dual-contrast center pixel reticle
+                    if gx == 0 && gy == 0 {
+                        let ex = ux.min(1.0 - ux) * cell;
+                        let ey = uy.min(1.0 - uy) * cell;
+                        let edge = ex.min(ey);
+                        if edge < 1.25 {
+                            pr = 15;
+                            pg = 23;
+                            pb = 42;
+                        } else if edge < 2.55 {
+                            pr = 255;
+                            pg = 255;
+                            pb = 255;
+                        }
+                    }
+
+                    let lens_cov = ((rad_f - 1.4 - d) + 0.5).clamp(0.0, 1.0);
+                    blend_bgra(buf, idx, pr, pg, pb, lens_cov);
+                }
+
+                // Optical rings: dark outer contrast rim + live sampled accent rim + inner highlight
+                if d >= rad_f + 0.6 && d <= rad_f + 2.6 {
+                    let cov = (1.0 - (d - (rad_f + 1.5)).abs()).clamp(0.0, 1.0);
+                    blend_bgra(buf, idx, 11, 12, 15, cov * 0.92);
+                }
+                if d >= rad_f - 1.6 && d <= rad_f + 1.3 {
+                    let cov = (1.0 - ((d - (rad_f - 0.15)).abs() / 1.45)).clamp(0.0, 1.0);
+                    blend_bgra(buf, idx, ar, ag, ab, cov);
+                }
+                if d >= rad_f - 2.6 && d <= rad_f - 1.3 {
+                    let cov = (1.0 - ((d - (rad_f - 1.95)).abs() / 0.7)).clamp(0.0, 1.0);
+                    blend_bgra(buf, idx, 255, 255, 255, cov * 0.30);
+                }
+
+                // Cardinal cyan axis ticks pointing toward center pixel at N / S / E / W
+                let on_v_tick = rx.abs() <= 1.0 && ry.abs() >= (rad_f - tick_len) && ry.abs() <= rad_f;
+                let on_h_tick = ry.abs() <= 1.0 && rx.abs() >= (rad_f - tick_len) && rx.abs() <= rad_f;
+                if on_v_tick || on_h_tick {
+                    blend_bgra(buf, idx, 125, 211, 252, 0.92);
+                }
+            }
+
+            // 2. Floating dark-glass pill beneath/above ring
+            let p_dx = px_f - pill_cx;
+            let sd_sh = sdf_round_rect(p_dx, p_dy_sh, pill_hw + 4.0, pill_hh + 4.0, pill_rad + 3.0);
+            if sd_sh < 5.0 {
+                let sd_body_chk = sdf_round_rect(p_dx, p_dy, pill_hw, pill_hh, pill_rad);
+                if sd_body_chk > 0.0 {
+                    let t = ((5.0 - sd_sh) / 9.0).clamp(0.0, 1.0);
+                    blend_bgra(buf, idx, 0, 0, 0, 0.45 * t * t);
+                }
+            }
+
+            let sd = sdf_round_rect(p_dx, p_dy, pill_hw, pill_hh, pill_rad);
+            if sd < 0.8 {
+                let cov = (0.8 - sd).clamp(0.0, 1.0);
+                if sd > -1.1 {
+                    blend_bgra(buf, idx, border_rgb.0, border_rgb.1, border_rgb.2, cov);
+                } else {
+                    blend_bgra(buf, idx, fill_rgb.0, fill_rgb.1, fill_rgb.2, cov * 0.94);
+                }
+
+                // Color swatch inside pill
+                let sw_sd = sdf_round_rect(px_f - sw_cx, py_f - sw_cy, sw_h, sw_h, 4.0);
+                if sw_sd < 0.8 {
+                    let s_cov = (0.8 - sw_sd).clamp(0.0, 1.0);
+                    if sw_sd > -1.0 {
+                        blend_bgra(buf, idx, 226, 232, 240, s_cov * 0.9);
+                    } else {
+                        blend_bgra(buf, idx, sw_r, sw_g, sw_b, s_cov);
+                    }
+                }
+            }
+        }
+    }
+
+    BitBlt(hdc, bb.left, bb.top, bw, bh, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(hbmp as _);
+    DeleteDC(mem_dc);
+
+    // Draw crisp ClearType monospace readout inside the floating pill
+    SetBkMode(hdc, TRANSPARENT as i32);
+    let old_f = SelectObject(hdc, font_mono as _);
+    let txt_x = pill_rc.left + scale(9, dpi) + sw_sz + scale(8, dpi);
+    let txt_r = (pill_rc.right - scale(9, dpi)).max(txt_x + 20);
+    let mid_y = (pill_rc.top + pill_rc.bottom) / 2;
+
+    let xy_pfx = if sample.approx_coord { "~" } else { "" };
+    let top_line = format!(
+        "{xy_pfx}X:{}  {xy_pfx}Y:{}   {}   Y:{}",
+        sample.x,
+        sample.y,
+        sample.hex_rgb(),
+        sample.luma
+    );
+    let bot_left = if img.has_alpha {
         format!("R:{} G:{} B:{} A:{}", sample.r, sample.g, sample.b, sample.a)
     } else {
-        format!("R:{:<3} G:{:<3} B:{}", sample.r, sample.g, sample.b)
+        format!("R:{}  G:{}  B:{}", sample.r, sample.g, sample.b)
     };
-    let line3 = format!("{}  Y:{}", sample.hex_rgb(), sample.luma);
 
-    for (idx, txt) in [line1, line2, line3].iter().enumerate() {
-        let mut r_ln = RECT {
-            left: if idx == 0 { text_x } else { card_rc.left + pad },
-            top: info_top + (idx as i32) * row_h,
-            right: card_rc.right - pad,
-            bottom: info_top + ((idx + 1) as i32) * row_h,
-        };
-        if idx == 1 {
-            SetTextColor(hdc, rgb(203, 213, 225));
-        } else if idx == 2 {
-            SetTextColor(hdc, rgb(125, 211, 252));
-        }
-        let wt = wide(txt);
-        DrawTextW(
-            hdc,
-            wt.as_ptr(),
-            (wt.len() - 1) as i32,
-            &mut r_ln,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-    }
+    SetTextColor(hdc, rgb(248, 250, 252));
+    let mut r_top = RECT {
+        left: txt_x,
+        top: pill_rc.top + scale(3, dpi),
+        right: txt_r,
+        bottom: mid_y + 1,
+    };
+    let w_top = wide(&top_line);
+    DrawTextW(
+        hdc,
+        w_top.as_ptr(),
+        (w_top.len() - 1) as i32,
+        &mut r_top,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    let hint_w = scale(92, dpi);
+    SetTextColor(hdc, rgb(125, 211, 252));
+    let mut r_bot_l = RECT {
+        left: txt_x,
+        top: mid_y,
+        right: (txt_r - hint_w).max(txt_x + 20),
+        bottom: pill_rc.bottom - scale(3, dpi),
+    };
+    let w_bl = wide(&bot_left);
+    DrawTextW(
+        hdc,
+        w_bl.as_ptr(),
+        (w_bl.len() - 1) as i32,
+        &mut r_bot_l,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    SelectObject(hdc, font_micro as _);
+    SetTextColor(hdc, rgb(148, 163, 184));
+    let mut r_bot_r = RECT {
+        left: (txt_r - hint_w).max(txt_x),
+        top: mid_y,
+        right: txt_r,
+        bottom: pill_rc.bottom - scale(3, dpi),
+    };
+    let w_br = wide("±1px · Ctrl±10");
+    DrawTextW(
+        hdc,
+        w_br.as_ptr(),
+        (w_br.len() - 1) as i32,
+        &mut r_bot_r,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
 
     SelectObject(hdc, old_f);
 }
@@ -1410,5 +1675,59 @@ mod tests {
         assert!((v2.effective_zoom(&small, &vp) - 2.0).abs() < 1e-6);
         v2.toggle_fit_or_1to1(None, &small, &vp);
         assert!(v2.fit_mode);
+    }
+
+    #[test]
+    fn loupe_auto_mode_and_manual_toggle() {
+        let img = dummy_img(1600, 1200, 1600, 1200, false);
+        let vp = RECT { left: 0, top: 0, right: 400, bottom: 300 };
+        let mut view = ImageViewState::default();
+        // Fit zoom is 0.25 -> Auto loupe starts OFF
+        assert_eq!(view.loupe_mode, LoupeMode::Auto);
+        assert!(!view.is_loupe_active(&img, &vp));
+
+        // Zoom in past fit -> Auto loupe activates automatically
+        view.set_zoom_anchored(1.0, None, &img, &vp);
+        assert!(view.is_loupe_active(&img, &vp));
+
+        // Manual toggle hides it and persists ForceOff while zoomed
+        view.toggle_loupe(&img, &vp);
+        assert_eq!(view.loupe_mode, LoupeMode::ForceOff);
+        assert!(!view.is_loupe_active(&img, &vp));
+
+        // Resetting for new image restores ForceOff back to Auto, while preserving ForceOn
+        view.reset_for_new_image();
+        assert_eq!(view.loupe_mode, LoupeMode::Auto);
+        view.toggle_loupe(&img, &vp);
+        assert_eq!(view.loupe_mode, LoupeMode::ForceOn);
+        view.reset_for_new_image();
+        assert_eq!(view.loupe_mode, LoupeMode::ForceOn);
+    }
+
+    #[test]
+    fn keyboard_pixel_step_1_5_10_and_clamp() {
+        let img = dummy_img(100, 80, 100, 80, false);
+        let vp = RECT { left: 0, top: 0, right: 100, bottom: 80 };
+        let mut view = ImageViewState::default();
+        view.set_zoom_anchored(4.0, None, &img, &vp);
+        view.center_x = 50.0;
+        view.center_y = 40.0;
+        view.inspected_px = Some((50, 40));
+
+        assert!(view.step_inspected_pixel(1, 0, 1, &img, &vp));
+        assert_eq!(view.inspected_px, Some((51, 40)));
+
+        assert!(view.step_inspected_pixel(0, -1, 5, &img, &vp));
+        assert_eq!(view.inspected_px, Some((51, 35)));
+
+        // Step far right (+10 several times) -> pans viewport to follow & clamps at width - 1
+        let start_cx = view.center_x;
+        for _ in 0..6 {
+            assert!(view.step_inspected_pixel(1, 0, 10, &img, &vp));
+        }
+        assert_eq!(view.inspected_px, Some((99, 35)));
+        assert!(view.center_x > start_cx);
+        let (smp, _) = view.active_sample(&img, &vp).unwrap();
+        assert_eq!((smp.x, smp.y), (99, 35));
     }
 }
