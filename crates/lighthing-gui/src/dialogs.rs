@@ -25,24 +25,25 @@ use windows_sys::Win32::UI::Controls::{
     NMCUSTOMDRAW, NMHDR, NMLVCUSTOMDRAW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
-    VK_RETURN,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetAncestor,
-    GetClientRect, GetScrollInfo, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsDialogMessageW, IsWindow, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_NUMBER, ES_READONLY, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HICON, IDC_ARROW, MSG,
-    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
-    SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETFOCUS,
-    WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
-    WS_VISIBLE, WS_VSCROLL,
+    GetClassNameW, GetClientRect, GetScrollInfo, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow, KillTimer, LoadCursorW,
+    MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, BS_AUTOCHECKBOX,
+    BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_READONLY, GA_ROOT,
+    GWLP_USERDATA, GWLP_WNDPROC, GWL_STYLE, HICON, IDC_ARROW, MSG, SB_BOTTOM, SB_LINEDOWN,
+    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
+    SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETFOCUS, WM_SIZE, WM_TIMER,
+    WM_VSCROLL, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::config::{AppConfig, HighlightStyle};
@@ -87,7 +88,9 @@ const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORBTN: u32 = 0x0135;
 const WM_CTLCOLORDLG: u32 = 0x0136;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
+const EM_REPLACESEL: u32 = 0x00C2;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: WPARAM = 1;
 const LVM_SETBKCOLOR: u32 = 0x1001;
@@ -223,6 +226,144 @@ pub fn close_all_open_dialogs() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditCharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+#[inline]
+fn classify_edit_char(c: char) -> EditCharClass {
+    if c.is_whitespace() {
+        EditCharClass::Space
+    } else if c.is_alphanumeric() || c == '_' {
+        EditCharClass::Word
+    } else {
+        EditCharClass::Punct
+    }
+}
+
+fn char_utf16_spans(text: &str) -> Vec<(usize, usize, char)> {
+    let mut spans = Vec::new();
+    let mut off = 0usize;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        spans.push((off, off + len, ch));
+        off += len;
+    }
+    spans
+}
+
+/// Returns the UTF-16 code-unit offset to select back to for `Ctrl+Backspace`.
+pub(crate) fn prev_word_delete_start_utf16(text: &str, caret_u16: usize) -> usize {
+    let spans = char_utf16_spans(text);
+    if spans.is_empty() || caret_u16 == 0 {
+        return 0;
+    }
+    let mut idx = spans.partition_point(|&(start, _, _)| start < caret_u16);
+    if idx == 0 {
+        return 0;
+    }
+    // If caret landed inside a surrogate pair, start before that char
+    if spans[idx - 1].1 > caret_u16 {
+        idx -= 1;
+        if idx == 0 {
+            return 0;
+        }
+    }
+    while idx > 0 && classify_edit_char(spans[idx - 1].2) == EditCharClass::Space {
+        idx -= 1;
+    }
+    if idx == 0 {
+        return 0;
+    }
+    let target_cls = classify_edit_char(spans[idx - 1].2);
+    while idx > 0 && classify_edit_char(spans[idx - 1].2) == target_cls {
+        idx -= 1;
+    }
+    spans[idx].0
+}
+
+/// Returns the UTF-16 code-unit offset to select forward to for `Ctrl+Delete`.
+pub(crate) fn next_word_delete_end_utf16(text: &str, caret_u16: usize) -> usize {
+    let spans = char_utf16_spans(text);
+    let total_u16 = spans.last().map_or(0, |&(_, end, _)| end);
+    if spans.is_empty() || caret_u16 >= total_u16 {
+        return total_u16;
+    }
+    let mut idx = spans.partition_point(|&(_, end, _)| end <= caret_u16);
+    if idx >= spans.len() {
+        return total_u16;
+    }
+    let first_cls = classify_edit_char(spans[idx].2);
+    while idx < spans.len() && classify_edit_char(spans[idx].2) == first_cls {
+        idx += 1;
+    }
+    if first_cls != EditCharClass::Space {
+        while idx < spans.len() && classify_edit_char(spans[idx].2) == EditCharClass::Space {
+            idx += 1;
+        }
+    }
+    if idx >= spans.len() {
+        total_u16
+    } else {
+        spans[idx].0
+    }
+}
+
+pub(crate) unsafe fn is_editable_edit_control(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut cls = [0u16; 32];
+    let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+    if n <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&cls[..n as usize]);
+    if !name.eq_ignore_ascii_case("Edit") {
+        return false;
+    }
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    (style & ES_READONLY as u32) == 0
+}
+
+/// Deletes the previous (`backward = true`) or next (`backward = false`) word in a
+/// standard Win32 `EDIT` control while keeping `Ctrl+Z` undo history and `EN_CHANGE` intact.
+pub(crate) unsafe fn edit_delete_word(hwnd: HWND, backward: bool) -> bool {
+    if !is_editable_edit_control(hwnd) {
+        return false;
+    }
+    let mut sel_start: u32 = 0;
+    let mut sel_end: u32 = 0;
+    SendMessageW(
+        hwnd,
+        EM_GETSEL,
+        &mut sel_start as *mut u32 as WPARAM,
+        &mut sel_end as *mut u32 as LPARAM,
+    );
+    if sel_start != sel_end {
+        SendMessageW(hwnd, EM_REPLACESEL, 1, wide("").as_ptr() as LPARAM);
+        return true;
+    }
+    let text = edit_text(hwnd);
+    if backward {
+        let new_start = prev_word_delete_start_utf16(&text, sel_start as usize);
+        if new_start < sel_start as usize {
+            SendMessageW(hwnd, EM_SETSEL, new_start as WPARAM, sel_start as LPARAM);
+            SendMessageW(hwnd, EM_REPLACESEL, 1, wide("").as_ptr() as LPARAM);
+        }
+    } else {
+        let new_end = next_word_delete_end_utf16(&text, sel_end as usize);
+        if new_end > sel_end as usize {
+            SendMessageW(hwnd, EM_SETSEL, sel_end as WPARAM, new_end as LPARAM);
+            SendMessageW(hwnd, EM_REPLACESEL, 1, wide("").as_ptr() as LPARAM);
+        }
+    }
+    true
+}
+
 /// Dispatch keyboard navigation (`Esc`, `Tab`, `Enter`) for any active modeless window
 /// without using nested modal loops or disabling the main Lighthing window.
 pub fn handle_modeless_key(msg: &MSG) -> bool {
@@ -254,11 +395,25 @@ pub fn handle_modeless_key(msg: &MSG) -> bool {
         return false;
     }
 
-    if msg.message == WM_KEYDOWN && msg.wParam as u16 == VK_ESCAPE {
-        unsafe {
-            PostMessageW(root_hwnd, WM_CLOSE, 0, 0);
+    if msg.message == WM_KEYDOWN {
+        let vk = msg.wParam as u16;
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
+        let alt = unsafe { GetKeyState(VK_MENU as i32) < 0 };
+        let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
+        if ctrl
+            && !alt
+            && !shift
+            && (vk == VK_BACK || vk == VK_DELETE)
+            && unsafe { edit_delete_word(msg.hwnd, vk == VK_BACK) }
+        {
+            return true;
         }
-        return true;
+        if vk == VK_ESCAPE {
+            unsafe {
+                PostMessageW(root_hwnd, WM_CLOSE, 0, 0);
+            }
+            return true;
+        }
     }
 
     unsafe { IsDialogMessageW(root_hwnd, msg) != 0 }
@@ -3870,12 +4025,24 @@ unsafe extern "system" fn rename_edit_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_KEYDOWN && wparam as u16 == VK_RETURN {
-        let dlg = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
-        if !dlg.is_null() {
-            SendMessageW(dlg, WM_COMMAND, ID_REN_OK, 0);
-        }
+    if msg == WM_CHAR && wparam == 0x7F {
         return 0;
+    }
+    if msg == WM_KEYDOWN {
+        let vk = wparam as u16;
+        if vk == VK_RETURN {
+            let dlg = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+            if !dlg.is_null() {
+                SendMessageW(dlg, WM_COMMAND, ID_REN_OK, 0);
+            }
+            return 0;
+        }
+        let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        let alt = GetKeyState(VK_MENU as i32) < 0;
+        let shift = GetKeyState(VK_SHIFT as i32) < 0;
+        if ctrl && !alt && !shift && (vk == VK_BACK || vk == VK_DELETE) && edit_delete_word(hwnd, vk == VK_BACK) {
+            return 0;
+        }
     }
     let orig_ptr = ORIG_REN_EDIT_PROC.load(std::sync::atomic::Ordering::Acquire);
     if orig_ptr != 0 {
@@ -4565,4 +4732,54 @@ pub fn format_index_info_body(
             ("excl_files", &cfg.exclude.exclude_files),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply_ctrl_backspace(s: &str) -> String {
+        let caret = s.encode_utf16().count();
+        let start = prev_word_delete_start_utf16(s, caret);
+        let units: Vec<u16> = s.encode_utf16().take(start).collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    fn apply_ctrl_delete_at(s: &str, caret_u16: usize) -> String {
+        let end = next_word_delete_end_utf16(s, caret_u16);
+        let mut units: Vec<u16> = s.encode_utf16().take(caret_u16).collect();
+        units.extend(s.encode_utf16().skip(end));
+        String::from_utf16_lossy(&units)
+    }
+
+    #[test]
+    fn edit_ctrl_backspace_and_delete_word_boundaries() {
+        // Step-by-step Ctrl+Backspace on mixed date/wildcard query
+        let s = "yesterday *.MP4";
+        let s1 = apply_ctrl_backspace(s);
+        assert_eq!(s1, "yesterday *.");
+        let s2 = apply_ctrl_backspace(&s1);
+        assert_eq!(s2, "yesterday ");
+        let s3 = apply_ctrl_backspace(&s2);
+        assert_eq!(s3, "");
+
+        // Chinese & trailing whitespace
+        assert_eq!(apply_ctrl_backspace("今天 报告"), "今天 ");
+        assert_eq!(apply_ctrl_backspace("hello   "), "");
+        assert_eq!(apply_ctrl_backspace("   "), "");
+        assert_eq!(apply_ctrl_backspace(r"D:\src\main.rs"), r"D:\src\main.");
+
+        // Surrogate pair (non-BMP emoji, 2 UTF-16 code units) + ASCII
+        let emo = "hi 😀 world";
+        let e1 = apply_ctrl_backspace(emo);
+        assert_eq!(e1, "hi 😀 ");
+        let e2 = apply_ctrl_backspace(&e1);
+        assert_eq!(e2, "hi ");
+        let e3 = apply_ctrl_backspace(&e2);
+        assert_eq!(e3, "");
+
+        // Forward Ctrl+Delete
+        assert_eq!(apply_ctrl_delete_at("yesterday *.MP4", 0), "*.MP4");
+        assert_eq!(apply_ctrl_delete_at("   abc", 0), "abc");
+    }
 }

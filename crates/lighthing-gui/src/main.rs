@@ -88,8 +88,8 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON,
-    VK_LWIN, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1,
+    VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteExW, BROWSEINFOW, SHELLEXECUTEINFOW,
@@ -113,7 +113,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MIIM_STRING, MIIM_SUBMENU, MSG, MSGF_MENU, SIZE_MAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
     SW_SHOWMAXIMIZED, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-    WH_MSGFILTER, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WH_MSGFILTER, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCLBUTTONDOWN, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT,
@@ -6074,6 +6075,19 @@ unsafe fn handle_accelerator(st: &mut GuiState, msg: &MSG) -> bool {
     let shift = GetKeyState(VK_SHIFT as i32) < 0;
     let alt = GetKeyState(VK_MENU as i32) < 0;
 
+    // Delete word on Ctrl+Backspace / Ctrl+Delete in search edit before TranslateMessage
+    // generates the Win32 0x7F control character.
+    if msg.hwnd == st.hwnd_edit
+        && msg.message == WM_KEYDOWN
+        && ctrl
+        && !alt
+        && !shift
+        && (vk == VK_BACK || vk == VK_DELETE)
+        && dialogs::edit_delete_word(st.hwnd_edit, vk == VK_BACK)
+    {
+        return true;
+    }
+
     // 0. Focused Preview Pane text shortcuts (Ctrl+C / Ctrl+A / Esc before file-level copy)
     if st.cfg.show_preview_panel {
         let preview_focus = st
@@ -6335,6 +6349,18 @@ unsafe extern "system" fn edit_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_CHAR && wparam == 0x7F {
+        return 0;
+    }
+    if msg == WM_KEYDOWN {
+        let vk = wparam as u16;
+        let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        let alt = GetKeyState(VK_MENU as i32) < 0;
+        let shift = GetKeyState(VK_SHIFT as i32) < 0;
+        if ctrl && !alt && !shift && (vk == VK_BACK || vk == VK_DELETE) && dialogs::edit_delete_word(hwnd, vk == VK_BACK) {
+            return 0;
+        }
+    }
     if msg == WM_SETFOCUS {
         let parent = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const GuiState;
         if !parent.is_null() && (*parent).cfg.ime_default_off {
