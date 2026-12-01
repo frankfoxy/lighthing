@@ -59,11 +59,16 @@ impl NtfsVolumeEnumerator {
         progress: Option<&AtomicU64>,
     ) -> io::Result<(Vec<RawInputEntry>, UsnJournalState)> {
         let handle = open_volume_handle(self.drive)?;
-        let res = enumerate_handle(self.drive, handle, filter, progress);
-        unsafe {
-            CloseHandle(handle);
+        struct VolumeGuard(HANDLE);
+        impl Drop for VolumeGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
         }
-        res
+        let guard = VolumeGuard(handle);
+        enumerate_handle(self.drive, guard.0, filter, progress)
     }
 }
 
@@ -128,7 +133,7 @@ fn enumerate_handle(
         LowUsn: 0,
         HighUsn: journal.NextUsn,
     };
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u64; (64 * 1024) / 8];
     let mut raw_items = Vec::with_capacity(65_536);
 
     loop {
@@ -140,7 +145,7 @@ fn enumerate_handle(
                 &mut med as *mut _ as *mut _,
                 std::mem::size_of::<MFT_ENUM_DATA_V0>() as u32,
                 buf.as_mut_ptr() as *mut _,
-                buf.len() as u32,
+                (buf.len() * 8) as u32,
                 &mut got,
                 null_mut(),
             )
@@ -152,25 +157,38 @@ fn enumerate_handle(
             }
             return Err(io::Error::from_raw_os_error(err as i32));
         }
+        let buf_bytes =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 8) };
+        let got = (got as usize).min(buf_bytes.len());
         if got < 8 {
             break;
         }
-        med.StartFileReferenceNumber = i64::from_le_bytes(buf[..8].try_into().unwrap()) as u64;
+        med.StartFileReferenceNumber = i64::from_le_bytes(buf_bytes[..8].try_into().unwrap()) as u64;
 
+        let rec_min = std::mem::size_of::<USN_RECORD_V2>();
         let mut offset = 8usize;
-        while offset + std::mem::size_of::<USN_RECORD_V2>() <= got as usize {
-            let rec = unsafe { &*(buf[offset..].as_ptr() as *const USN_RECORD_V2) };
-            if rec.RecordLength == 0 || offset + rec.RecordLength as usize > got as usize {
+        while offset + rec_min <= got {
+            let rec = unsafe {
+                std::ptr::read_unaligned(buf_bytes[offset..].as_ptr() as *const USN_RECORD_V2)
+            };
+            let rec_len = rec.RecordLength as usize;
+            if rec_len < rec_min || offset.checked_add(rec_len).is_none_or(|e| e > got) {
                 break;
             }
             if rec.MajorVersion == 2 {
-                let name_off = offset + rec.FileNameOffset as usize;
-                let name_len = (rec.FileNameLength as usize) / 2;
-                if name_off + name_len * 2 <= got as usize {
-                    let utf16 = unsafe {
-                        std::slice::from_raw_parts(buf[name_off..].as_ptr() as *const u16, name_len)
-                    };
-                    let name = String::from_utf16_lossy(utf16);
+                let name_off_rel = rec.FileNameOffset as usize;
+                let name_bytes = (rec.FileNameLength as usize) & !1;
+                if name_off_rel >= rec_min
+                    && name_off_rel
+                        .checked_add(name_bytes)
+                        .is_some_and(|e| e <= rec_len)
+                {
+                    let abs_start = offset + name_off_rel;
+                    let utf16: Vec<u16> = buf_bytes[abs_start..abs_start + name_bytes]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let name = String::from_utf16_lossy(&utf16);
                     let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     let hidden_or_sys = (rec.FileAttributes & FILE_ATTR_HIDDEN_SYS) != 0;
                     let secs = (rec.TimeStamp / 10_000_000) - FILETIME_UNIX_DIFF_SEC;
@@ -185,7 +203,7 @@ fn enumerate_handle(
                     });
                 }
             }
-            offset += rec.RecordLength as usize;
+            offset += rec_len;
         }
     }
 

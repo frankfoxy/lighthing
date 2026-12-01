@@ -364,9 +364,13 @@ pub fn parse_query_with_opts(input: &str, opts: &SearchOptions) -> Expr {
         opts.replace_forward_slashes,
         opts.match_whole_filename_wildcards,
         opts.natural_date_keywords,
+        0,
     )
 }
 
+const MAX_PARSE_DEPTH: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
 fn parse_top(
     tokens: &[Token],
     pos: &mut usize,
@@ -375,7 +379,11 @@ fn parse_top(
     replace_slashes: bool,
     whole_wildcards: bool,
     natural_date_keywords: bool,
+    depth: usize,
 ) -> Expr {
+    if depth >= MAX_PARSE_DEPTH {
+        return Expr::Never;
+    }
     if or_precedence {
         parse_and_outer(
             tokens,
@@ -384,6 +392,7 @@ fn parse_top(
             replace_slashes,
             whole_wildcards,
             natural_date_keywords,
+            depth,
         )
     } else {
         parse_or(
@@ -393,6 +402,7 @@ fn parse_top(
             replace_slashes,
             whole_wildcards,
             natural_date_keywords,
+            depth,
         )
     }
 }
@@ -404,6 +414,7 @@ fn parse_or(
     replace_slashes: bool,
     whole_wildcards: bool,
     natural_date_keywords: bool,
+    depth: usize,
 ) -> Expr {
     let mut branches = vec![parse_and(
         tokens,
@@ -412,6 +423,7 @@ fn parse_or(
         replace_slashes,
         whole_wildcards,
         natural_date_keywords,
+        depth,
     )];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
@@ -422,6 +434,7 @@ fn parse_or(
             replace_slashes,
             whole_wildcards,
             natural_date_keywords,
+            depth,
         ));
     }
     if branches.len() == 1 {
@@ -438,6 +451,7 @@ fn parse_and(
     replace_slashes: bool,
     whole_wildcards: bool,
     natural_date_keywords: bool,
+    depth: usize,
 ) -> Expr {
     let mut parts = Vec::new();
     while *pos < tokens.len() {
@@ -451,6 +465,7 @@ fn parse_and(
                 replace_slashes,
                 whole_wildcards,
                 natural_date_keywords,
+                depth,
             )),
         }
     }
@@ -470,6 +485,7 @@ fn parse_and_outer(
     replace_slashes: bool,
     whole_wildcards: bool,
     natural_date_keywords: bool,
+    depth: usize,
 ) -> Expr {
     let mut parts = Vec::new();
     while *pos < tokens.len() {
@@ -483,6 +499,7 @@ fn parse_and_outer(
             replace_slashes,
             whole_wildcards,
             natural_date_keywords,
+            depth,
         ));
     }
     if parts.is_empty() {
@@ -501,6 +518,7 @@ fn parse_or_inner(
     replace_slashes: bool,
     whole_wildcards: bool,
     natural_date_keywords: bool,
+    depth: usize,
 ) -> Expr {
     let mut branches = vec![parse_not(
         tokens,
@@ -510,6 +528,7 @@ fn parse_or_inner(
         replace_slashes,
         whole_wildcards,
         natural_date_keywords,
+        depth,
     )];
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
@@ -521,6 +540,7 @@ fn parse_or_inner(
             replace_slashes,
             whole_wildcards,
             natural_date_keywords,
+            depth,
         ));
     }
     if branches.len() == 1 {
@@ -530,6 +550,7 @@ fn parse_or_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_not(
     tokens: &[Token],
     pos: &mut usize,
@@ -538,29 +559,27 @@ fn parse_not(
     replace_slashes: bool,
     whole_wildcards: bool,
     natural_date_keywords: bool,
+    depth: usize,
 ) -> Expr {
-    if *pos < tokens.len() && tokens[*pos] == Token::Not {
+    let mut neg = false;
+    while *pos < tokens.len() && tokens[*pos] == Token::Not {
         *pos += 1;
-        let inner = parse_not(
-            tokens,
-            pos,
-            date_ctx,
-            or_precedence,
-            replace_slashes,
-            whole_wildcards,
-            natural_date_keywords,
-        );
+        neg = !neg;
+    }
+    let inner = parse_atom(
+        tokens,
+        pos,
+        date_ctx,
+        or_precedence,
+        replace_slashes,
+        whole_wildcards,
+        natural_date_keywords,
+        depth,
+    );
+    if neg {
         Expr::Not(Box::new(inner))
     } else {
-        parse_atom(
-            tokens,
-            pos,
-            date_ctx,
-            or_precedence,
-            replace_slashes,
-            whole_wildcards,
-            natural_date_keywords,
-        )
+        inner
     }
 }
 
@@ -573,6 +592,7 @@ fn parse_atom(
     replace_slashes: bool,
     whole_wildcards: bool,
     natural_date_keywords: bool,
+    depth: usize,
 ) -> Expr {
     if *pos >= tokens.len() {
         return Expr::All;
@@ -588,6 +608,7 @@ fn parse_atom(
                 replace_slashes,
                 whole_wildcards,
                 natural_date_keywords,
+                depth + 1,
             );
             if *pos < tokens.len() && tokens[*pos] == Token::RParen {
                 *pos += 1;
@@ -1291,7 +1312,7 @@ pub fn scan_block_substr(
 
         let mut search_pos = rare_idx;
         let mut zero_cursor = 0usize;
-        let mut local_idx: u16 = 0;
+        let mut local_idx = 0usize;
 
         while search_pos < block.len() {
             let rel = if same_case {
@@ -1306,9 +1327,14 @@ pub fn scan_block_substr(
                 let cand = &block[start..start + nlen];
                 if !cand.contains(&0) && cand.eq_ignore_ascii_case(needle) {
                     if start > zero_cursor {
-                        local_idx += memchr::memchr_iter(0, &block[zero_cursor..start]).count() as u16;
+                        local_idx = local_idx.saturating_add(
+                            memchr::memchr_iter(0, &block[zero_cursor..start]).count(),
+                        );
                     }
-                    out_local_ids.push(local_idx);
+                    if local_idx >= crate::format::BLOCK_SIZE {
+                        break;
+                    }
+                    out_local_ids.push(local_idx as u16);
                     if let Some(z_rel) = memchr::memchr(0, &block[start + nlen..]) {
                         let next_entry_start = start + nlen + z_rel + 1;
                         local_idx += 1;
@@ -1326,16 +1352,21 @@ pub fn scan_block_substr(
         let finder = memchr::memmem::Finder::new(needle);
         let mut search_pos = 0usize;
         let mut zero_cursor = 0usize;
-        let mut local_idx: u16 = 0;
+        let mut local_idx = 0usize;
         while search_pos + nlen <= block.len() {
             let Some(off) = finder.find(&block[search_pos..]) else {
                 break;
             };
             let start = search_pos + off;
             if start > zero_cursor {
-                local_idx += memchr::memchr_iter(0, &block[zero_cursor..start]).count() as u16;
+                local_idx = local_idx.saturating_add(
+                    memchr::memchr_iter(0, &block[zero_cursor..start]).count(),
+                );
             }
-            out_local_ids.push(local_idx);
+            if local_idx >= crate::format::BLOCK_SIZE {
+                break;
+            }
+            out_local_ids.push(local_idx as u16);
             if let Some(z_rel) = memchr::memchr(0, &block[start + nlen..]) {
                 let next_entry_start = start + nlen + z_rel + 1;
                 local_idx += 1;
@@ -1630,7 +1661,7 @@ where
                             if contains_ascii_ci(name, lower.as_bytes()) {
                                 true
                             } else if *pinyin && (parent_and_flags & FLAG_NON_ASCII) != 0 {
-                                let s = unsafe { std::str::from_utf8_unchecked(name) };
+                                let s = std::str::from_utf8(name).unwrap_or("");
                                 crate::pinyin::matches_pinyin(s, lower.as_str())
                             } else {
                                 false
@@ -1638,7 +1669,7 @@ where
                         } else if (parent_and_flags & FLAG_NON_ASCII) == 0 {
                             false
                         } else {
-                            let s = unsafe { std::str::from_utf8_unchecked(name) };
+                            let s = std::str::from_utf8(name).unwrap_or("");
                             s.to_lowercase().contains(lower.as_str())
                                 || (*pinyin && crate::pinyin::matches_pinyin(s, lower.as_str()))
                         }
@@ -2338,5 +2369,26 @@ mod tests {
         let off_pref_zh = SearchOptions { query: "日期:10月25 *.c".into(), ..off };
         assert!(matches_path_query(&off_pref_zh, r"D:\src\a.c", false, Some(1), m_oct25));
         assert!(!matches_path_query(&off_pref_zh, r"D:\src\a.c", false, Some(1), m_yest));
+    }
+
+    #[test]
+    fn deep_nesting_and_malformed_block_scan_safety() {
+        let mut deep_parens = "(".repeat(256);
+        deep_parens.push_str("foo");
+        deep_parens.push_str(&")".repeat(256));
+        let mut deep_not = "!".repeat(256);
+        deep_not.push_str("bar");
+
+        let opts = SearchOptions::default();
+        let _ = parse_query_with_opts(&deep_parens, &opts);
+        let _ = parse_query_with_opts(&deep_not, &opts);
+
+        // Malformed/truncated block without trailing NUL and > BLOCK_SIZE zeros must not panic
+        let mut giant_block = vec![b'\0'; crate::format::BLOCK_SIZE + 16];
+        giant_block[0..3].copy_from_slice(b"abc");
+        giant_block.extend_from_slice(b"abc_no_nul_tail");
+        let mut out_ids = Vec::new();
+        scan_block_substr(&giant_block, "abc", true, &mut out_ids);
+        assert_eq!(out_ids, vec![0]);
     }
 }

@@ -6,7 +6,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE, FW_BOLD,
     FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::UI::Controls::{
     SetWindowTheme, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW,
@@ -17,8 +19,9 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext, ImmSetOpenStatus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    LoadIconW, LoadImageW, SendMessageW, SetWindowPos, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    CopyIcon, LoadIconW, LoadImageW, SendMessageW, SetWindowPos, HICON, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE,
 };
 
 use crate::config::HighlightStyle;
@@ -395,7 +398,12 @@ pub fn load_icon_res(hinst: HINSTANCE, res_id: usize, size_px: i32) -> HICON {
         if !h.is_null() {
             return h as HICON;
         }
-        LoadIconW(null_mut(), IDI_APPLICATION)
+        let shared = LoadIconW(null_mut(), IDI_APPLICATION);
+        if shared.is_null() {
+            null_mut()
+        } else {
+            CopyIcon(shared)
+        }
     }
 }
 
@@ -409,21 +417,63 @@ pub fn load_mono_icon(hinst: HINSTANCE, light_glyph: bool, size_px: i32) -> HICO
     load_icon_res(hinst, if light_glyph { 2 } else { 3 }, size_px)
 }
 
+fn nt_build_number() -> Option<(u32, u32)> {
+    static BUILD: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
+        if ntdll.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(ntdll, c"RtlGetNtVersionNumbers".as_ptr() as *const u8)?;
+        let get_ver: unsafe extern "system" fn(*mut u32, *mut u32, *mut u32) =
+            std::mem::transmute(p);
+        let (mut major, mut minor, mut build) = (0u32, 0u32, 0u32);
+        get_ver(&mut major, &mut minor, &mut build);
+        Some((major, build & 0xFFFF))
+    })
+}
+
 /// Configures Windows 10/11 undocumented `uxtheme.dll` dark popup menu mode so both Lighthing
 /// and Windows Explorer Shell `IContextMenu` render with native dark backgrounds.
 pub fn enable_dark_menus(dark: bool) {
-    unsafe {
-        let hmod = LoadLibraryW(wide("uxtheme.dll").as_ptr());
-        if hmod.is_null() {
-            return;
+    let Some((major, build)) = nt_build_number() else {
+        return;
+    };
+    if major < 10 || build < 17763 {
+        return;
+    }
+    static UXTHEME: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let hmod = *UXTHEME.get_or_init(|| unsafe {
+        let h = GetModuleHandleW(wide("uxtheme.dll").as_ptr());
+        if !h.is_null() {
+            h as usize
+        } else {
+            LoadLibraryExW(
+                wide("uxtheme.dll").as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            ) as usize
         }
-        // Ordinal 135: SetPreferredAppMode(i32) -> i32  (2 = ForceDark, 3 = ForceLight)
-        if let Some(proc_135) = GetProcAddress(hmod, 135usize as *const u8) {
-            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc_135);
-            let _ = set_mode(if dark { 2 } else { 3 });
+    }) as windows_sys::Win32::Foundation::HMODULE;
+    if hmod.is_null() {
+        return;
+    }
+    unsafe {
+        if let Some(proc_135) = GetProcAddress(hmod, std::ptr::without_provenance::<u8>(135)) {
+            if build < 18362 {
+                // Ordinal 135 on 1809: AllowDarkModeForApp(BOOL) -> BOOL
+                let allow_dark: unsafe extern "system" fn(u8) -> u8 =
+                    std::mem::transmute(proc_135);
+                let _ = allow_dark(u8::from(dark));
+            } else {
+                // Ordinal 135 on 1903+: SetPreferredAppMode(i32) -> i32 (2 = ForceDark, 3 = ForceLight)
+                let set_mode: unsafe extern "system" fn(i32) -> i32 =
+                    std::mem::transmute(proc_135);
+                let _ = set_mode(if dark { 2 } else { 3 });
+            }
         }
         // Ordinal 136: FlushMenuThemes()
-        if let Some(proc_136) = GetProcAddress(hmod, 136usize as *const u8) {
+        if let Some(proc_136) = GetProcAddress(hmod, std::ptr::without_provenance::<u8>(136)) {
             let flush: unsafe extern "system" fn() = std::mem::transmute(proc_136);
             flush();
         }

@@ -5,8 +5,8 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, FillRect, IntersectClipRect, LineTo, MoveToEx, RestoreDC, SaveDC,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO,
+    DeleteObject, DrawTextW, FillRect, GdiFlush, IntersectClipRect, LineTo, MoveToEx, RestoreDC,
+    SaveDC, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
@@ -15,6 +15,17 @@ use crate::preview::DecodedImage;
 use crate::theme::{rgb, scale, wide};
 
 pub const MAX_ZOOM: f64 = 64.0;
+
+#[inline]
+pub(crate) fn has_valid_bgra(img: &DecodedImage) -> bool {
+    if img.width <= 0 || img.height <= 0 {
+        return false;
+    }
+    (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .is_some_and(|need| img.bgra.len() >= need)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelSample {
@@ -192,7 +203,7 @@ impl ImageViewState {
     }
 
     pub fn effective_zoom(&self, img: &DecodedImage, vp_rc: &RECT) -> f64 {
-        if self.fit_mode {
+        if self.fit_mode || !self.zoom.is_finite() {
             Self::fit_zoom(img.width, img.height, vp_rc)
         } else {
             self.zoom.clamp(Self::min_zoom(img, vp_rc), MAX_ZOOM)
@@ -319,6 +330,9 @@ impl ImageViewState {
         img: &DecodedImage,
         vp_rc: &RECT,
     ) {
+        if !target_zoom.is_finite() || target_zoom <= 0.0 {
+            return;
+        }
         self.ensure_center(img, vp_rc);
         let old_z = self.effective_zoom(img, vp_rc);
         let min_z = Self::min_zoom(img, vp_rc);
@@ -404,10 +418,7 @@ impl ImageViewState {
     }
 
     pub fn sample_pixel_at_buf(&self, bx: i32, by: i32, img: &DecodedImage) -> Option<PixelSample> {
-        if img.width <= 0
-            || img.height <= 0
-            || img.bgra.len() < (img.width as usize) * (img.height as usize) * 4
-        {
+        if !has_valid_bgra(img) {
             return None;
         }
         let bx = bx.clamp(0, img.width - 1);
@@ -448,10 +459,7 @@ impl ImageViewState {
         img: &DecodedImage,
         vp_rc: &RECT,
     ) -> Option<PixelSample> {
-        if img.width <= 0
-            || img.height <= 0
-            || img.bgra.len() < (img.width as usize) * (img.height as usize) * 4
-        {
+        if !has_valid_bgra(img) {
             return None;
         }
         let (ix, iy) = self.screen_to_image(pt, img, vp_rc);
@@ -614,12 +622,7 @@ pub unsafe fn paint_image_viewport(
     dpi: u32,
 ) {
     view.canvas_rc = *vp_rc;
-    if img.width <= 0
-        || img.height <= 0
-        || img.bgra.len() < (img.width as usize) * (img.height as usize) * 4
-        || vp_rc.right <= vp_rc.left
-        || vp_rc.bottom <= vp_rc.top
-    {
+    if !has_valid_bgra(img) || vp_rc.right <= vp_rc.left || vp_rc.bottom <= vp_rc.top {
         return;
     }
 
@@ -691,7 +694,12 @@ pub unsafe fn paint_image_viewport(
                     dst_row[di + 2] = src[si + 2];
                     dst_row[di + 3] = 255;
                 } else {
-                    let bg = checker_color_rgb(dst_x0 + ci as i32 - img_scr_x0, sy - img_scr_y0, cell, dark);
+                    let bg = checker_color_rgb(
+                        (dst_x0 + ci as i32).wrapping_sub(img_scr_x0),
+                        sy.wrapping_sub(img_scr_y0),
+                        cell,
+                        dark,
+                    );
                     let (fb, fg, fr) = composite_alpha(src[si], src[si + 1], src[si + 2], a, bg);
                     dst_row[di] = fb;
                     dst_row[di + 1] = fg;
@@ -722,7 +730,12 @@ pub unsafe fn paint_image_viewport(
                     dst_row[di + 3] = 255;
                 } else {
                     let a = ((src[i00 + 3] as u32 + src[i10 + 3] as u32 + src[i01 + 3] as u32 + src[i11 + 3] as u32 + 2) >> 2) as u8;
-                    let bg = checker_color_rgb(dst_x0 + ci as i32 - img_scr_x0, sy - img_scr_y0, cell, dark);
+                    let bg = checker_color_rgb(
+                        (dst_x0 + ci as i32).wrapping_sub(img_scr_x0),
+                        sy.wrapping_sub(img_scr_y0),
+                        cell,
+                        dark,
+                    );
                     let (fb, fg, fr) = composite_alpha(b, g, r, a, bg);
                     dst_row[di] = fb;
                     dst_row[di + 1] = fg;
@@ -858,8 +871,7 @@ pub unsafe fn paint_image_minimap(
         || !view.is_pannable(img, vp_rc)
         || vp_w < scale(180, dpi)
         || vp_h < scale(140, dpi)
-        || img.width <= 0
-        || img.height <= 0
+        || !has_valid_bgra(img)
     {
         let zero = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         view.minimap_rc = zero;
@@ -1044,7 +1056,7 @@ pub unsafe fn paint_image_loupe(
     font_mono: HFONT,
     font_micro: HFONT,
 ) {
-    if img.width <= 0 || img.height <= 0 {
+    if !has_valid_bgra(img) {
         return;
     }
 
@@ -1060,14 +1072,22 @@ pub unsafe fn paint_image_loupe(
     let shadow_dy = scale(5, dpi);
 
     // Floating dark-glass pill docked cleanly beneath (or above) circular ring
-    let pill_w = scale(292, dpi).min(vp_w - 12).max(160);
+    let max_pill_w = (vp_w - 12).max(1);
+    let pill_w = scale(292, dpi).min(max_pill_w);
     let pill_h = scale(42, dpi).max(34);
+    if pill_w < 120 || vp_h < pill_h + 8 {
+        return;
+    }
     let pill_gap = scale(10, dpi);
     let pill_rad = scale(9, dpi) as f64;
 
     let cx = anchor_pt.x;
     let cy = anchor_pt.y;
-    let pill_x = (cx - pill_w / 2).clamp(vp_rc.left + 6, vp_rc.right - pill_w - 6);
+    let pill_x_min = vp_rc.left + 6;
+    let pill_x_max = (vp_rc.right - pill_w - 6).max(pill_x_min);
+    let pill_x = (cx - pill_w / 2).clamp(pill_x_min, pill_x_max);
+    let pill_y_min = vp_rc.top + 4;
+    let pill_y_max = (vp_rc.bottom - pill_h - 4).max(pill_y_min);
     let mut pill_y = cy + rad + pill_gap;
     let mut pill_rc = RECT {
         left: pill_x,
@@ -1079,12 +1099,12 @@ pub unsafe fn paint_image_loupe(
         view.minimap_rc.right > view.minimap_rc.left && rects_overlap(&pill_rc, &view.minimap_rc);
     if pill_rc.bottom > vp_rc.bottom - 4 || overlaps_map {
         let alt_y = cy - rad - pill_gap - pill_h;
-        if alt_y >= vp_rc.top + 4 {
+        if alt_y >= pill_y_min {
             pill_y = alt_y;
             pill_rc.top = pill_y;
             pill_rc.bottom = pill_y + pill_h;
         } else {
-            pill_y = pill_y.clamp(vp_rc.top + 4, vp_rc.bottom - pill_h - 4);
+            pill_y = pill_y.clamp(pill_y_min, pill_y_max);
             pill_rc.top = pill_y;
             pill_rc.bottom = pill_y + pill_h;
         }
@@ -1135,7 +1155,13 @@ pub unsafe fn paint_image_loupe(
         return;
     }
     let old_bmp = SelectObject(mem_dc, hbmp as _);
+    if old_bmp.is_null() || old_bmp as isize == -1 {
+        DeleteObject(hbmp as _);
+        DeleteDC(mem_dc);
+        return;
+    }
     BitBlt(mem_dc, 0, 0, bw, bh, hdc, bb.left, bb.top, SRCCOPY);
+    let _ = GdiFlush();
 
     let buf = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (bw as usize) * (bh as usize) * 4);
     let cx_l = (cx - bb.left) as f64 + 0.5;
@@ -1729,5 +1755,45 @@ mod tests {
         assert!(view.center_x > start_cx);
         let (smp, _) = view.active_sample(&img, &vp).unwrap();
         assert_eq!((smp.x, smp.y), (99, 35));
+    }
+
+    #[test]
+    fn loupe_narrow_viewport_and_invalid_bgra_and_nan_zoom_safety() {
+        let mut bad = dummy_img(10, 10, 10, 10, false);
+        bad.bgra.truncate(8);
+        assert!(!has_valid_bgra(&bad));
+
+        let img = dummy_img(64, 64, 64, 64, false);
+        let mut view = ImageViewState::default();
+        let vp_test = RECT { left: 0, top: 0, right: 200, bottom: 200 };
+        view.set_zoom_anchored(f64::NAN, None, &img, &vp_test);
+        assert!(view.zoom.is_finite() && view.zoom > 0.0);
+
+        view.set_zoom_anchored(2.0, None, &img, &vp_test);
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        if !dc.is_null() {
+            for vp_w in 160..=171 {
+                let vp = RECT { left: 0, top: 0, right: vp_w, bottom: 220 };
+                if let Some((smp, anchor)) = view.active_sample(&img, &vp) {
+                    unsafe {
+                        paint_image_loupe(
+                            dc,
+                            &vp,
+                            &img,
+                            &view,
+                            &smp,
+                            anchor,
+                            true,
+                            96,
+                            null_mut(),
+                            null_mut(),
+                        );
+                    }
+                }
+            }
+            unsafe {
+                DeleteDC(dc);
+            }
+        }
     }
 }

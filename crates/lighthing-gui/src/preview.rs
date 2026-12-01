@@ -1,8 +1,10 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Once, OnceLock};
 use std::thread;
@@ -30,8 +32,8 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     ImageLockModeRead, InterpolationModeHighQualityBicubic, Rect as GpRect,
 };
 use windows_sys::Win32::System::Com::{
-    CLSIDFromString, CoCreateInstance, CoFreeUnusedLibrariesEx, CoInitializeEx, CoUninitialize,
-    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    CLSIDFromString, CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -58,7 +60,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SIF_PAGE, SIF_POS, SIF_RANGE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_COMMAND, WM_CREATE, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW,
+    WM_DESTROY, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL,
+    WNDCLASSEXW,
     WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
@@ -469,30 +472,32 @@ pub fn decode_text_bytes(bytes: &[u8]) -> Option<(String, &'static str)> {
     }
 
     // Fallback: decode as Windows GBK / CP936
-    let wlen = unsafe {
-        MultiByteToWideChar(
-            936,
-            0,
-            bytes.as_ptr(),
-            bytes.len() as i32,
-            null_mut(),
-            0,
-        )
-    };
-    if wlen > 0 {
-        let mut wbuf = vec![0u16; wlen as usize];
-        let got = unsafe {
+    if let Ok(len_i32) = i32::try_from(bytes.len()) {
+        let wlen = unsafe {
             MultiByteToWideChar(
                 936,
                 0,
                 bytes.as_ptr(),
-                bytes.len() as i32,
-                wbuf.as_mut_ptr(),
-                wlen,
+                len_i32,
+                null_mut(),
+                0,
             )
         };
-        if got > 0 {
-            return Some((String::from_utf16_lossy(&wbuf[..got as usize]), "GBK"));
+        if wlen > 0 {
+            let mut wbuf = vec![0u16; wlen as usize];
+            let got = unsafe {
+                MultiByteToWideChar(
+                    936,
+                    0,
+                    bytes.as_ptr(),
+                    len_i32,
+                    wbuf.as_mut_ptr(),
+                    wlen,
+                )
+            };
+            if got > 0 {
+                return Some((String::from_utf16_lossy(&wbuf[..got as usize]), "GBK"));
+            }
         }
     }
 
@@ -1103,7 +1108,7 @@ unsafe fn copy_hbitmap_to_bgra(hbm: HBITMAP, source_label: &str) -> Option<Decod
         return None;
     }
     let w = bm.bmWidth;
-    let h = bm.bmHeight.abs();
+    let h = bm.bmHeight.checked_abs()?;
     if w <= 0 || h <= 0 || w > 4096 || h > 4096 {
         return None;
     }
@@ -1336,6 +1341,10 @@ fn load_shell_thumbnail(path: &Path, target_px: i32, allow_icon_fallback: bool) 
         );
         let mut source = "Shell Thumb";
         if hr_thumb < 0 || hbm.is_null() {
+            if !hbm.is_null() {
+                DeleteObject(hbm as _);
+                hbm = null_mut();
+            }
             if !allow_icon_fallback {
                 com_release(factory);
                 return None;
@@ -1347,6 +1356,9 @@ fn load_shell_thumbnail(path: &Path, target_px: i32, allow_icon_fallback: bool) 
                 &mut hbm,
             );
             if hr_ico < 0 || hbm.is_null() {
+                if !hbm.is_null() {
+                    DeleteObject(hbm as _);
+                }
                 com_release(factory);
                 return None;
             }
@@ -1728,18 +1740,13 @@ fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<P
     let (tx, rx) = mpsc::channel::<PreviewWorkerMsg>();
     let owner_raw = owner as isize;
     thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        }
+        let co_ok = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0 };
         let mut needs_reclaim = false;
         loop {
             let first = if needs_reclaim {
                 match rx.recv_timeout(Duration::from_secs(10)) {
                     Ok(m) => m,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        unsafe {
-                            CoFreeUnusedLibrariesEx(10_000, 0);
-                        }
                         lighthing_core::trim_process_heap();
                         needs_reclaim = false;
                         continue;
@@ -1772,9 +1779,6 @@ fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<P
             }
 
             if do_reclaim && latest_req.is_none() {
-                unsafe {
-                    CoFreeUnusedLibrariesEx(10_000, 0);
-                }
                 lighthing_core::trim_process_heap();
                 needs_reclaim = false;
                 continue;
@@ -1798,13 +1802,19 @@ fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<P
                 shell_available: req.shell_available,
                 content,
             });
+            let raw = Box::into_raw(res);
             unsafe {
-                PostMessageW(owner_raw as HWND, WM_PREVIEW_READY, req.gen as WPARAM, Box::into_raw(res) as LPARAM);
+                if PostMessageW(owner_raw as HWND, WM_PREVIEW_READY, req.gen as WPARAM, raw as LPARAM)
+                    == 0
+                {
+                    drop(Box::from_raw(raw));
+                }
             }
         }
-        unsafe {
-            CoFreeUnusedLibrariesEx(10_000, 0);
-            CoUninitialize();
+        if co_ok {
+            unsafe {
+                CoUninitialize();
+            }
         }
     });
     tx
@@ -2048,6 +2058,7 @@ struct PaneState {
     hwnd: HWND,
     hwnd_shell_host: HWND,
     hwnd_tip: HWND,
+    destroyed: bool,
     close_cmd_id: usize,
     flip_side_cmd_id: usize,
     dark: bool,
@@ -2126,6 +2137,30 @@ struct PaneState {
     bb_old: HGDIOBJ,
     bb_w: i32,
     bb_h: i32,
+}
+
+impl Drop for PaneState {
+    fn drop(&mut self) {
+        self.video_ctrl.shutdown();
+        self.img_view.clear_buffers();
+        unsafe {
+            release_back_buffer(self);
+            if let Some(mut sh) = self.shell_host.take() {
+                sh.unload();
+            }
+            for f in [
+                &mut self.font_ui,
+                &mut self.font_bold,
+                &mut self.font_micro,
+                &mut self.font_mono,
+            ] {
+                if !f.is_null() {
+                    DeleteObject(*f as _);
+                    *f = null_mut();
+                }
+            }
+        }
+    }
 }
 
 const WM_KILLFOCUS_PANE: u32 = 0x0008;
@@ -2323,6 +2358,9 @@ unsafe fn paint_image_fitted(
     dark: bool,
     dpi: u32,
 ) {
+    if !crate::image_view::has_valid_bgra(img) {
+        return;
+    }
     let avail_w = (rc.right - rc.left).max(1);
     let avail_h = (rc.bottom - rc.top).max(1);
     let sx = avail_w as f64 / img.width.max(1) as f64;
@@ -3436,17 +3474,23 @@ unsafe fn copy_selection_inner(st: &PaneState) -> bool {
     true
 }
 
-unsafe fn show_code_context_menu(st: &mut PaneState) {
-    if !matches!(st.content, PreviewContent::Code { .. }) {
-        return;
-    }
+unsafe fn show_code_context_menu(rc: &Rc<RefCell<PaneState>>) {
+    let (hwnd, has_sel) = {
+        let Ok(st) = rc.try_borrow() else {
+            return;
+        };
+        if st.destroyed || !matches!(st.content, PreviewContent::Code { .. }) {
+            return;
+        }
+        let has_sel = matches!((st.sel_anchor, st.sel_caret), (Some(a), Some(c)) if a != c);
+        (st.hwnd, has_sel)
+    };
     let hmenu = CreatePopupMenu();
     if hmenu.is_null() {
         return;
     }
     const IDM_COPY: usize = 1;
     const IDM_SELECT_ALL: usize = 2;
-    let has_sel = matches!((st.sel_anchor, st.sel_caret), (Some(a), Some(c)) if a != c);
     let lbl_copy = wide("Copy\tCtrl+C");
     let lbl_all = wide("Select All\tCtrl+A");
     AppendMenuW(
@@ -3465,14 +3509,20 @@ unsafe fn show_code_context_menu(st: &mut PaneState) {
         pt.x,
         pt.y,
         0,
-        st.hwnd,
+        hwnd,
         null(),
     ) as usize;
     DestroyMenu(hmenu);
 
+    let Ok(mut st) = rc.try_borrow_mut() else {
+        return;
+    };
+    if st.destroyed {
+        return;
+    }
     match cmd {
         IDM_COPY => {
-            copy_selection_inner(st);
+            copy_selection_inner(&st);
         }
         IDM_SELECT_ALL => {
             if let PreviewContent::Code { plain_lines, .. } = &st.content {
@@ -3629,17 +3679,33 @@ unsafe fn copy_current_image_to_clipboard(st: &mut PaneState) -> bool {
     ok
 }
 
-unsafe fn show_image_context_menu(st: &mut PaneState, client_pt: POINT) {
-    let canvas_rc = st.img_view.canvas_rc;
-    let (sample, has_alpha, loupe_active) = if let PreviewContent::Image(im) = &st.content {
+unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT) {
+    let (hwnd, canvas_rc, sample, has_alpha, loupe_active, minimap_on, fit_mode, is_zh) = {
+        let Ok(st) = rc.try_borrow() else {
+            return;
+        };
+        if st.destroyed {
+            return;
+        }
+        let canvas_rc = st.img_view.canvas_rc;
+        let PreviewContent::Image(im) = &st.content else {
+            return;
+        };
         let smp = if pt_in_rect(&canvas_rc, client_pt) && !pt_in_rect(&st.img_view.minimap_rc, client_pt) {
             st.img_view.sample_pixel_at_screen(client_pt, im, &canvas_rc)
         } else {
             st.img_view.active_sample(im, &canvas_rc).map(|(s, _)| s)
         };
-        (smp, im.has_alpha, st.img_view.is_loupe_active(im, &canvas_rc))
-    } else {
-        return;
+        (
+            st.hwnd,
+            canvas_rc,
+            smp,
+            im.has_alpha,
+            st.img_view.is_loupe_active(im, &canvas_rc),
+            st.img_view.minimap_on,
+            st.img_view.fit_mode,
+            st.is_zh,
+        )
     };
 
     let hmenu = CreatePopupMenu();
@@ -3655,12 +3721,12 @@ unsafe fn show_image_context_menu(st: &mut PaneState, client_pt: POINT) {
     const IDM_IMG_FIT: usize = 107;
 
     if let Some(s) = sample {
-        let px_txt = if st.is_zh {
+        let px_txt = if is_zh {
             format!("复制像素值 ({}, {} · {})\tCtrl+Shift+C", s.x, s.y, s.hex_rgb())
         } else {
             format!("Copy Pixel Info ({}, {} · {})\tCtrl+Shift+C", s.x, s.y, s.hex_rgb())
         };
-        let hex_txt = if st.is_zh {
+        let hex_txt = if is_zh {
             format!("复制颜色代码 ({})", s.hex_rgb())
         } else {
             format!("Copy Color Hex ({})", s.hex_rgb())
@@ -3670,12 +3736,12 @@ unsafe fn show_image_context_menu(st: &mut PaneState, client_pt: POINT) {
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
     }
 
-    let lbl_pic = if st.is_zh { "复制图片\tCtrl+C" } else { "Copy Image\tCtrl+C" };
+    let lbl_pic = if is_zh { "复制图片\tCtrl+C" } else { "Copy Image\tCtrl+C" };
     AppendMenuW(hmenu, MF_STRING, IDM_IMG_COPY_PIC, wide(lbl_pic).as_ptr());
     AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
 
-    let lbl_loupe = if st.is_zh { "像素放大镜 (RGB/XY)\tL" } else { "Pixel Magnifier Loupe\tL" };
-    let lbl_map = if st.is_zh { "右下角鸟瞰窗口\tM" } else { "Bird's-Eye Minimap\tM" };
+    let lbl_loupe = if is_zh { "像素放大镜 (RGB/XY)\tL" } else { "Pixel Magnifier Loupe\tL" };
+    let lbl_map = if is_zh { "右下角鸟瞰窗口\tM" } else { "Bird's-Eye Minimap\tM" };
     AppendMenuW(
         hmenu,
         MF_STRING | if loupe_active { MF_CHECKED } else { 0 },
@@ -3684,18 +3750,18 @@ unsafe fn show_image_context_menu(st: &mut PaneState, client_pt: POINT) {
     );
     AppendMenuW(
         hmenu,
-        MF_STRING | if st.img_view.minimap_on { MF_CHECKED } else { 0 },
+        MF_STRING | if minimap_on { MF_CHECKED } else { 0 },
         IDM_IMG_MINIMAP,
         wide(lbl_map).as_ptr(),
     );
     AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
 
-    let lbl_1to1 = if st.is_zh { "实际大小 (1:1)\t1" } else { "Actual Size (1:1)\t1" };
-    let lbl_fit = if st.is_zh { "适应窗口大小\t0" } else { "Fit to Window\t0" };
+    let lbl_1to1 = if is_zh { "实际大小 (1:1)\t1" } else { "Actual Size (1:1)\t1" };
+    let lbl_fit = if is_zh { "适应窗口大小\t0" } else { "Fit to Window\t0" };
     AppendMenuW(hmenu, MF_STRING, IDM_IMG_1TO1, wide(lbl_1to1).as_ptr());
     AppendMenuW(
         hmenu,
-        MF_STRING | if st.img_view.fit_mode { MF_CHECKED } else { 0 },
+        MF_STRING | if fit_mode { MF_CHECKED } else { 0 },
         IDM_IMG_FIT,
         wide(lbl_fit).as_ptr(),
     );
@@ -3708,11 +3774,18 @@ unsafe fn show_image_context_menu(st: &mut PaneState, client_pt: POINT) {
         scr_pt.x,
         scr_pt.y,
         0,
-        st.hwnd,
+        hwnd,
         null(),
     ) as usize;
     DestroyMenu(hmenu);
 
+    let Ok(mut st_ref) = rc.try_borrow_mut() else {
+        return;
+    };
+    if st_ref.destroyed {
+        return;
+    }
+    let st = &mut *st_ref;
     match cmd {
         IDM_IMG_COPY_PX => {
             if let Some(s) = sample {
@@ -3884,22 +3957,57 @@ unsafe extern "system" fn preview_pane_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        if !cs.lpCreateParams.is_null() {
+            let slot = &mut *(cs.lpCreateParams as *mut Option<Rc<RefCell<PaneState>>>);
+            if let Some(rc) = slot.take() {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    st.hwnd = hwnd;
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(rc) as isize);
+            }
+        }
         return 0;
     }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PaneState;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PaneState>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let st = &mut *ptr;
+    Rc::increment_strong_count(ptr);
+    let rc = Rc::from_raw(ptr);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        preview_pane_wnd_proc_inner(hwnd, msg, wparam, lparam, &rc, ptr)
+    }))
+    .unwrap_or(0)
+}
+
+unsafe fn preview_pane_wnd_proc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    rc: &Rc<RefCell<PaneState>>,
+    user_ptr: *const RefCell<PaneState>,
+) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
-            paint_pane(st);
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            if st.destroyed {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            paint_pane(&mut st);
             0
         }
         WM_SIZE => {
-            let b = pane_body_rect(st);
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let b = pane_body_rect(&st);
             let bw = (b.right - b.left).max(1);
             let bh = (b.bottom - b.top).max(1);
             if !st.hwnd_shell_host.is_null() {
@@ -3908,15 +4016,22 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                     sh.resize(RECT { left: 0, top: 0, right: bw, bottom: bh });
                 }
             }
-            hide_pane_tip(st);
+            hide_pane_tip(&mut st);
             if bw > 1 && bh > 1 && matches!(st.content, PreviewContent::Code { .. }) {
-                rebuild_visual_rows(st);
+                rebuild_visual_rows(&mut st);
             }
-            sync_pane_scrollbar(st);
+            sync_pane_scrollbar(&mut st);
             InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_MOUSEMOVE => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let st = &mut *st;
             let pt = POINT {
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
@@ -4260,6 +4375,13 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_MOUSELEAVE => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let st = &mut *st;
             st.tracking_mouse = false;
             let left_vid = st.vid_mouse_inside;
             st.vid_mouse_inside = false;
@@ -4297,6 +4419,12 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_CAPTURECHANGED_MSG => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st.destroyed {
+                return 0;
+            }
             st.img_view.panning = false;
             st.img_view.minimap_dragging = false;
             st.vid_scrubbing = false;
@@ -4304,83 +4432,106 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
+            if rc.try_borrow().is_ok_and(|s| s.destroyed) {
+                return 0;
+            }
             SetFocus(hwnd);
-            hide_pane_tip(st);
+            let Ok(mut st_ref) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st_ref.destroyed {
+                return 0;
+            }
+            hide_pane_tip(&mut st_ref);
             let pt = POINT {
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
             };
-            if pt_in_rect(&st.btn_wrap_rect, pt)
-                || pt_in_rect(&st.btn_hover_rect, pt)
-                || pt_in_rect(&st.btn_mode_rect, pt)
-                || pt_in_rect(&st.btn_flip_rect, pt)
-                || pt_in_rect(&st.btn_close_rect, pt)
-                || pt_in_rect(&st.btn_img_loupe_rect, pt)
-                || pt_in_rect(&st.btn_img_1to1_rect, pt)
-                || pt_in_rect(&st.btn_img_fit_rect, pt)
-                || pt_in_rect(&st.btn_img_map_rect, pt)
+            if pt_in_rect(&st_ref.btn_wrap_rect, pt)
+                || pt_in_rect(&st_ref.btn_hover_rect, pt)
+                || pt_in_rect(&st_ref.btn_mode_rect, pt)
+                || pt_in_rect(&st_ref.btn_flip_rect, pt)
+                || pt_in_rect(&st_ref.btn_close_rect, pt)
+                || pt_in_rect(&st_ref.btn_img_loupe_rect, pt)
+                || pt_in_rect(&st_ref.btn_img_1to1_rect, pt)
+                || pt_in_rect(&st_ref.btn_img_fit_rect, pt)
+                || pt_in_rect(&st_ref.btn_img_map_rect, pt)
             {
                 return 0;
             }
-            let canvas_rc = st.img_view.canvas_rc;
-            let minimap_rc = st.img_view.minimap_rc;
-            if let PreviewContent::Image(im) = &st.content {
-                if pt_in_rect(&minimap_rc, pt) {
-                    st.img_view.inspected_px = None;
-                    st.img_view.minimap_dragging = true;
-                    st.img_view.pan_to_minimap_pt(pt, im, &canvas_rc);
-                    SetCapture(hwnd);
-                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                    InvalidateRect(hwnd, null(), 0);
-                    return 0;
-                }
-                if pt_in_rect(&canvas_rc, pt) && st.img_view.is_pannable(im, &canvas_rc) {
-                    st.img_view.inspected_px = None;
-                    st.img_view.begin_pan(pt, im, &canvas_rc);
-                    SetCapture(hwnd);
-                    SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL_ID as *const u16));
-                    InvalidateRect(hwnd, null(), 0);
-                    return 0;
+            let canvas_rc = st_ref.img_view.canvas_rc;
+            let minimap_rc = st_ref.img_view.minimap_rc;
+            let mut need_capture: Option<*const u16> = None;
+            {
+                let st = &mut *st_ref;
+                if let PreviewContent::Image(im) = &st.content {
+                    if pt_in_rect(&minimap_rc, pt) {
+                        st.img_view.inspected_px = None;
+                        st.img_view.minimap_dragging = true;
+                        st.img_view.pan_to_minimap_pt(pt, im, &canvas_rc);
+                        need_capture = Some(IDC_HAND);
+                    } else if pt_in_rect(&canvas_rc, pt) && st.img_view.is_pannable(im, &canvas_rc) {
+                        st.img_view.inspected_px = None;
+                        st.img_view.begin_pan(pt, im, &canvas_rc);
+                        need_capture = Some(IDC_SIZEALL_ID as *const u16);
+                    }
                 }
             }
-            if let PreviewContent::Video(v) = &st.content {
-                if pt_in_rect(&st.vid_scrub_rc, pt) {
-                    let hns = scrub_x_to_hns(&st.vid_scrub_rc, pt.x, v.meta.duration_hns);
+            if let Some(cur_id) = need_capture {
+                drop(st_ref);
+                SetCapture(hwnd);
+                SetCursor(LoadCursorW(null_mut(), cur_id));
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            if let PreviewContent::Video(v) = &st_ref.content {
+                if pt_in_rect(&st_ref.vid_scrub_rc, pt) {
+                    let hns = scrub_x_to_hns(&st_ref.vid_scrub_rc, pt.x, v.meta.duration_hns);
+                    let st = &mut *st_ref;
                     st.vid_scrubbing = true;
                     st.vid_scrub_preview_hns = Some(hns);
                     st.vid_last_scrub_send = Instant::now();
                     st.video_ctrl.seek_hns(hns);
+                    drop(st_ref);
                     SetCapture(hwnd);
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
                 }
-                for r_b in &st.vid_btn_rects {
+                for r_b in &st_ref.vid_btn_rects {
                     if pt_in_rect(r_b, pt) {
                         return 0;
                     }
                 }
-                if pt_in_rect(&st.vid_hud_rc, pt) {
+                if pt_in_rect(&st_ref.vid_hud_rc, pt) {
                     return 0;
                 }
-                if pt_in_rect(&st.vid_canvas_rc, pt) {
-                    trigger_video_btn(st, 2);
+                if pt_in_rect(&st_ref.vid_canvas_rc, pt) {
+                    trigger_video_btn(&mut st_ref, 2);
                     return 0;
                 }
             }
-            if let Some((pos, _)) = hit_test_code_pos(st, pt, false) {
-                st.sel_anchor = Some(pos);
-                st.sel_caret = Some(pos);
-                st.sel_dragging = true;
+            if let Some((pos, _)) = hit_test_code_pos(&st_ref, pt, false) {
+                st_ref.sel_anchor = Some(pos);
+                st_ref.sel_caret = Some(pos);
+                st_ref.sel_dragging = true;
+                drop(st_ref);
                 SetCapture(hwnd);
                 InvalidateRect(hwnd, null(), 0);
-            } else if st.sel_anchor.is_some() || st.sel_caret.is_some() {
-                st.sel_anchor = None;
-                st.sel_caret = None;
+            } else if st_ref.sel_anchor.is_some() || st_ref.sel_caret.is_some() {
+                st_ref.sel_anchor = None;
+                st_ref.sel_caret = None;
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         WM_LBUTTONDBLCLK => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let st = &mut *st;
             let pt = POINT {
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
@@ -4408,15 +4559,28 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_LBUTTONUP => {
-            if st.img_view.minimap_dragging || st.img_view.panning {
+            let Ok(mut st_ref) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st_ref.destroyed {
+                return 0;
+            }
+            if st_ref.img_view.minimap_dragging || st_ref.img_view.panning {
                 let pt = POINT {
                     x: (lparam as i16) as i32,
                     y: ((lparam >> 16) as i16) as i32,
                 };
-                st.img_view.minimap_dragging = false;
-                st.img_view.panning = false;
+                st_ref.img_view.minimap_dragging = false;
+                st_ref.img_view.panning = false;
+                drop(st_ref);
                 ReleaseCapture();
-                st.img_view.hover_pt = if pt_in_rect(&st.img_view.canvas_rc, pt) {
+                let Ok(mut st_ref) = rc.try_borrow_mut() else {
+                    return 0;
+                };
+                if st_ref.destroyed {
+                    return 0;
+                }
+                st_ref.img_view.hover_pt = if pt_in_rect(&st_ref.img_view.canvas_rc, pt) {
                     Some(pt)
                 } else {
                     None
@@ -4424,28 +4588,41 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
-            if st.vid_scrubbing {
+            if st_ref.vid_scrubbing {
                 let pt = POINT {
                     x: (lparam as i16) as i32,
                     y: ((lparam >> 16) as i16) as i32,
                 };
-                st.vid_scrubbing = false;
+                st_ref.vid_scrubbing = false;
+                drop(st_ref);
                 ReleaseCapture();
+                let Ok(mut st_ref) = rc.try_borrow_mut() else {
+                    return 0;
+                };
+                if st_ref.destroyed {
+                    return 0;
+                }
                 let mut cr: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut cr);
-                st.vid_mouse_inside = pt_in_rect(&cr, pt);
-                if let PreviewContent::Video(v) = &st.content {
-                    let hns = scrub_x_to_hns(&st.vid_scrub_rc, pt.x, v.meta.duration_hns);
-                    st.vid_scrub_preview_hns = None;
-                    st.video_ctrl.seek_hns(hns);
+                st_ref.vid_mouse_inside = pt_in_rect(&cr, pt);
+                if let PreviewContent::Video(v) = &st_ref.content {
+                    let hns = scrub_x_to_hns(&st_ref.vid_scrub_rc, pt.x, v.meta.duration_hns);
+                    st_ref.vid_scrub_preview_hns = None;
+                    st_ref.video_ctrl.seek_hns(hns);
                     InvalidateRect(hwnd, null(), 0);
                 }
                 return 0;
             }
-            if st.sel_dragging {
-                st.sel_dragging = false;
+            if st_ref.sel_dragging {
+                st_ref.sel_dragging = false;
+                drop(st_ref);
                 ReleaseCapture();
+                st_ref = match rc.try_borrow_mut() {
+                    Ok(s) if !s.destroyed => s,
+                    _ => return 0,
+                };
             }
+            let st = &mut *st_ref;
             let pt = POINT {
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
@@ -4481,7 +4658,8 @@ unsafe extern "system" fn preview_pane_wnd_proc(
                     let mt = st.current_mtime;
                     let shell_on = st.cfg_shell_enabled;
                     let max_kb = st.cfg_max_text_kb;
-                    start_preview_load(st, &p, (is_dir, sz, mt), shell_on, max_kb, true);
+                    drop(st_ref);
+                    start_preview_load(rc, &p, (is_dir, sz, mt), shell_on, max_kb, true);
                 }
             } else if pt_in_rect(&st.btn_img_loupe_rect, pt) {
                 let canvas_rc = st.img_view.canvas_rc;
@@ -4514,6 +4692,13 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_MBUTTONUP_MSG => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let st = &mut *st;
             let pt = POINT {
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
@@ -4531,19 +4716,35 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_RBUTTONUP => {
-            hide_pane_tip(st);
+            let is_img = {
+                let Ok(mut st) = rc.try_borrow_mut() else {
+                    return 0;
+                };
+                if st.destroyed {
+                    return 0;
+                }
+                hide_pane_tip(&mut st);
+                matches!(st.content, PreviewContent::Image(_))
+            };
             let pt = POINT {
                 x: (lparam as i16) as i32,
                 y: ((lparam >> 16) as i16) as i32,
             };
-            if matches!(st.content, PreviewContent::Image(_)) {
-                show_image_context_menu(st, pt);
+            if is_img {
+                show_image_context_menu(rc, pt);
             } else {
-                show_code_context_menu(st);
+                show_code_context_menu(rc);
             }
             0
         }
         WM_KEYDOWN => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let st = &mut *st;
             let vk = wparam as u32;
             let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
             let shift = (GetKeyState(0x10) as u16 & 0x8000) != 0;
@@ -4581,6 +4782,13 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEWHEEL => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let st = &mut *st;
             hide_pane_tip(st);
             let delta = ((wparam >> 16) as i16) as i32;
             let canvas_rc = st.img_view.canvas_rc;
@@ -4615,6 +4823,13 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_VSCROLL => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let st = &mut *st;
             hide_pane_tip(st);
             let code = (wparam & 0xFFFF) as i32;
             let mut si: SCROLLINFO = std::mem::zeroed();
@@ -4642,6 +4857,13 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_TIMER => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let st = &mut *st;
             if wparam == TIMER_VID_FLASH {
                 let _ = KillTimer(hwnd, TIMER_VID_FLASH);
                 if let PreviewContent::Video(v) = &mut st.content {
@@ -4657,6 +4879,13 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             0
         }
         WM_KILLFOCUS_PANE => {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return 0;
+            };
+            if st.destroyed {
+                return 0;
+            }
+            let st = &mut *st;
             hide_pane_tip(st);
             let mut dirty = false;
             if !st.img_view.panning
@@ -4678,33 +4907,54 @@ unsafe extern "system" fn preview_pane_wnd_proc(
             }
             0
         }
-        WM_NCDESTROY => {
-            let _ = KillTimer(hwnd, TIMER_VID_FLASH);
-            let _ = KillTimer(hwnd, TIMER_IMG_FLASH);
-            st.video_ctrl.shutdown();
-            st.img_view.clear_buffers();
-            release_back_buffer(st);
-            if let Some(mut sh) = st.shell_host.take() {
+        WM_DESTROY => {
+            let old_sh = if let Ok(mut st) = rc.try_borrow_mut() {
+                st.shell_host.take()
+            } else {
+                None
+            };
+            if let Some(mut sh) = old_sh {
                 sh.unload();
             }
-            if !st.hwnd_tip.is_null() {
-                DestroyWindow(st.hwnd_tip);
-                st.hwnd_tip = null_mut();
-            }
-            if !st.font_ui.is_null() {
-                DeleteObject(st.font_ui as _);
-            }
-            if !st.font_bold.is_null() {
-                DeleteObject(st.font_bold as _);
-            }
-            if !st.font_micro.is_null() {
-                DeleteObject(st.font_micro as _);
-            }
-            if !st.font_mono.is_null() {
-                DeleteObject(st.font_mono as _);
-            }
-            let _ = Box::from_raw(ptr);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_NCDESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = KillTimer(hwnd, TIMER_VID_FLASH);
+            let _ = KillTimer(hwnd, TIMER_IMG_FLASH);
+            let (old_sh, tip_hwnd) = if let Ok(mut st_ref) = rc.try_borrow_mut() {
+                let st = &mut *st_ref;
+                st.destroyed = true;
+                st.video_ctrl.shutdown();
+                st.img_view.clear_buffers();
+                release_back_buffer(st);
+                for f in [
+                    &mut st.font_ui,
+                    &mut st.font_bold,
+                    &mut st.font_micro,
+                    &mut st.font_mono,
+                ] {
+                    if !f.is_null() {
+                        DeleteObject(*f as _);
+                        *f = null_mut();
+                    }
+                }
+                let sh = st.shell_host.take();
+                let tip = st.hwnd_tip;
+                st.hwnd_tip = null_mut();
+                st.hwnd = null_mut();
+                st.hwnd_shell_host = null_mut();
+                (sh, tip)
+            } else {
+                (None, null_mut())
+            };
+            if let Some(mut sh) = old_sh {
+                sh.unload();
+            }
+            if !tip_hwnd.is_null() {
+                DestroyWindow(tip_hwnd);
+            }
+            drop(Rc::from_raw(user_ptr));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4730,7 +4980,7 @@ unsafe fn is_cursor_inside_pane(hwnd: HWND) -> bool {
 }
 
 unsafe fn start_preview_load(
-    st: &mut PaneState,
+    rc: &Rc<RefCell<PaneState>>,
     path: &Path,
     meta: (bool, u64, i64),
     shell_enabled: bool,
@@ -4738,83 +4988,115 @@ unsafe fn start_preview_load(
     force_reload: bool,
 ) {
     let (is_dir, size, mtime) = meta;
-    st.cfg_shell_enabled = shell_enabled;
-    st.cfg_max_text_kb = max_text_kb;
-
-    if !force_reload && st.current_path.as_deref() == Some(path) && st.current_is_dir == is_dir {
-        return;
-    }
-
-    hide_pane_tip(st);
-    st.video_ctrl.close();
-    st.vid_scrubbing = false;
-    st.vid_scrub_preview_hns = None;
-    st.vid_hot_btn = None;
-    st.vid_hot_scrub = false;
-    st.vid_mouse_inside = is_cursor_inside_pane(st.hwnd);
-    st.visual_rows.clear();
-    st.sel_anchor = None;
-    st.sel_caret = None;
-    st.sel_dragging = false;
-    st.img_view.reset_for_new_image();
-
-    if let Some(mut sh) = st.shell_host.take() {
-        sh.unload();
-    }
-    if !st.hwnd_shell_host.is_null() {
-        ShowWindow(st.hwnd_shell_host, SW_HIDE);
-    }
-
-    if !force_reload {
-        st.mode_override = PreviewModeOverride::Auto;
-    }
-    st.current_path = Some(path.to_path_buf());
-    st.current_is_dir = is_dir;
-    st.current_size = size;
-    st.current_mtime = mtime;
-    st.scroll_line = 0;
-
-    let gen = st.gen_slot.fetch_add(1, Ordering::AcqRel) + 1;
-    let kind = classify_preview_kind(path, is_dir);
     let clsid = if !is_dir {
         lookup_preview_handler_clsid(path)
     } else {
         None
     };
-    st.shell_available = clsid.is_some();
 
-    let try_shell = match st.mode_override {
-        PreviewModeOverride::ForceShell => clsid.is_some(),
-        PreviewModeOverride::ForceBuiltin => false,
-        PreviewModeOverride::Auto => shell_enabled && kind == PreviewKind::ShellDoc && clsid.is_some(),
+    let (old_sh, hwnd_sh, owner, try_shell, gen, body_rc, hwnd_pane) = {
+        let Ok(mut st) = rc.try_borrow_mut() else {
+            return;
+        };
+        if st.destroyed {
+            return;
+        }
+        st.cfg_shell_enabled = shell_enabled;
+        st.cfg_max_text_kb = max_text_kb;
+
+        if !force_reload && st.current_path.as_deref() == Some(path) && st.current_is_dir == is_dir {
+            return;
+        }
+
+        hide_pane_tip(&mut st);
+        st.video_ctrl.close();
+        st.vid_scrubbing = false;
+        st.vid_scrub_preview_hns = None;
+        st.vid_hot_btn = None;
+        st.vid_hot_scrub = false;
+        st.vid_mouse_inside = is_cursor_inside_pane(st.hwnd);
+        st.visual_rows.clear();
+        st.sel_anchor = None;
+        st.sel_caret = None;
+        st.sel_dragging = false;
+        st.img_view.reset_for_new_image();
+
+        let old_sh = st.shell_host.take();
+        if !force_reload {
+            st.mode_override = PreviewModeOverride::Auto;
+        }
+        st.current_path = Some(path.to_path_buf());
+        st.current_is_dir = is_dir;
+        st.current_size = size;
+        st.current_mtime = mtime;
+        st.scroll_line = 0;
+
+        let gen = st.gen_slot.fetch_add(1, Ordering::AcqRel) + 1;
+        let kind = classify_preview_kind(path, is_dir);
+        st.shell_available = clsid.is_some();
+
+        let try_shell = match st.mode_override {
+            PreviewModeOverride::ForceShell => clsid.is_some(),
+            PreviewModeOverride::ForceBuiltin => false,
+            PreviewModeOverride::Auto => shell_enabled && kind == PreviewKind::ShellDoc && clsid.is_some(),
+        };
+        let b = pane_body_rect(&st);
+        (old_sh, st.hwnd_shell_host, st.owner, try_shell, gen, b, st.hwnd)
     };
+
+    if let Some(mut sh) = old_sh {
+        sh.unload();
+    }
+    if !hwnd_sh.is_null() {
+        ShowWindow(hwnd_sh, SW_HIDE);
+    }
 
     if try_shell {
         if let Some(cid) = clsid {
-            let b = pane_body_rect(st);
-            let bw = (b.right - b.left).max(1);
-            let bh = (b.bottom - b.top).max(1);
-            MoveWindow(st.hwnd_shell_host, b.left, b.top, bw, bh, 1);
-            ShowWindow(st.hwnd_shell_host, SW_SHOW);
+            let bw = (body_rc.right - body_rc.left).max(1);
+            let bh = (body_rc.bottom - body_rc.top).max(1);
+            if !hwnd_sh.is_null() {
+                MoveWindow(hwnd_sh, body_rc.left, body_rc.top, bw, bh, 1);
+                ShowWindow(hwnd_sh, SW_SHOW);
+            }
             let rc_host = RECT { left: 0, top: 0, right: bw, bottom: bh };
-            if let Some(sh) = ShellPreviewHost::open(st.hwnd_shell_host, rc_host, path, &cid, st.owner) {
+            if let Some(mut sh) = ShellPreviewHost::open(hwnd_sh, rc_host, path, &cid, owner) {
+                let Ok(mut st) = rc.try_borrow_mut() else {
+                    sh.unload();
+                    return;
+                };
+                if st.destroyed || st.gen_slot.load(Ordering::Acquire) != gen {
+                    drop(st);
+                    sh.unload();
+                    return;
+                }
                 st.shell_host = Some(sh);
                 st.content = PreviewContent::ShellActive {
                     handler_name: String::from("Windows Preview"),
                 };
-                sync_pane_scrollbar(st);
+                sync_pane_scrollbar(&mut st);
                 InvalidateRect(st.hwnd, null(), 0);
                 return;
             }
-            ShowWindow(st.hwnd_shell_host, SW_HIDE);
+            if !hwnd_sh.is_null() {
+                ShowWindow(hwnd_sh, SW_HIDE);
+            }
         }
     }
 
+    let Ok(mut st_ref) = rc.try_borrow_mut() else {
+        return;
+    };
+    let st = &mut *st_ref;
+    if st.destroyed || st.gen_slot.load(Ordering::Acquire) != gen {
+        return;
+    }
+    let kind = classify_preview_kind(path, is_dir);
     let b = pane_body_rect(st);
     let max_dim = ((b.right - b.left).max(b.bottom - b.top).clamp(256, 1280)) as u32;
     st.content = PreviewContent::Loading;
     sync_pane_scrollbar(st);
-    InvalidateRect(st.hwnd, null(), 0);
+    InvalidateRect(hwnd_pane, null(), 0);
 
     if kind == PreviewKind::Video && !try_shell {
         st.video_ctrl.open(
@@ -4839,7 +5121,7 @@ unsafe fn start_preview_load(
 }
 
 pub struct PreviewPane {
-    state_ptr: *mut PaneState,
+    state: Rc<RefCell<PaneState>>,
 }
 
 impl PreviewPane {
@@ -4900,11 +5182,12 @@ impl PreviewPane {
             let video_ctrl = VideoController::new(parent);
             let pal = ThemePalette::for_mode(dark, Default::default());
             let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            let mut state = Box::new(PaneState {
+            let rc = Rc::new(RefCell::new(PaneState {
                 owner: parent,
                 hwnd: null_mut(),
                 hwnd_shell_host: null_mut(),
                 hwnd_tip: null_mut(),
+                destroyed: false,
                 close_cmd_id,
                 flip_side_cmd_id,
                 dark,
@@ -4983,8 +5266,8 @@ impl PreviewPane {
                 bb_old: null_mut(),
                 bb_w: 0,
                 bb_h: 0,
-            });
-            let raw_ptr = &mut *state as *mut PaneState;
+            }));
+            let mut init_rc = Some(Rc::clone(&rc));
             let cls = wide(CLS_PREVIEW_PANE);
             let hwnd = CreateWindowExW(
                 0,
@@ -4998,12 +5281,17 @@ impl PreviewPane {
                 parent,
                 id_child as HMENU,
                 hinst,
-                raw_ptr as *const _,
+                (&mut init_rc as *mut Option<Rc<RefCell<PaneState>>>) as *const c_void,
             );
             if hwnd.is_null() {
+                drop(init_rc);
                 return None;
             }
-            state.hwnd = hwnd;
+            if let Some(unused_rc) = init_rc.take() {
+                drop(unused_rc);
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
             apply_control_theme(hwnd, dark);
 
             let tip_cls = TOOLTIPS_CLASSW;
@@ -5033,7 +5321,6 @@ impl PreviewPane {
                 SendMessageW(htip, TTM_SETMAXTIPWIDTH, 0, scale(540, dpi) as LPARAM);
                 apply_control_theme(htip, dark);
             }
-            state.hwnd_tip = htip;
 
             let cls_host = wide(CLS_SHELL_HOST);
             let hhost = CreateWindowExW(
@@ -5050,40 +5337,72 @@ impl PreviewPane {
                 hinst,
                 null(),
             );
-            state.hwnd_shell_host = hhost;
-            std::mem::forget(state);
-            Some(Self { state_ptr: raw_ptr })
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                if st.destroyed {
+                    drop(st);
+                    if !htip.is_null() {
+                        DestroyWindow(htip);
+                    }
+                    return None;
+                }
+                st.hwnd = hwnd;
+                st.hwnd_tip = htip;
+                st.hwnd_shell_host = hhost;
+            }
+            Some(Self { state: rc })
         }
     }
 
     pub fn hwnd(&self) -> HWND {
-        unsafe { (*self.state_ptr).hwnd }
+        self.state
+            .try_borrow()
+            .ok()
+            .filter(|st| !st.destroyed)
+            .map_or(null_mut(), |st| st.hwnd)
     }
 
     pub fn set_text_opts(&mut self, word_wrap: bool, hover_full_line: bool) {
         unsafe {
-            let st = &mut *self.state_ptr;
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if st.destroyed {
+                return;
+            }
             let wrap_changed = st.word_wrap != word_wrap;
             st.word_wrap = word_wrap;
             st.hover_full_line = hover_full_line;
             if !hover_full_line {
-                hide_pane_tip(st);
+                hide_pane_tip(&mut st);
             }
             if wrap_changed && matches!(st.content, PreviewContent::Code { .. }) {
-                rebuild_visual_rows(st);
-                sync_pane_scrollbar(st);
+                rebuild_visual_rows(&mut st);
+                sync_pane_scrollbar(&mut st);
             }
             InvalidateRect(st.hwnd, null(), 0);
         }
     }
 
     pub fn copy_selection_to_clipboard(&self) -> bool {
-        unsafe { copy_selection_inner(&*self.state_ptr) }
+        unsafe {
+            let Ok(st) = self.state.try_borrow() else {
+                return false;
+            };
+            if st.destroyed {
+                return false;
+            }
+            copy_selection_inner(&st)
+        }
     }
 
     pub fn select_all(&mut self) {
         unsafe {
-            let st = &mut *self.state_ptr;
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if st.destroyed {
+                return;
+            }
             if let PreviewContent::Code { plain_lines, .. } = &st.content {
                 if !plain_lines.is_empty() {
                     let last = plain_lines.len() - 1;
@@ -5098,7 +5417,12 @@ impl PreviewPane {
 
     pub fn clear_selection(&mut self) {
         unsafe {
-            let st = &mut *self.state_ptr;
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if st.destroyed {
+                return;
+            }
             if st.sel_anchor.is_some() || st.sel_caret.is_some() {
                 st.sel_anchor = None;
                 st.sel_caret = None;
@@ -5108,67 +5432,89 @@ impl PreviewPane {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        unsafe {
-            ShowWindow((*self.state_ptr).hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        let hwnd = self.hwnd();
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            }
         }
     }
 
     pub fn resize(&self, x: i32, y: i32, w: i32, h: i32) {
-        unsafe {
-            let hwnd = (*self.state_ptr).hwnd;
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            );
-            InvalidateRect(hwnd, null(), 0);
+        let hwnd = self.hwnd();
+        if !hwnd.is_null() {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
     }
 
     pub fn update_theme(&mut self, dark: bool, dpi: u32, i18n: &I18n) {
         unsafe {
-            let st = &mut *self.state_ptr;
-            st.dark = dark;
-            st.dpi = dpi;
-            st.pal = ThemePalette::for_mode(dark, Default::default());
-            if !st.font_ui.is_null() {
-                DeleteObject(st.font_ui as _);
+            let (hwnd, hwnd_tip, old_fonts) = {
+                let Ok(mut st) = self.state.try_borrow_mut() else {
+                    return;
+                };
+                if st.destroyed {
+                    return;
+                }
+                hide_pane_tip(&mut st);
+                let new_ui = create_ui_font(dpi);
+                let new_bold = create_ui_font_bold(dpi);
+                let new_micro = create_micro_font_bold(dpi);
+                let new_mono = create_mono_font(dpi);
+                if !st.hwnd_tip.is_null() && !new_ui.is_null() {
+                    SendMessageW(st.hwnd_tip, WM_SETFONT, new_ui as WPARAM, 0);
+                }
+                let old_fonts = [st.font_ui, st.font_bold, st.font_micro, st.font_mono];
+                st.font_ui = new_ui;
+                st.font_bold = new_bold;
+                st.font_micro = new_micro;
+                st.font_mono = new_mono;
+                st.dark = dark;
+                st.dpi = dpi;
+                st.pal = ThemePalette::for_mode(dark, Default::default());
+                st.line_height = scale(16, dpi);
+                st.txt_empty = i18n.t("preview.empty").to_string();
+                st.txt_loading = i18n.t("preview.loading").to_string();
+                st.txt_truncated = i18n.t("preview.truncated").to_string();
+                st.txt_shell_lbl = i18n.t("preview.btn.shell").to_string();
+                st.txt_builtin_lbl = i18n.t("preview.btn.builtin").to_string();
+                st.txt_folder_lbl = i18n.t("preview.folder").to_string();
+                st.is_zh = i18n.lang_code().starts_with("zh");
+                if matches!(st.content, PreviewContent::Code { .. }) {
+                    rebuild_visual_rows(&mut st);
+                }
+                (st.hwnd, st.hwnd_tip, old_fonts)
+            };
+
+            if !hwnd.is_null() {
+                apply_control_theme(hwnd, dark);
             }
-            if !st.font_bold.is_null() {
-                DeleteObject(st.font_bold as _);
+            if !hwnd_tip.is_null() {
+                apply_control_theme(hwnd_tip, dark);
+                SendMessageW(hwnd_tip, TTM_SETMAXTIPWIDTH, 0, scale(540, dpi) as LPARAM);
             }
-            if !st.font_micro.is_null() {
-                DeleteObject(st.font_micro as _);
+            for f in old_fonts {
+                if !f.is_null() {
+                    DeleteObject(f as _);
+                }
             }
-            if !st.font_mono.is_null() {
-                DeleteObject(st.font_mono as _);
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                if !st.destroyed {
+                    sync_pane_scrollbar(&mut st);
+                    InvalidateRect(st.hwnd, null(), 0);
+                }
             }
-            st.font_ui = create_ui_font(dpi);
-            st.font_bold = create_ui_font_bold(dpi);
-            st.font_micro = create_micro_font_bold(dpi);
-            st.font_mono = create_mono_font(dpi);
-            st.line_height = scale(16, dpi);
-            st.txt_empty = i18n.t("preview.empty").to_string();
-            st.txt_loading = i18n.t("preview.loading").to_string();
-            st.txt_truncated = i18n.t("preview.truncated").to_string();
-            st.txt_shell_lbl = i18n.t("preview.btn.shell").to_string();
-            st.txt_builtin_lbl = i18n.t("preview.btn.builtin").to_string();
-            st.txt_folder_lbl = i18n.t("preview.folder").to_string();
-            st.is_zh = i18n.lang_code().starts_with("zh");
-            apply_control_theme(st.hwnd, dark);
-            if !st.hwnd_tip.is_null() {
-                apply_control_theme(st.hwnd_tip, dark);
-                SendMessageW(st.hwnd_tip, TTM_SETMAXTIPWIDTH, 0, scale(540, dpi) as LPARAM);
-            }
-            if matches!(st.content, PreviewContent::Code { .. }) {
-                rebuild_visual_rows(st);
-            }
-            sync_pane_scrollbar(st);
-            InvalidateRect(st.hwnd, null(), 0);
         }
     }
 
@@ -5182,9 +5528,8 @@ impl PreviewPane {
         force_reload: bool,
     ) {
         unsafe {
-            let st = &mut *self.state_ptr;
             start_preview_load(
-                st,
+                &self.state,
                 path,
                 (is_dir, size, mtime),
                 cfg.preview_shell_handler,
@@ -5196,7 +5541,12 @@ impl PreviewPane {
 
     pub fn apply_worker_result(&mut self, res: PreviewWorkerResult) {
         unsafe {
-            let st = &mut *self.state_ptr;
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if st.destroyed {
+                return;
+            }
             if res.gen != st.gen_slot.load(Ordering::Acquire) {
                 return;
             }
@@ -5206,7 +5556,7 @@ impl PreviewPane {
             if !st.hwnd_shell_host.is_null() {
                 ShowWindow(st.hwnd_shell_host, SW_HIDE);
             }
-            hide_pane_tip(st);
+            hide_pane_tip(&mut st);
             st.sel_anchor = None;
             st.sel_caret = None;
             st.sel_dragging = false;
@@ -5223,55 +5573,69 @@ impl PreviewPane {
                 }
             }
             st.scroll_line = 0;
-            rebuild_visual_rows(st);
-            sync_pane_scrollbar(st);
+            rebuild_visual_rows(&mut st);
+            sync_pane_scrollbar(&mut st);
             InvalidateRect(st.hwnd, null(), 0);
         }
     }
 
     pub fn unload_and_clear(&mut self) {
         unsafe {
-            let st = &mut *self.state_ptr;
-            if !st.hwnd.is_null() {
-                let _ = KillTimer(st.hwnd, TIMER_VID_FLASH);
-                let _ = KillTimer(st.hwnd, TIMER_IMG_FLASH);
-            }
-            st.gen_slot.fetch_add(1, Ordering::AcqRel);
-            st.video_ctrl.close();
-            st.img_view.clear_buffers();
-            st.vid_scrubbing = false;
-            st.vid_scrub_preview_hns = None;
-            st.vid_hot_btn = None;
-            st.vid_hot_scrub = false;
-            st.vid_mouse_inside = is_cursor_inside_pane(st.hwnd);
-            if let Some(mut sh) = st.shell_host.take() {
+            let (old_sh, hwnd_sh) = {
+                let Ok(mut st) = self.state.try_borrow_mut() else {
+                    return;
+                };
+                if st.destroyed {
+                    return;
+                }
+                if !st.hwnd.is_null() {
+                    let _ = KillTimer(st.hwnd, TIMER_VID_FLASH);
+                    let _ = KillTimer(st.hwnd, TIMER_IMG_FLASH);
+                }
+                st.gen_slot.fetch_add(1, Ordering::AcqRel);
+                st.video_ctrl.close();
+                st.img_view.clear_buffers();
+                st.vid_scrubbing = false;
+                st.vid_scrub_preview_hns = None;
+                st.vid_hot_btn = None;
+                st.vid_hot_scrub = false;
+                st.vid_mouse_inside = is_cursor_inside_pane(st.hwnd);
+                let old_sh = st.shell_host.take();
+                hide_pane_tip(&mut st);
+                st.current_path = None;
+                st.shell_available = false;
+                st.scroll_line = 0;
+                st.visual_rows.clear();
+                st.visual_rows.shrink_to_fit();
+                st.sel_anchor = None;
+                st.sel_caret = None;
+                st.sel_dragging = false;
+                st.content = PreviewContent::Empty;
+                release_back_buffer(&mut st);
+                (old_sh, st.hwnd_shell_host)
+            };
+            if let Some(mut sh) = old_sh {
                 sh.unload();
             }
-            if !st.hwnd_shell_host.is_null() {
-                ShowWindow(st.hwnd_shell_host, SW_HIDE);
+            if !hwnd_sh.is_null() {
+                ShowWindow(hwnd_sh, SW_HIDE);
             }
-            hide_pane_tip(st);
-            st.current_path = None;
-            st.shell_available = false;
-            st.scroll_line = 0;
-            st.visual_rows.clear();
-            st.visual_rows.shrink_to_fit();
-            st.sel_anchor = None;
-            st.sel_caret = None;
-            st.sel_dragging = false;
-            st.content = PreviewContent::Empty;
-            release_back_buffer(st);
-            sync_pane_scrollbar(st);
-            InvalidateRect(st.hwnd, null(), 0);
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                if !st.destroyed {
+                    sync_pane_scrollbar(&mut st);
+                    InvalidateRect(st.hwnd, null(), 0);
+                }
+            }
         }
     }
 
     pub fn unload_and_shutdown(&mut self) {
         self.unload_and_clear();
-        unsafe {
-            let st = &mut *self.state_ptr;
-            st.video_ctrl.shutdown();
-            let _ = st.tx.send(PreviewWorkerMsg::Reclaim);
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            if !st.destroyed {
+                st.video_ctrl.shutdown();
+                let _ = st.tx.send(PreviewWorkerMsg::Reclaim);
+            }
         }
     }
 
@@ -5280,8 +5644,10 @@ impl PreviewPane {
             self.unload_and_shutdown();
             return;
         }
-        unsafe {
-            let st = &mut *self.state_ptr;
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            if st.destroyed {
+                return;
+            }
             match &st.content {
                 PreviewContent::Video(v) => {
                     if !v.playing {
@@ -5297,22 +5663,32 @@ impl PreviewPane {
     }
 
     pub fn is_empty(&self) -> bool {
-        unsafe { matches!((*self.state_ptr).content, PreviewContent::Empty) }
+        self.state
+            .try_borrow()
+            .ok()
+            .filter(|st| !st.destroyed)
+            .is_some_and(|st| matches!(st.content, PreviewContent::Empty))
     }
 
     pub fn update_shortcuts(&mut self, flip_shortcut: &str, close_shortcut: &str, is_zh: bool) {
-        unsafe {
-            let st = &mut *self.state_ptr;
-            st.sc_flip_dock = flip_shortcut.to_string();
-            st.sc_close_preview = close_shortcut.to_string();
-            st.is_zh = is_zh;
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            if !st.destroyed {
+                st.sc_flip_dock = flip_shortcut.to_string();
+                st.sc_close_preview = close_shortcut.to_string();
+                st.is_zh = is_zh;
+            }
         }
     }
 
     pub fn on_main_deactivate(&mut self) {
         unsafe {
-            let st = &mut *self.state_ptr;
-            hide_pane_tip(st);
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if st.destroyed {
+                return;
+            }
+            hide_pane_tip(&mut st);
             let mut dirty = false;
             if !st.img_view.panning
                 && !st.img_view.minimap_dragging
@@ -5334,24 +5710,53 @@ impl PreviewPane {
     }
 
     pub fn is_video_active(&self) -> bool {
-        unsafe { matches!((*self.state_ptr).content, PreviewContent::Video(_)) }
+        self.state
+            .try_borrow()
+            .ok()
+            .filter(|st| !st.destroyed)
+            .is_some_and(|st| matches!(st.content, PreviewContent::Video(_)))
     }
 
     pub fn handle_video_key(&mut self, vk: u16, ctrl: bool) -> bool {
-        unsafe { handle_video_key_inner(&mut *self.state_ptr, vk, ctrl) }
+        unsafe {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return false;
+            };
+            if st.destroyed {
+                return false;
+            }
+            handle_video_key_inner(&mut st, vk, ctrl)
+        }
     }
 
     pub fn is_image_active(&self) -> bool {
-        unsafe { matches!((*self.state_ptr).content, PreviewContent::Image(_)) }
+        self.state
+            .try_borrow()
+            .ok()
+            .filter(|st| !st.destroyed)
+            .is_some_and(|st| matches!(st.content, PreviewContent::Image(_)))
     }
 
     pub fn handle_image_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
-        unsafe { handle_image_key_inner(&mut *self.state_ptr, vk, ctrl, shift) }
+        unsafe {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return false;
+            };
+            if st.destroyed {
+                return false;
+            }
+            handle_image_key_inner(&mut st, vk, ctrl, shift)
+        }
     }
 
     pub fn apply_video_event(&mut self, ev: VideoEvent) {
         unsafe {
-            let st = &mut *self.state_ptr;
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if st.destroyed {
+                return;
+            }
             let cur_gen = st.gen_slot.load(Ordering::Acquire);
             match ev {
                 VideoEvent::Opened {
@@ -5374,7 +5779,7 @@ impl PreviewPane {
                         eof: false,
                         copied_flash_until: None,
                     });
-                    sync_pane_scrollbar(st);
+                    sync_pane_scrollbar(&mut st);
                     InvalidateRect(st.hwnd, null(), 0);
                 }
                 VideoEvent::Frame {
@@ -5415,7 +5820,7 @@ impl PreviewPane {
                     if gen != cur_gen || st.current_path.as_deref() != Some(path.as_path()) {
                         return;
                     }
-                    let b = pane_body_rect(st);
+                    let b = pane_body_rect(&st);
                     let max_dim = ((b.right - b.left).max(b.bottom - b.top).clamp(256, 1280)) as u32;
                     let _ = st.tx.send(PreviewWorkerMsg::Load(PreviewWorkerReq {
                         gen,

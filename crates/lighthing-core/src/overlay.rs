@@ -291,6 +291,7 @@ pub struct DeltaOverlay {
     snap: DeltaSnapshot,
     added_by_path: HashTable<usize>,
     added_ancestor_counts: HashMap<u64, u32>,
+    base_sig: u64,
 }
 
 impl Deref for DeltaOverlay {
@@ -308,7 +309,16 @@ impl DeltaOverlay {
             snap: DeltaSnapshot::new(base_entries),
             added_by_path: HashTable::new(),
             added_ancestor_counts: HashMap::new(),
+            base_sig: 0,
         }
+    }
+
+    pub fn base_signature(&self) -> u64 {
+        self.base_sig
+    }
+
+    pub fn set_base_signature(&mut self, sig: u64) {
+        self.base_sig = sig;
     }
 
     pub fn snapshot(&self) -> DeltaSnapshot {
@@ -316,6 +326,11 @@ impl DeltaOverlay {
     }
 
     pub fn reset_for_base(&mut self, base_entries: usize) {
+        self.reset_for_base_with_sig(base_entries, 0);
+    }
+
+    pub fn reset_for_base_with_sig(&mut self, base_entries: usize, base_sig: u64) {
+        self.base_sig = base_sig;
         let num_tomb_chunks = base_entries.div_ceil(1 << TOMB_CHUNK_SHIFT);
         self.snap.tombstone_chunks = Arc::new(vec![None; num_tomb_chunks]);
         self.snap.base_entries = base_entries;
@@ -630,6 +645,15 @@ impl SharedOverlay {
 
     pub fn reset_for_base(&self, base_entries: usize) {
         self.mutate(|ov| ov.reset_for_base(base_entries));
+    }
+
+    pub fn set_base_signature(&self, sig: u64) {
+        let mut g = self.writer.lock().unwrap();
+        g.set_base_signature(sig);
+    }
+
+    pub fn reset_for_base_with_sig(&self, base_entries: usize, base_sig: u64) {
+        self.mutate(|ov| ov.reset_for_base_with_sig(base_entries, base_sig));
     }
 }
 

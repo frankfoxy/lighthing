@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -39,6 +39,7 @@ const MF_SOURCE_READER_MEDIASOURCE: u32 = 0xFFFF_FFFF;
 
 const MF_SOURCE_READERF_ERROR: u32 = 0x1;
 const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
+const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED: u32 = 0x20;
 
 const MAX_HISTORY_FRAMES: usize = 20;
 const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
@@ -70,8 +71,12 @@ const MF_MEDIA_TYPE_AUDIO: GUID = GUID::from_u128(0x73647561_0000_0010_8000_00aa
 const MF_VIDEO_FORMAT_RGB32: GUID = GUID::from_u128(0x00000016_0000_0010_8000_00aa00389b71);
 const MF_AUDIO_FORMAT_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 
+#[link(name = "ole32")]
+extern "system" {
+    fn PropVariantClear(pvar: *mut PropVariant) -> i32;
+}
+
 #[repr(C)]
-#[derive(Clone, Copy)]
 struct PropVariant {
     vt: u16,
     r1: u16,
@@ -104,10 +109,20 @@ impl PropVariant {
         }
     }
 
-    fn as_i64(self) -> Option<i64> {
+    fn as_i64(&self) -> Option<i64> {
         match self.vt {
             20 | 21 => Some(self.val),
             _ => None,
+        }
+    }
+}
+
+impl Drop for PropVariant {
+    fn drop(&mut self) {
+        if self.vt != 0 {
+            unsafe {
+                let _ = PropVariantClear(self);
+            }
         }
     }
 }
@@ -130,7 +145,7 @@ struct IMFAttributesVtbl {
     get_uint32: unsafe extern "system" fn(*mut c_void, *const GUID, *mut u32) -> i32,
     get_uint64: unsafe extern "system" fn(*mut c_void, *const GUID, *mut u64) -> i32,
     _get_double: *const c_void,
-    _get_guid: *const c_void,
+    get_guid: unsafe extern "system" fn(*mut c_void, *const GUID, *mut GUID) -> i32,
     _get_str_len: *const c_void,
     _get_str: *const c_void,
     _get_alloc_str: *const c_void,
@@ -169,6 +184,9 @@ struct IMF2DBufferVtbl {
     base: IUnknownVtbl,
     lock_2d: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut i32) -> i32,
     unlock_2d: unsafe extern "system" fn(*mut c_void) -> i32,
+    _get_scanline0_and_pitch: *const c_void,
+    _is_contiguous_format: *const c_void,
+    get_contiguous_length: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
 }
 
 #[repr(C)]
@@ -400,7 +418,7 @@ impl VideoController {
                 .is_some_and(|a| a.load(Ordering::Acquire))
     }
 
-    fn ensure_worker(&mut self) -> &mpsc::Sender<VideoCmd> {
+    fn ensure_worker(&mut self) -> Option<&mpsc::Sender<VideoCmd>> {
         let stale = self
             .alive
             .as_ref()
@@ -414,13 +432,18 @@ impl VideoController {
             let alive = Arc::new(AtomicBool::new(true));
             let alive_bg = Arc::clone(&alive);
             let owner_val = self.owner as isize;
-            let _ = thread::Builder::new()
+            if thread::Builder::new()
                 .name(String::from("lighthing-video"))
-                .spawn(move || video_worker_loop(owner_val as HWND, rx, alive_bg));
-            self.tx = Some(tx);
-            self.alive = Some(alive);
+                .spawn(move || video_worker_loop(owner_val as HWND, rx, alive_bg))
+                .is_ok()
+            {
+                self.tx = Some(tx);
+                self.alive = Some(alive);
+            } else {
+                return None;
+            }
         }
-        self.tx.as_ref().expect("video worker sender initialized")
+        self.tx.as_ref()
     }
 
     pub fn open(&mut self, gen: u64, path: PathBuf, max_dim: u32, muted: bool, speed: f32) {
@@ -431,12 +454,15 @@ impl VideoController {
             muted,
             speed,
         };
-        let tx = self.ensure_worker();
+        let Some(tx) = self.ensure_worker() else {
+            return;
+        };
         if let Err(mpsc::SendError(retry_cmd)) = tx.send(cmd) {
             self.tx = None;
             self.alive = None;
-            let tx2 = self.ensure_worker();
-            let _ = tx2.send(retry_cmd);
+            if let Some(tx2) = self.ensure_worker() {
+                let _ = tx2.send(retry_cmd);
+            }
         }
     }
 
@@ -519,8 +545,8 @@ struct AudioFormatInfo {
 }
 
 struct QueuedWaveChunk {
-    hdr: Box<WAVEHDR>,
-    _data: Vec<u8>,
+    hdr: *mut WAVEHDR,
+    data: *mut [u8],
 }
 
 struct WaveOutAudio {
@@ -562,42 +588,65 @@ impl WaveOutAudio {
         })
     }
 
+    unsafe fn free_chunk(chunk: QueuedWaveChunk) {
+        drop(Box::from_raw(chunk.hdr));
+        drop(Box::from_raw(chunk.data));
+    }
+
     fn drain_done(&mut self) {
         while let Some(front) = self.queue.front() {
-            if (front.hdr.dwFlags & WHDR_DONE) == 0 {
+            let flags = unsafe {
+                AtomicU32::from_ptr(std::ptr::addr_of_mut!((*front.hdr).dwFlags))
+                    .load(Ordering::Acquire)
+            };
+            if (flags & WHDR_DONE) == 0 {
                 break;
             }
-            let mut item = self.queue.pop_front().unwrap();
-            unsafe {
+            let unprep = unsafe {
                 waveOutUnprepareHeader(
                     self.hwo,
-                    &mut *item.hdr,
+                    front.hdr,
                     std::mem::size_of::<WAVEHDR>() as u32,
-                );
+                )
+            };
+            if unprep != 0 {
+                break;
+            }
+            if let Some(item) = self.queue.pop_front() {
+                unsafe { Self::free_chunk(item) };
             }
         }
     }
 
     fn write_pcm(&mut self, bytes: &[u8], speed: f32) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.hwo.is_null() {
             return;
         }
         self.drain_done();
         if self.queue.len() >= 24 {
             return;
         }
-        let payload = if self.fmt.bits_per_sample == 16 && (speed - 1.0).abs() > 0.05 {
+        let mut payload = if self.fmt.bits_per_sample == 16 && (speed - 1.0).abs() > 0.05 {
             resample_pcm16(bytes, self.fmt.channels as usize, speed)
         } else {
             bytes.to_vec()
         };
+        let block_align = ((self.fmt.channels as usize).max(1)
+            * ((self.fmt.bits_per_sample as usize / 8).max(1)))
+        .max(1);
+        let aligned_len = (payload.len() / block_align) * block_align;
+        payload.truncate(aligned_len);
         if payload.is_empty() {
             return;
         }
-        let mut data = payload;
-        let len = data.len() as u32;
-        let mut hdr = Box::new(WAVEHDR {
-            lpData: data.as_mut_ptr() as PSTR,
+        let len = match u32::try_from(payload.len()) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let data_raw = Box::into_raw(payload.into_boxed_slice());
+        let data_ptr = data_raw as *mut u8;
+        let hdr_raw = Box::into_raw(Box::new(WAVEHDR {
+            lpData: data_ptr as PSTR,
             dwBufferLength: len,
             dwBytesRecorded: 0,
             dwUser: 0,
@@ -605,46 +654,92 @@ impl WaveOutAudio {
             dwLoops: 0,
             lpNext: null_mut(),
             reserved: 0,
-        });
+        }));
         unsafe {
-            if waveOutPrepareHeader(self.hwo, &mut *hdr, std::mem::size_of::<WAVEHDR>() as u32) == 0
+            if waveOutPrepareHeader(self.hwo, hdr_raw, std::mem::size_of::<WAVEHDR>() as u32) == 0
             {
-                if waveOutWrite(self.hwo, &mut *hdr, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
-                    self.queue.push_back(QueuedWaveChunk { hdr, _data: data });
+                if waveOutWrite(self.hwo, hdr_raw, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
+                    self.queue.push_back(QueuedWaveChunk {
+                        hdr: hdr_raw,
+                        data: data_raw,
+                    });
                 } else {
-                    waveOutUnprepareHeader(
+                    let _ = waveOutUnprepareHeader(
                         self.hwo,
-                        &mut *hdr,
+                        hdr_raw,
                         std::mem::size_of::<WAVEHDR>() as u32,
                     );
+                    Self::free_chunk(QueuedWaveChunk {
+                        hdr: hdr_raw,
+                        data: data_raw,
+                    });
                 }
+            } else {
+                Self::free_chunk(QueuedWaveChunk {
+                    hdr: hdr_raw,
+                    data: data_raw,
+                });
             }
         }
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> bool {
+        if self.hwo.is_null() {
+            return true;
+        }
         unsafe {
-            waveOutReset(self.hwo);
-            while let Some(mut item) = self.queue.pop_front() {
-                waveOutUnprepareHeader(
-                    self.hwo,
-                    &mut *item.hdr,
-                    std::mem::size_of::<WAVEHDR>() as u32,
-                );
+            let _ = waveOutReset(self.hwo);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.queue.is_empty() {
+            let mut drained_any = false;
+            while let Some(front) = self.queue.front() {
+                let flags = unsafe {
+                    AtomicU32::from_ptr(std::ptr::addr_of_mut!((*front.hdr).dwFlags))
+                        .load(Ordering::Acquire)
+                };
+                if (flags & WHDR_DONE) == 0 {
+                    break;
+                }
+                let unprep = unsafe {
+                    waveOutUnprepareHeader(
+                        self.hwo,
+                        front.hdr,
+                        std::mem::size_of::<WAVEHDR>() as u32,
+                    )
+                };
+                if unprep == 0 {
+                    if let Some(item) = self.queue.pop_front() {
+                        unsafe { Self::free_chunk(item) };
+                    }
+                    drained_any = true;
+                } else {
+                    break;
+                }
+            }
+            if self.queue.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            if !drained_any {
+                thread::sleep(Duration::from_millis(2));
             }
         }
+        // If a hung audio driver still holds buffers after timeout, leak them rather than UAF.
+        let all_drained = self.queue.is_empty();
+        self.queue.clear();
+        all_drained
     }
 }
 
 impl Drop for WaveOutAudio {
     fn drop(&mut self) {
-        self.reset();
-        if !self.hwo.is_null() {
+        let all_drained = self.reset();
+        if all_drained && !self.hwo.is_null() {
             unsafe {
-                waveOutClose(self.hwo);
+                let _ = waveOutClose(self.hwo);
             }
-            self.hwo = null_mut();
         }
+        self.hwo = null_mut();
     }
 }
 
@@ -674,7 +769,10 @@ fn resample_pcm16(input: &[u8], channels: usize, speed: f32) -> Vec<u8> {
     out
 }
 
-pub fn scale_and_rotate_bgra(
+/// # Safety
+/// `scan0` must remain valid and readable across `src_h` rows separated by signed byte stride
+/// `pitch`, with at least `src_w * 4` valid bytes per row.
+pub unsafe fn scale_and_rotate_bgra(
     scan0: *const u8,
     pitch: i32,
     src_w: u32,
@@ -682,7 +780,14 @@ pub fn scale_and_rotate_bgra(
     max_dim: u32,
     rotation_cw: u32,
 ) -> Option<DecodedImage> {
-    if scan0.is_null() || src_w == 0 || src_h == 0 || pitch == 0 {
+    let min_row_bytes = (src_w as u64).checked_mul(4)?;
+    if scan0.is_null()
+        || src_w == 0
+        || src_h == 0
+        || pitch == 0
+        || pitch == i32::MIN
+        || (pitch.unsigned_abs() as u64) < min_row_bytes
+    {
         return None;
     }
     let rot = match rotation_cw {
@@ -781,6 +886,17 @@ impl MfVideoDecoder {
             let reader = ComPtr::<IMFSourceReaderVtbl>::from_raw(raw_reader)?;
 
             let rotation_cw = read_video_rotation(&reader);
+
+            let _ = (reader.vtbl().set_stream_selection)(
+                reader.raw,
+                MF_SOURCE_READER_ALL_STREAMS,
+                0,
+            );
+            let _ = (reader.vtbl().set_stream_selection)(
+                reader.raw,
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                1,
+            );
 
             // Configure RGB32 output on first video stream
             let mut raw_vmt: *mut c_void = null_mut();
@@ -906,6 +1022,20 @@ impl MfVideoDecoder {
         if hr < 0 || (flags & MF_SOURCE_READERF_ERROR) != 0 {
             return ReadSampleOutcome::Error;
         }
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0 {
+            if let Some((w, h, _fn, _fd, stride)) = unsafe { read_video_type_info(&self.reader) } {
+                self.src_w = w;
+                self.src_h = h;
+                self.default_stride = stride;
+                let (ow, oh) = if self.rotation_cw == 90 || self.rotation_cw == 270 {
+                    (h, w)
+                } else {
+                    (w, h)
+                };
+                self.meta.orig_width = ow;
+                self.meta.orig_height = oh;
+            }
+        }
         let sample = unsafe { ComPtr::<IMFSampleVtbl>::from_raw(raw_sample) };
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 && sample.is_none() {
             return ReadSampleOutcome::Eof;
@@ -914,14 +1044,14 @@ impl MfVideoDecoder {
             return ReadSampleOutcome::EmptyTick;
         };
 
-        let is_video = if any_stream && self.audio_enabled {
-            unsafe { is_video_stream(&self.reader, actual_stream) }
+        let major = if any_stream && self.audio_enabled {
+            unsafe { classify_stream_major(&self.reader, actual_stream) }
         } else {
-            true
+            StreamMajor::Video
         };
 
-        if is_video {
-            match unsafe {
+        match major {
+            StreamMajor::Video => match unsafe {
                 extract_sample_image(
                     &smp,
                     self.src_w,
@@ -933,14 +1063,20 @@ impl MfVideoDecoder {
             } {
                 Some(img) => ReadSampleOutcome::Video(pts_hns.max(0), img),
                 None => ReadSampleOutcome::EmptyTick,
-            }
-        } else {
-            match unsafe { extract_audio_pcm(&smp) } {
+            },
+            StreamMajor::Audio => match unsafe { extract_audio_pcm(&smp) } {
                 Some(bytes) => ReadSampleOutcome::Audio(bytes),
                 None => ReadSampleOutcome::EmptyTick,
-            }
+            },
+            StreamMajor::Other => ReadSampleOutcome::EmptyTick,
         }
     }
+}
+
+enum StreamMajor {
+    Video,
+    Audio,
+    Other,
 }
 
 enum ReadSampleOutcome {
@@ -989,6 +1125,9 @@ unsafe fn read_video_type_info(
     }
     let w = (sz >> 32) as u32;
     let h = (sz & 0xFFFF_FFFF) as u32;
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return None;
+    }
 
     let mut fps_u64 = 0u64;
     let (fps_num, fps_den) = if (mt.vtbl().get_uint64)(mt.raw, &MF_MT_FRAME_RATE, &mut fps_u64)
@@ -1012,17 +1151,27 @@ unsafe fn read_video_type_info(
     Some((w, h, fps_num, fps_den, default_stride))
 }
 
-unsafe fn is_video_stream(reader: &ComPtr<IMFSourceReaderVtbl>, stream_idx: u32) -> bool {
+unsafe fn classify_stream_major(reader: &ComPtr<IMFSourceReaderVtbl>, stream_idx: u32) -> StreamMajor {
     let mut raw_mt: *mut c_void = null_mut();
     if (reader.vtbl().get_current_media_type)(reader.raw, stream_idx, &mut raw_mt) < 0 {
-        return false;
+        return StreamMajor::Other;
     }
     let Some(mt) = ComPtr::<IMFAttributesVtbl>::from_raw(raw_mt) else {
-        return false;
+        return StreamMajor::Other;
     };
-    // Compare using get_uint64? Use GetGUID at slot 10? Wait: we keep IMFAttributes get_uint64; let's check via frame size presence
-    let mut sz = 0u64;
-    (mt.vtbl().get_uint64)(mt.raw, &MF_MT_FRAME_SIZE, &mut sz) >= 0 && sz > 0
+    let guid_eq = |a: GUID, b: GUID| {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    };
+    let mut major = GUID_NULL;
+    if (mt.vtbl().get_guid)(mt.raw, &MF_MT_MAJOR_TYPE, &mut major) >= 0 {
+        if guid_eq(major, MF_MEDIA_TYPE_VIDEO) {
+            return StreamMajor::Video;
+        }
+        if guid_eq(major, MF_MEDIA_TYPE_AUDIO) {
+            return StreamMajor::Audio;
+        }
+    }
+    StreamMajor::Other
 }
 
 unsafe fn configure_audio_pcm(
@@ -1092,16 +1241,31 @@ unsafe fn extract_sample_image(
     }
     let buf = ComPtr::<IMFMediaBufferVtbl>::from_raw(raw_buf)?;
 
+    let min_row = (src_w as usize).checked_mul(4)?;
+    let needed_total = min_row.checked_mul(src_h as usize)?;
+
     let mut raw_2d: *mut c_void = null_mut();
     if (buf.vtbl().base.query_interface)(buf.raw, &IID_IMF2DBUFFER, &mut raw_2d) >= 0 {
         if let Some(b2d) = ComPtr::<IMF2DBufferVtbl>::from_raw(raw_2d) {
-            let mut scan0: *mut u8 = null_mut();
-            let mut pitch = 0i32;
-            if (b2d.vtbl().lock_2d)(b2d.raw, &mut scan0, &mut pitch) >= 0 {
-                let img = scale_and_rotate_bgra(scan0, pitch, src_w, src_h, max_dim, rotation_cw);
-                let _ = (b2d.vtbl().unlock_2d)(b2d.raw);
-                if img.is_some() {
-                    return img;
+            let mut contig_len = 0u32;
+            let len_ok = (b2d.vtbl().get_contiguous_length)(b2d.raw, &mut contig_len) >= 0
+                && (contig_len as usize) >= needed_total;
+            if len_ok {
+                let mut scan0: *mut u8 = null_mut();
+                let mut pitch = 0i32;
+                if (b2d.vtbl().lock_2d)(b2d.raw, &mut scan0, &mut pitch) >= 0 {
+                    let img = if !scan0.is_null()
+                        && pitch != i32::MIN
+                        && (pitch.unsigned_abs() as usize) >= min_row
+                    {
+                        scale_and_rotate_bgra(scan0, pitch, src_w, src_h, max_dim, rotation_cw)
+                    } else {
+                        None
+                    };
+                    let _ = (b2d.vtbl().unlock_2d)(b2d.raw);
+                    if img.is_some() {
+                        return img;
+                    }
                 }
             }
         }
@@ -1110,15 +1274,20 @@ unsafe fn extract_sample_image(
     let mut ptr: *mut u8 = null_mut();
     let mut cur_len = 0u32;
     if (buf.vtbl().lock)(buf.raw, &mut ptr, null_mut(), &mut cur_len) >= 0 {
-        let abs_stride = default_stride.unsigned_abs().max(src_w * 4) as usize;
-        let img = if cur_len as usize >= abs_stride * src_h as usize {
+        let abs_stride = (default_stride.unsigned_abs() as usize).max(min_row);
+        let img = if !ptr.is_null()
+            && abs_stride <= i32::MAX as usize
+            && abs_stride
+                .checked_mul(src_h as usize)
+                .is_some_and(|need| (cur_len as usize) >= need)
+        {
             let scan0 = if default_stride < 0 {
                 ptr.add((src_h as usize - 1) * abs_stride)
             } else {
                 ptr
             };
-            let pitch = if default_stride != 0 {
-                default_stride
+            let pitch = if default_stride < 0 {
+                -(abs_stride as i32)
             } else {
                 abs_stride as i32
             };
@@ -1247,7 +1416,7 @@ impl ActiveVideoSession {
             }
             return;
         }
-        loop {
+        for _ in 0..256 {
             match self.decoder.read_next_sample(false) {
                 ReadSampleOutcome::Video(pts, img) => {
                     let next_idx = self.cur_frame().map_or(0, |f| f.frame_index + 1);
@@ -1271,22 +1440,20 @@ impl ActiveVideoSession {
                 }
                 ReadSampleOutcome::EmptyTick => continue,
                 ReadSampleOutcome::Audio(_) => continue,
-                ReadSampleOutcome::Eof | ReadSampleOutcome::Error => {
-                    self.eof = true;
-                    post_video_event(
-                        owner,
-                        VideoEvent::State {
-                            gen: self.gen,
-                            playing: false,
-                            muted: self.muted,
-                            speed: self.speed,
-                            eof: true,
-                        },
-                    );
-                    return;
-                }
+                ReadSampleOutcome::Eof | ReadSampleOutcome::Error => break,
             }
         }
+        self.eof = true;
+        post_video_event(
+            owner,
+            VideoEvent::State {
+                gen: self.gen,
+                playing: false,
+                muted: self.muted,
+                speed: self.speed,
+                eof: true,
+            },
+        );
     }
 
     fn step_prev(&mut self, owner: HWND) {
@@ -1460,7 +1627,42 @@ impl ActiveVideoSession {
 fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>, alive: Arc<AtomicBool>) {
     const IDLE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
     let co_ok = unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) >= 0 };
-    let mf_ok = load_mf_api().is_some_and(|mf| unsafe { (mf.mf_startup)(MF_VERSION, MFSTARTUP_NOSOCKET) >= 0 });
+    let mf_ok = co_ok
+        && load_mf_api()
+            .is_some_and(|mf| unsafe { (mf.mf_startup)(MF_VERSION, MFSTARTUP_NOSOCKET) >= 0 });
+
+    struct WorkerShutdownGuard {
+        mf_ok: bool,
+        co_ok: bool,
+        alive: Arc<AtomicBool>,
+        owner: HWND,
+    }
+    impl Drop for WorkerShutdownGuard {
+        fn drop(&mut self) {
+            if self.mf_ok {
+                if let Some(mf) = load_mf_api() {
+                    unsafe {
+                        (mf.mf_shutdown)();
+                    }
+                }
+            }
+            if self.co_ok {
+                unsafe {
+                    CoFreeUnusedLibrariesEx(10_000, 0);
+                    CoUninitialize();
+                }
+            }
+            self.alive.store(false, Ordering::Release);
+            lighthing_core::trim_process_heap();
+            post_video_event(self.owner, VideoEvent::WorkerStopped);
+        }
+    }
+    let _worker_guard = WorkerShutdownGuard {
+        mf_ok,
+        co_ok,
+        alive,
+        owner,
+    };
 
     let mut session: Option<ActiveVideoSession> = None;
 
@@ -1775,22 +1977,6 @@ fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>, alive: Arc<Atomi
     }
 
     drop(session);
-    if mf_ok {
-        if let Some(mf) = load_mf_api() {
-            unsafe {
-                (mf.mf_shutdown)();
-            }
-        }
-    }
-    if co_ok {
-        unsafe {
-            CoFreeUnusedLibrariesEx(10_000, 0);
-            CoUninitialize();
-        }
-    }
-    alive.store(false, Ordering::Release);
-    lighthing_core::trim_process_heap();
-    post_video_event(owner, VideoEvent::WorkerStopped);
 }
 
 fn compute_frame_wait(anchor: &mut Option<(Instant, i64)>, pts_hns: i64, speed: f32) -> Duration {
@@ -1835,17 +2021,17 @@ mod tests {
             255, 0, 0, 0, // (0,1) Blue
             255, 255, 255, 0, // (1,1) White
         ];
-        let r90 = scale_and_rotate_bgra(src.as_ptr(), 8, 2, 2, 100, 90).unwrap();
+        let r90 = unsafe { scale_and_rotate_bgra(src.as_ptr(), 8, 2, 2, 100, 90) }.unwrap();
         assert_eq!((r90.width, r90.height), (2, 2));
         // CW 90: (0,0) becomes old (0,1) Blue; (1,0) becomes old (0,0) Red
         assert_eq!(&r90.bgra[0..4], &[255, 0, 0, 255]);
         assert_eq!(&r90.bgra[4..8], &[0, 0, 255, 255]);
 
-        let r180 = scale_and_rotate_bgra(src.as_ptr(), 8, 2, 2, 100, 180).unwrap();
+        let r180 = unsafe { scale_and_rotate_bgra(src.as_ptr(), 8, 2, 2, 100, 180) }.unwrap();
         // CW 180: (0,0) becomes old (1,1) White
         assert_eq!(&r180.bgra[0..4], &[255, 255, 255, 255]);
 
-        let r270 = scale_and_rotate_bgra(src.as_ptr(), 8, 2, 2, 100, 270).unwrap();
+        let r270 = unsafe { scale_and_rotate_bgra(src.as_ptr(), 8, 2, 2, 100, 270) }.unwrap();
         // CW 270: (0,0) becomes old (1,0) Green
         assert_eq!(&r270.bgra[0..4], &[0, 255, 0, 255]);
     }

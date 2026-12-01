@@ -187,7 +187,11 @@ impl TrayHandle {
         failures
     }
 
-    pub fn show_context_menu(&self, show_label: &str, exit_label: &str) {
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn show_context_menu_for_hwnd(hwnd: HWND, show_label: &str, exit_label: &str) {
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
@@ -197,15 +201,21 @@ impl TrayHandle {
             AppendMenuW(menu, MF_STRING, CMD_TRAY_EXIT, wide(exit_label).as_ptr());
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
-            SetForegroundWindow(self.hwnd);
+            SetForegroundWindow(hwnd);
             TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_BOTTOMALIGN,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                hwnd,
                 std::ptr::null(),
+            );
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL,
+                0,
+                0,
             );
             DestroyMenu(menu);
         }

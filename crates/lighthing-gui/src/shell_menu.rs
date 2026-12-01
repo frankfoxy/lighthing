@@ -101,7 +101,7 @@ struct IShellFolderVtbl {
 }
 
 #[repr(C)]
-struct IContextMenu3Vtbl {
+struct IContextMenuVtbl {
     base: IUnknownVtbl,
     query_context_menu: unsafe extern "system" fn(
         this: *mut c_void,
@@ -121,12 +121,22 @@ struct IContextMenu3Vtbl {
         psz_name: PCSTR,
         cch_max: u32,
     ) -> HRESULT,
+}
+
+#[repr(C)]
+struct IContextMenu2Vtbl {
+    base: IContextMenuVtbl,
     handle_menu_msg: unsafe extern "system" fn(
         this: *mut c_void,
         u_msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> HRESULT,
+}
+
+#[repr(C)]
+struct IContextMenu3Vtbl {
+    base: IContextMenu2Vtbl,
     handle_menu_msg2: unsafe extern "system" fn(
         this: *mut c_void,
         u_msg: u32,
@@ -181,23 +191,24 @@ thread_local! {
 }
 
 struct ActiveMenuGuard {
+    prev: Option<ActiveMenu>,
     icm2: *mut c_void,
     icm3: *mut c_void,
 }
 
 impl ActiveMenuGuard {
     fn install(icm2: *mut c_void, icm3: *mut c_void) -> Self {
-        ACTIVE_SHELL_MENU.with(|slot| {
-            *slot.borrow_mut() = Some(ActiveMenu { icm2, icm3 });
-        });
-        Self { icm2, icm3 }
+        let prev = ACTIVE_SHELL_MENU
+            .with(|slot| slot.borrow_mut().replace(ActiveMenu { icm2, icm3 }));
+        Self { prev, icm2, icm3 }
     }
 }
 
 impl Drop for ActiveMenuGuard {
     fn drop(&mut self) {
+        let prev = self.prev.take();
         ACTIVE_SHELL_MENU.with(|slot| {
-            *slot.borrow_mut() = None;
+            *slot.borrow_mut() = prev;
         });
         unsafe {
             com_release(self.icm3);
@@ -376,14 +387,16 @@ unsafe fn resolve_context_menu(
             return bind_context_menu_via_item_array(abs_pidls);
         }
         if !first_parent.is_empty() {
-            LAST_PARENT_FOLDER.with(|slot| {
+            let old_pf = LAST_PARENT_FOLDER.with(|slot| {
                 let mut guard = slot.borrow_mut();
-                if let Some((_, old_pf)) = guard.take() {
-                    com_release(old_pf);
-                }
+                let old = guard.take().map(|(_, p)| p);
                 com_add_ref(parent_folder);
                 *guard = Some((first_parent.to_string(), parent_folder));
+                old
             });
+            if let Some(old) = old_pf {
+                com_release(old);
+            }
         }
     }
 
@@ -478,7 +491,7 @@ unsafe fn build_native_shell_menu(
     }
 
     let ext_flag = if extended { CMF_EXTENDEDVERBS } else { 0 };
-    let icm_vtbl = *(icm as *const *const IContextMenu3Vtbl);
+    let icm_vtbl = *(icm as *const *const IContextMenuVtbl);
     let mut hr_qcm = ((*icm_vtbl).query_context_menu)(
         icm,
         hmenu,
@@ -514,11 +527,10 @@ unsafe fn build_native_shell_menu(
 
 /// Releases any thread-local cached parent `IShellFolder` before window shutdown.
 pub fn release_shell_cache() {
-    LAST_PARENT_FOLDER.with(|slot| {
-        if let Some((_, pf)) = slot.borrow_mut().take() {
-            unsafe { com_release(pf) };
-        }
-    });
+    let old_pf = LAST_PARENT_FOLDER.with(|slot| slot.borrow_mut().take().map(|(_, p)| p));
+    if let Some(pf) = old_pf {
+        unsafe { com_release(pf) };
+    }
 }
 
 /// Silently pre-warms Explorer shell context-menu DLLs in a background STA thread after startup.
@@ -557,7 +569,7 @@ pub fn spawn_shell_warmup(sample_path: PathBuf) {
                 {
                     let hmenu = CreatePopupMenu();
                     if !hmenu.is_null() {
-                        let icm_vtbl = *(icm as *const *const IContextMenu3Vtbl);
+                        let icm_vtbl = *(icm as *const *const IContextMenuVtbl);
                         let _ = ((*icm_vtbl).query_context_menu)(
                             icm,
                             hmenu,
@@ -589,26 +601,39 @@ pub fn forward_menu_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         return None;
     }
     // Control owner-draw (status bar / filter combobox / chip) uses CtlID != 0; never hijack it.
-    if matches!(msg, WM_DRAWITEM | WM_MEASUREITEM) && wparam != 0 {
+    if matches!(msg, WM_DRAWITEM | WM_MEASUREITEM) && (wparam != 0 || lparam == 0) {
         return None;
     }
-    let active = ACTIVE_SHELL_MENU.with(|slot| *slot.borrow())?;
+    let active = ACTIVE_SHELL_MENU.with(|slot| {
+        let m = (*slot.borrow())?;
+        unsafe {
+            if !m.icm3.is_null() {
+                com_add_ref(m.icm3);
+            }
+            if !m.icm2.is_null() {
+                com_add_ref(m.icm2);
+            }
+        }
+        Some(m)
+    })?;
+    let mut out = None;
     unsafe {
         if !active.icm3.is_null() {
             let vtbl = *(active.icm3 as *const *const IContextMenu3Vtbl);
             let mut lres: LRESULT = 0;
             if ((*vtbl).handle_menu_msg2)(active.icm3, msg, wparam, lparam, &mut lres) >= 0 {
-                return Some(lres);
+                out = Some(lres);
             }
-        }
-        if !active.icm2.is_null() {
-            let vtbl = *(active.icm2 as *const *const IContextMenu3Vtbl);
+        } else if !active.icm2.is_null() && msg != WM_MENUCHAR {
+            let vtbl = *(active.icm2 as *const *const IContextMenu2Vtbl);
             if ((*vtbl).handle_menu_msg)(active.icm2, msg, wparam, lparam) >= 0 {
-                return Some(if msg == WM_INITMENUPOPUP { 0 } else { 1 });
+                out = Some(if msg == WM_INITMENUPOPUP { 0 } else { 1 });
             }
         }
+        com_release(active.icm3);
+        com_release(active.icm2);
     }
-    None
+    out
 }
 
 pub struct ShellTopLabels<'a> {
@@ -639,7 +664,6 @@ pub fn show_explorer_context_menu(
     }
     unsafe {
         let shift_down = GetKeyState(VK_SHIFT as i32) < 0;
-        let ctrl_down = GetKeyState(VK_CONTROL as i32) < 0;
         let Some((icm, hmenu)) = build_native_shell_menu(hwnd, paths, shift_down) else {
             return ShellMenuOutcome::FallbackNeeded;
         };
@@ -671,9 +695,13 @@ pub fn show_explorer_context_menu(
             InsertMenuW(hmenu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, null());
         }
 
-        let icm_vtbl = *(icm as *const *const IContextMenu3Vtbl);
+        let icm_vtbl = *(icm as *const *const IContextMenuVtbl);
         let icm3 = com_qi(icm, &IID_ICONTEXTMENU3);
-        let icm2 = com_qi(icm, &IID_ICONTEXTMENU2);
+        let icm2 = if icm3.is_null() {
+            com_qi(icm, &IID_ICONTEXTMENU2)
+        } else {
+            null_mut()
+        };
         let _guard = ActiveMenuGuard::install(icm2, icm3);
 
         let cmd = TrackPopupMenu(
@@ -692,15 +720,17 @@ pub fn show_explorer_context_menu(
             ShellMenuOutcome::Cancelled
         } else if cmd < SHELL_ID_FIRST {
             ShellMenuOutcome::Custom(cmd)
-        } else {
+        } else if cmd <= SHELL_ID_LAST {
+            let shift_invoked = GetKeyState(VK_SHIFT as i32) < 0;
+            let ctrl_invoked = GetKeyState(VK_CONTROL as i32) < 0;
             let offset = (cmd - SHELL_ID_FIRST) as usize;
             let mut ici: CMINVOKECOMMANDINFOEX = std::mem::zeroed();
             ici.cbSize = std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32;
             ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
-            if shift_down {
+            if shift_invoked {
                 ici.fMask |= CMIC_MASK_SHIFT_DOWN;
             }
-            if ctrl_down {
+            if ctrl_invoked {
                 ici.fMask |= CMIC_MASK_CONTROL_DOWN;
             }
             ici.hwnd = hwnd;
@@ -710,6 +740,8 @@ pub fn show_explorer_context_menu(
             ici.ptInvoke = pt;
             let _ = ((*icm_vtbl).invoke_command)(icm, &ici);
             ShellMenuOutcome::ShellInvoked
+        } else {
+            ShellMenuOutcome::Cancelled
         };
 
         DestroyMenu(hmenu);
@@ -792,9 +824,10 @@ unsafe fn resolve_data_object(hwnd: HWND, paths: &[String]) -> *mut c_void {
                 }
             }
             let mut pdata: *mut c_void = null_mut();
+            let mut hr_ui = -1;
             if !children.is_empty() {
                 let sf_vtbl = *(pf as *const *const IShellFolderVtbl);
-                let _ = ((*sf_vtbl).get_ui_object_of)(
+                hr_ui = ((*sf_vtbl).get_ui_object_of)(
                     pf,
                     hwnd,
                     children.len() as u32,
@@ -805,7 +838,7 @@ unsafe fn resolve_data_object(hwnd: HWND, paths: &[String]) -> *mut c_void {
                 );
             }
             com_release(pf);
-            if !pdata.is_null() {
+            if hr_ui >= 0 && !pdata.is_null() {
                 return pdata;
             }
         }

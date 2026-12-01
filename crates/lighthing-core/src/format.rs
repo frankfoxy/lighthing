@@ -1,4 +1,4 @@
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -138,6 +138,14 @@ impl FileHeader {
                 "unsupported .lthg format version",
             ));
         }
+        let header_bytes = (HEADER_U64_COUNT * 8) as u64;
+        let file_len = actual_file_len as u64;
+        if file_len < header_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ".lthg file smaller than header",
+            ));
+        }
         if self.raw[35] != 0 {
             if self.header_crc32c() != self.compute_header_crc32c() {
                 return Err(io::Error::new(
@@ -145,13 +153,72 @@ impl FileHeader {
                     ".lthg header CRC32C mismatch",
                 ));
             }
-            if self.expected_file_len() != actual_file_len as u64 {
+            if self.expected_file_len() != file_len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     ".lthg file length mismatch",
                 ));
             }
         }
+
+        let num_entries = self.raw[2];
+        let num_dirs = self.raw[3];
+        let num_exts = self.raw[4];
+        let num_blocks = self.raw[5];
+        let num_overflow = self.raw[6];
+        let num_trigrams = self.raw[7];
+        if num_blocks > u16::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ".lthg block count exceeds u16::MAX",
+            ));
+        }
+        if num_entries > 0 && num_entries.div_ceil(BLOCK_SIZE as u64) != num_blocks {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ".lthg entry/block count mismatch",
+            ));
+        }
+
+        let check_range = |name: &str, off: u64, count: u64, elem_sz: u64, align: u64| -> io::Result<()> {
+            let byte_len = count
+                .checked_mul(elem_sz)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, name))?;
+            if byte_len == 0 {
+                return Ok(());
+            }
+            if !off.is_multiple_of(align)
+                || off
+                    .checked_add(byte_len)
+                    .is_none_or(|end| end > file_len)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(".lthg section {name} out of bounds or misaligned"),
+                ));
+            }
+            Ok(())
+        };
+
+        check_range("ext_offsets", self.ext_offsets_off(), num_exts.saturating_add(1), 4, 4)?;
+        check_range("ext_bytes", self.ext_bytes_off(), self.raw[11], 1, 1)?;
+        check_range("dir_parent", self.dir_parent_off(), num_dirs, 4, 4)?;
+        check_range("dir_name_offsets", self.dir_name_offsets_off(), num_dirs.saturating_add(1), 4, 4)?;
+        check_range("dir_name_bytes", self.dir_name_bytes_off(), self.raw[15], 1, 1)?;
+        check_range("dir_sizes", self.dir_sizes_off(), num_dirs, 8, 8)?;
+        check_range("parent_and_flags", self.parent_and_flags_off(), num_entries, 4, 4)?;
+        check_range("ext_id", self.ext_id_off(), num_entries, 2, 2)?;
+        check_range("size_compact", self.size_compact_off(), num_entries, 4, 4)?;
+        check_range("size_overflow", self.size_overflow_off(), num_overflow, 8, 8)?;
+        check_range("mtime_sec", self.mtime_sec_off(), num_entries, 4, 4)?;
+        check_range("block_offsets", self.block_offsets_off(), num_blocks.saturating_add(1), 8, 8)?;
+        check_range("raw_block_lens", self.raw_block_lens_off(), num_blocks, 4, 4)?;
+        check_range("names_blob", self.names_blob_off(), self.names_blob_len(), 1, 1)?;
+        check_range("trigram_keys", self.trigram_keys_off(), num_trigrams, 4, 4)?;
+        check_range("trigram_spans", self.trigram_spans_off(), num_trigrams, 8, 8)?;
+        check_range("trigram_postings", self.trigram_postings_off(), self.trigram_postings_len(), 1, 1)?;
+        check_range("ext_post_spans", self.ext_post_spans_off(), num_exts.saturating_add(1), 8, 8)?;
+        check_range("ext_post_blob", self.ext_post_blob_off(), self.ext_post_blob_len(), 1, 1)?;
         Ok(())
     }
 
@@ -279,12 +346,15 @@ impl DirTable {
     #[inline]
     pub fn dir_name(&self, dir_id: u32) -> &str {
         let i = dir_id as usize;
-        if i >= self.dir_parent.len() {
+        if i >= self.dir_parent.len() || i + 1 >= self.dir_name_offsets.len() {
             return "";
         }
         let s = self.dir_name_offsets[i] as usize;
         let e = self.dir_name_offsets[i + 1] as usize;
-        unsafe { std::str::from_utf8_unchecked(&self.dir_name_bytes[s..e]) }
+        if s > e || e > self.dir_name_bytes.len() {
+            return "";
+        }
+        std::str::from_utf8(&self.dir_name_bytes[s..e]).unwrap_or("")
     }
 
     pub fn reconstruct_dir_path(&self, dir_id: u32, out: &mut String) {
@@ -469,6 +539,9 @@ pub fn decode_delta_u16(blob: &[u8], out: &mut Vec<u16>) {
         let mut v: u32 = 0;
         let mut shift = 0u32;
         loop {
+            if i >= blob.len() || shift >= 32 {
+                return;
+            }
             let b = blob[i];
             i += 1;
             v |= ((b & 0x7F) as u32) << shift;
@@ -481,7 +554,10 @@ pub fn decode_delta_u16(blob: &[u8], out: &mut Vec<u16>) {
             cur = v;
             first = false;
         } else {
-            cur += 1 + v;
+            cur = cur.saturating_add(1).saturating_add(v);
+        }
+        if cur > u16::MAX as u32 {
+            return;
         }
         out.push(cur as u16);
     }
@@ -561,7 +637,7 @@ impl MmapFile {
             let file_handle = CreateFileW(
                 wide.as_ptr(),
                 0x8000_0000,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
                 null_mut(),
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
@@ -614,33 +690,67 @@ impl MmapFile {
     }
 
     pub fn as_bytes(&self) -> &[u8] {
+        if self.view.Value.is_null() || self.len == 0 {
+            return &[];
+        }
         unsafe { std::slice::from_raw_parts(self.view.Value as *const u8, self.len) }
     }
 
     pub fn slice_bytes(&self, offset: u64, len: usize) -> &[u8] {
+        if len == 0 {
+            return &[];
+        }
         let start = offset as usize;
-        &self.as_bytes()[start..start + len]
+        let end = start.checked_add(len).expect("mmap slice_bytes overflow");
+        &self.as_bytes()[start..end]
     }
 
     pub fn slice_u16(&self, offset: u64, count: usize) -> &[u16] {
+        if count == 0 {
+            return &[];
+        }
         let start = offset as usize;
-        debug_assert!(start.is_multiple_of(2) && start + count * 2 <= self.len);
+        let valid = !self.view.Value.is_null()
+            && start.is_multiple_of(2)
+            && count
+                .checked_mul(2)
+                .and_then(|b| start.checked_add(b))
+                .is_some_and(|e| e <= self.len);
+        assert!(valid, "mmap slice_u16 out of bounds or misaligned");
         unsafe {
             std::slice::from_raw_parts((self.view.Value as *const u8).add(start) as *const u16, count)
         }
     }
 
     pub fn slice_u32(&self, offset: u64, count: usize) -> &[u32] {
+        if count == 0 {
+            return &[];
+        }
         let start = offset as usize;
-        debug_assert!(start.is_multiple_of(4) && start + count * 4 <= self.len);
+        let valid = !self.view.Value.is_null()
+            && start.is_multiple_of(4)
+            && count
+                .checked_mul(4)
+                .and_then(|b| start.checked_add(b))
+                .is_some_and(|e| e <= self.len);
+        assert!(valid, "mmap slice_u32 out of bounds or misaligned");
         unsafe {
             std::slice::from_raw_parts((self.view.Value as *const u8).add(start) as *const u32, count)
         }
     }
 
     pub fn slice_u64(&self, offset: u64, count: usize) -> &[u64] {
+        if count == 0 {
+            return &[];
+        }
         let start = offset as usize;
-        debug_assert!(start.is_multiple_of(8) && start + count * 8 <= self.len);
+        let valid = !self.view.Value.is_null()
+            && start.is_multiple_of(8)
+            && count
+                .checked_mul(8)
+                .and_then(|b| start.checked_add(b))
+                .is_some_and(|e| e <= self.len);
+        assert!(valid, "mmap slice_u64 out of bounds or misaligned");
         unsafe {
             std::slice::from_raw_parts((self.view.Value as *const u8).add(start) as *const u64, count)
         }
@@ -690,9 +800,12 @@ unsafe impl Send for AlignedBuf {}
 
 impl AlignedBuf {
     pub fn new(cap: usize) -> Self {
-        let cap = cap.max(SECTION_ALIGN).next_multiple_of(SECTION_ALIGN);
+        let cap = cap
+            .max(SECTION_ALIGN)
+            .checked_next_multiple_of(SECTION_ALIGN)
+            .expect("aligned cap overflow");
         let layout = Layout::from_size_align(cap, SECTION_ALIGN).unwrap();
-        let ptr = unsafe { alloc(layout) };
+        let ptr = unsafe { alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "aligned alloc failed");
         Self { ptr, cap }
     }
@@ -701,11 +814,14 @@ impl AlignedBuf {
         if needed <= self.cap {
             return;
         }
-        let new_cap = needed.next_multiple_of(SECTION_ALIGN).max(self.cap * 2);
+        let rounded = needed
+            .checked_next_multiple_of(SECTION_ALIGN)
+            .expect("aligned realloc overflow");
+        let new_cap = rounded.max(self.cap.saturating_mul(2));
         let old_layout = Layout::from_size_align(self.cap, SECTION_ALIGN).unwrap();
         let new_layout = Layout::from_size_align(new_cap, SECTION_ALIGN).unwrap();
         unsafe {
-            let np = alloc(new_layout);
+            let np = alloc_zeroed(new_layout);
             assert!(!np.is_null(), "aligned realloc failed");
             dealloc(self.ptr, old_layout);
             self.ptr = np;
@@ -760,6 +876,13 @@ impl DirectHandle {
                 CloseHandle(handle);
                 return Err(io::Error::from_raw_os_error(err));
             }
+            if size < 0 {
+                CloseHandle(handle);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "negative file size",
+                ));
+            }
             Ok(Self {
                 handle,
                 file_size: size as u64,
@@ -776,11 +899,23 @@ impl DirectHandle {
         if len == 0 {
             return Ok((&[], 0));
         }
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|e| e > self.file_size)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "direct read past EOF",
+            ));
+        }
         let align = SECTION_ALIGN as u64;
         let aligned_start = (offset / align) * align;
         let end = offset + len as u64;
-        let aligned_end = end.next_multiple_of(align);
-        let to_read = (aligned_end - aligned_start) as usize;
+        let aligned_end = end
+            .checked_next_multiple_of(align)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "direct read overflow"))?;
+        let to_read = usize::try_from(aligned_end - aligned_start)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "direct read too large"))?;
         buf.ensure(to_read);
 
         unsafe {
@@ -807,14 +942,17 @@ impl DirectHandle {
                     break;
                 }
                 total_read += got as usize;
+                if aligned_start.saturating_add(total_read as u64) >= self.file_size
+                    || got < want
+                {
+                    break;
+                }
             }
             let head = (offset - aligned_start) as usize;
-            let max_avail = self.file_size.saturating_sub(offset) as usize;
-            let actual_len = len.min(max_avail);
-            if head + actual_len > total_read {
+            if head + len > total_read {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short direct read"));
             }
-            Ok((&buf.as_slice(total_read)[head..head + actual_len], total_read as u64))
+            Ok((&buf.as_slice(total_read)[head..head + len], total_read as u64))
         }
     }
 }
@@ -1030,5 +1168,44 @@ mod tests {
         stop.store(true, Ordering::Release);
         t_no_ser.join().expect("no-serialize heap worker panicked");
         t_churn.join().expect("short-lived heap churn worker panicked");
+    }
+
+    #[test]
+    fn corrupt_header_varint_and_dir_table_bounds_rejected() {
+        let mut raw = [0u64; HEADER_U64_COUNT];
+        raw[0] = LTHG_MAGIC;
+        raw[1] = FORMAT_VERSION;
+        raw[2] = 1; // num_entries
+        raw[5] = 1; // num_blocks
+        raw[17] = 514; // parent_and_flags_off misaligned (< align 4)
+        let hdr = FileHeader { raw };
+        assert!(hdr.validate(4096).is_err());
+
+        // Entry/block count mismatch rejected
+        let mut raw_mismatch = [0u64; HEADER_U64_COUNT];
+        raw_mismatch[0] = LTHG_MAGIC;
+        raw_mismatch[1] = FORMAT_VERSION;
+        raw_mismatch[2] = 5;
+        raw_mismatch[5] = 0;
+        assert!(FileHeader { raw: raw_mismatch }.validate(4096).is_err());
+
+        // Truncated/overflowing varints must not panic or shift >= 32
+        let mut ids = Vec::new();
+        decode_delta_u16(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80], &mut ids);
+        assert!(ids.is_empty());
+        let mut ids2 = Vec::new();
+        decode_delta_u16(&[0xFF, 0xFF, 0x03, 0xFF, 0xFF, 0x03], &mut ids2);
+        assert_eq!(ids2, vec![u16::MAX]);
+
+        // DirTable::dir_name invalid UTF-8 and OOB safely return empty string
+        let dt = DirTable {
+            dir_parent: vec![0, 0],
+            dir_name_offsets: vec![0, 2, 99],
+            dir_name_bytes: vec![0xFF, 0xFE],
+            dir_sizes: vec![0, 0],
+        };
+        assert_eq!(dt.dir_name(0), "");
+        assert_eq!(dt.dir_name(1), "");
+        assert_eq!(dt.dir_name(999), "");
     }
 }

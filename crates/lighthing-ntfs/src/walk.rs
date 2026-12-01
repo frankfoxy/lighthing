@@ -170,6 +170,15 @@ fn scan_single_dir(
         if h == INVALID_HANDLE_VALUE {
             return;
         }
+        struct FindGuard(HANDLE);
+        impl Drop for FindGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+        let _find_guard = FindGuard(h);
 
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -217,6 +226,5 @@ fn scan_single_dir(
                 break;
             }
         }
-        FindClose(h);
     }
 }

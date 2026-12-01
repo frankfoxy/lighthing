@@ -1998,16 +1998,34 @@ ctx_vis_set_run_count = {cv_rc}
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("ini.tmp");
         let payload = self.to_ini();
         fs::write(&tmp, payload)?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        let mut tmp_w: Vec<u16> = tmp.as_os_str().encode_wide().collect();
+        tmp_w.push(0);
+        let mut path_w: Vec<u16> = path.as_os_str().encode_wide().collect();
+        path_w.push(0);
+        let ok = unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                path_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ) != 0
+        };
+        if !ok {
+            let err = io::Error::last_os_error();
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        fs::rename(&tmp, path)
+        Ok(())
     }
 
     pub fn decode_everything_hotkey(code: u32) -> Option<String> {
@@ -2350,21 +2368,40 @@ fn is_startup_task_registered() -> bool {
         return false;
     }
 
-    std::process::Command::new("schtasks.exe")
+    let schtasks_path = system32_exe("schtasks.exe");
+    std::process::Command::new(&schtasks_path)
         .args(["/Query", "/TN", STARTUP_TASK_NAME])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|o| o.status.success())
 }
 
+fn system32_exe(exe: &str) -> String {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = vec![0u16; 260];
+    loop {
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 {
+            return exe.to_string();
+        }
+        if (len as usize) < buf.len() {
+            let dir = String::from_utf16_lossy(&buf[..len as usize]);
+            return Path::new(&dir).join(exe).to_string_lossy().into_owned();
+        }
+        buf.resize(len as usize + 1, 0);
+    }
+}
+
 fn run_schtasks_elevated_if_needed(params: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+    const WAIT_OBJECT_0: u32 = 0;
 
+    let schtasks_path = system32_exe("schtasks.exe");
     if is_process_elevated() {
-        let out = std::process::Command::new("schtasks.exe")
+        let out = std::process::Command::new(&schtasks_path)
             .raw_arg(params)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -2381,7 +2418,7 @@ fn run_schtasks_elevated_if_needed(params: &str) -> Result<(), String> {
     }
 
     let verb_w = to_wide_z("runas");
-    let file_w = to_wide_z("schtasks.exe");
+    let file_w = to_wide_z(&schtasks_path);
     let params_w = to_wide_z(params);
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -2396,10 +2433,16 @@ fn run_schtasks_elevated_if_needed(params: &str) -> Result<(), String> {
         return Err(format!("UAC cancelled or failed: {}", io::Error::last_os_error()));
     }
     let mut code = 1u32;
-    unsafe {
-        WaitForSingleObject(sei.hProcess, INFINITE);
-        let _ = GetExitCodeProcess(sei.hProcess, &mut code);
+    let wait_res = unsafe {
+        let w = WaitForSingleObject(sei.hProcess, 15_000);
+        if w == WAIT_OBJECT_0 {
+            let _ = GetExitCodeProcess(sei.hProcess, &mut code);
+        }
         CloseHandle(sei.hProcess);
+        w
+    };
+    if wait_res != WAIT_OBJECT_0 {
+        return Err(format!("schtasks timed out or wait failed (status {wait_res})"));
     }
     if code == 0 {
         Ok(())

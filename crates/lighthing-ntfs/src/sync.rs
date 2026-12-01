@@ -712,17 +712,7 @@ fn run_coordinator_loop(
         let mut changed_items = Vec::new();
         if !ops.is_empty() {
             let use_bg_prio = calc_phase == SyncPhase::Throttled;
-            if use_bg_prio {
-                unsafe {
-                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-                }
-            }
-            changed_items = apply_flushed_ops(&ops, &engine, &overlay, &wal, &filter);
-            if use_bg_prio {
-                unsafe {
-                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-                }
-            }
+            changed_items = apply_flushed_ops(&ops, &engine, &overlay, &wal, &filter, use_bg_prio);
         }
 
         let cur_pending = (core.struct_pending.len(), core.modify_pending.len());
@@ -794,22 +784,6 @@ enum PreparedOp {
     },
 }
 
-enum ResolvedOp {
-    Upsert {
-        full_path: String,
-        is_dir: bool,
-        size: Option<u64>,
-        mtime_sec: u32,
-        ext_id: u16,
-        base_ids: Vec<u32>,
-    },
-    Remove {
-        full_path: String,
-        base_ids: Vec<u32>,
-        is_dir: bool,
-    },
-}
-
 enum WalOp {
     Upsert {
         full_path: String,
@@ -828,56 +802,76 @@ fn apply_flushed_ops(
     overlay: &SharedOverlay,
     wal: &Mutex<IndexWal>,
     filter: &CompiledExclude,
+    bg_io_prio: bool,
 ) -> Vec<ChangedItem> {
-    // Phase 1 (ZERO locks held): run all blocking metadata & Walkdir disk I/O offline.
-    let mut prepared = Vec::with_capacity(ops.len());
-    for op in ops {
-        if op.is_remove {
-            prepared.push(PreparedOp::Remove {
-                full_path: op.full_path.clone(),
-            });
-            continue;
-        }
-        let path = Path::new(&op.full_path);
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                let is_dir = meta.is_dir();
-                let (_, name) = split_parent_and_name(&op.full_path);
-                let hidden_sys = win_hidden_or_system(&meta);
-                if !filter.allows_entry(&op.full_path, &name, is_dir, hidden_sys) {
-                    continue;
-                }
-                let size = if is_dir { None } else { Some(meta.len()) };
-                let mtime_sec = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
-                prepared.push(PreparedOp::Upsert {
-                    full_path: op.full_path.clone(),
-                    is_dir,
-                    size,
-                    mtime_sec,
-                });
-                if is_dir && op.is_renamed_new {
-                    if let Ok(mut children) =
-                        WalkdirSource::new(path).enumerate_with_filter(filter, None, None)
-                    {
-                        for child in children.drain(..).take(RENAMED_DIR_CHILD_WALK_CAP) {
-                            prepared.push(PreparedOp::Upsert {
-                                full_path: child.full_path,
-                                is_dir: child.is_dir,
-                                size: child.size,
-                                mtime_sec: child.mtime_sec,
-                            });
-                        }
-                    }
+    struct BgPrioGuard(bool);
+    impl Drop for BgPrioGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
                 }
             }
-            Err(_) => {
+        }
+    }
+
+    // Phase 1 (ZERO locks held): run all blocking metadata & Walkdir disk I/O offline.
+    let mut prepared = Vec::with_capacity(ops.len());
+    {
+        if bg_io_prio {
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            }
+        }
+        let _bg_guard = BgPrioGuard(bg_io_prio);
+        for op in ops {
+            if op.is_remove {
                 prepared.push(PreparedOp::Remove {
                     full_path: op.full_path.clone(),
                 });
+                continue;
+            }
+            let path = Path::new(&op.full_path);
+            match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    let is_dir = meta.is_dir();
+                    let (_, name) = split_parent_and_name(&op.full_path);
+                    let hidden_sys = win_hidden_or_system(&meta);
+                    if !filter.allows_entry(&op.full_path, &name, is_dir, hidden_sys) {
+                        continue;
+                    }
+                    let size = if is_dir { None } else { Some(meta.len()) };
+                    let mtime_sec = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+                    prepared.push(PreparedOp::Upsert {
+                        full_path: op.full_path.clone(),
+                        is_dir,
+                        size,
+                        mtime_sec,
+                    });
+                    if is_dir && op.is_renamed_new {
+                        if let Ok(mut children) =
+                            WalkdirSource::new(path).enumerate_with_filter(filter, None, None)
+                        {
+                            for child in children.drain(..).take(RENAMED_DIR_CHILD_WALK_CAP) {
+                                prepared.push(PreparedOp::Upsert {
+                                    full_path: child.full_path,
+                                    is_dir: child.is_dir,
+                                    size: child.size,
+                                    mtime_sec: child.mtime_sec,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    prepared.push(PreparedOp::Remove {
+                        full_path: op.full_path.clone(),
+                    });
+                }
             }
         }
     }
@@ -886,133 +880,121 @@ fn apply_flushed_ops(
         return Vec::new();
     }
 
-    // Phase 2 (short shared engine.read() only): batch-resolve ext IDs & base index IDs.
-    let resolved: Vec<ResolvedOp> = {
-        let lookup_paths: Vec<&str> = prepared
-            .iter()
-            .map(|p| match p {
-                PreparedOp::Upsert { full_path, .. } | PreparedOp::Remove { full_path } => {
-                    full_path.as_str()
-                }
-            })
-            .collect();
-        let eng = engine.read().unwrap();
-        let mut all_base_ids = eng.find_all_entry_ids_by_paths_batch(&lookup_paths);
-        let mut remove_is_dir = vec![false; prepared.len()];
-
-        for (i, p) in prepared.iter().enumerate() {
-            if let PreparedOp::Remove { full_path } = p {
-                let ids = &mut all_base_ids[i];
-                let entry_is_dir = ids.iter().any(|&gid| eng.is_entry_dir(gid as usize));
-                let has_base_dir = entry_is_dir
-                    || (ids.is_empty() && eng.find_dir_id_by_path(full_path).is_some());
-                if has_base_dir {
-                    remove_is_dir[i] = true;
-                    ids.extend(eng.collect_dir_descendant_ids(full_path));
-                    if ids.len() > 1 {
-                        ids.sort_unstable();
-                        ids.dedup();
-                    }
-                }
+    let lookup_paths: Vec<&str> = prepared
+        .iter()
+        .map(|p| match p {
+            PreparedOp::Upsert { full_path, .. } | PreparedOp::Remove { full_path } => {
+                full_path.as_str()
             }
-        }
+        })
+        .collect();
 
-        let ext_ids: Vec<u16> = prepared
-            .iter()
-            .map(|p| match p {
+    let resolve_phase2 = |eng: &HybridEngine| -> (u64, Vec<(Vec<u32>, bool, u16)>) {
+        let base_sig = eng.snapshot_signature();
+        let mut all_base_ids = eng.find_all_entry_ids_by_paths_batch(&lookup_paths);
+        let mut meta_rows = Vec::with_capacity(prepared.len());
+        for (i, p) in prepared.iter().enumerate() {
+            match p {
+                PreparedOp::Remove { full_path } => {
+                    let ids = &mut all_base_ids[i];
+                    let entry_is_dir = ids.iter().any(|&gid| eng.is_entry_dir(gid as usize));
+                    let has_base_dir = entry_is_dir
+                        || (ids.is_empty() && eng.find_dir_id_by_path(full_path).is_some());
+                    if has_base_dir {
+                        ids.extend(eng.collect_dir_descendant_ids(full_path));
+                        if ids.len() > 1 {
+                            ids.sort_unstable();
+                            ids.dedup();
+                        }
+                    }
+                    meta_rows.push((std::mem::take(ids), has_base_dir, 0u16));
+                }
                 PreparedOp::Upsert {
                     full_path,
                     is_dir: false,
                     ..
                 } => {
                     let (_, name) = split_parent_and_name(full_path);
-                    eng.find_ext_id(&name)
+                    let ext_id = eng.find_ext_id(&name);
+                    meta_rows.push((std::mem::take(&mut all_base_ids[i]), false, ext_id));
                 }
-                _ => 0,
-            })
-            .collect();
-        drop(eng);
-
-        prepared
-            .into_iter()
-            .zip(all_base_ids)
-            .enumerate()
-            .map(|(i, (p, base_ids))| match p {
-                PreparedOp::Upsert {
-                    full_path,
-                    is_dir,
-                    size,
-                    mtime_sec,
-                } => ResolvedOp::Upsert {
-                    full_path,
-                    is_dir,
-                    size,
-                    mtime_sec,
-                    ext_id: ext_ids[i],
-                    base_ids,
-                },
-                PreparedOp::Remove { full_path } => ResolvedOp::Remove {
-                    full_path,
-                    base_ids,
-                    is_dir: remove_is_dir[i],
-                },
-            })
-            .collect()
-    };
-
-    // Phase 3 (RCU overlay.mutate() only — pure RAM, 20ns reader snapshot swap, ZERO I/O):
-    let mut wal_ops = Vec::new();
-    let mut changed = Vec::new();
-    overlay.mutate(|ov| {
-        for r in &resolved {
-            match r {
-                ResolvedOp::Upsert {
-                    full_path,
-                    is_dir,
-                    size,
-                    mtime_sec,
-                    ext_id,
-                    base_ids,
-                } => {
-                    if ov.apply_upsert_prepared(
-                        full_path, *is_dir, *size, *mtime_sec, *ext_id, base_ids,
-                    ) {
-                        wal_ops.push(WalOp::Upsert {
-                            full_path: full_path.clone(),
-                            is_dir: *is_dir,
-                            size: *size,
-                            mtime_sec: *mtime_sec,
-                        });
-                        changed.push(ChangedItem {
-                            full_path: full_path.clone(),
-                            is_dir: *is_dir,
-                            size: *size,
-                            mtime_sec: *mtime_sec,
-                            is_remove: false,
-                        });
-                    }
-                }
-                ResolvedOp::Remove {
-                    full_path,
-                    base_ids,
-                    is_dir,
-                } => {
-                    if ov.apply_remove_prepared(full_path, base_ids) {
-                        wal_ops.push(WalOp::Delete {
-                            full_path: full_path.clone(),
-                        });
-                        changed.push(ChangedItem {
-                            full_path: full_path.clone(),
-                            is_dir: *is_dir,
-                            size: None,
-                            mtime_sec: 0,
-                            is_remove: true,
-                        });
-                    }
+                PreparedOp::Upsert { is_dir: true, .. } => {
+                    meta_rows.push((std::mem::take(&mut all_base_ids[i]), true, 0u16));
                 }
             }
         }
-    });
+        (base_sig, meta_rows)
+    };
+
+    // Phase 2 & 3 with base-signature check so concurrent hot-swap cannot apply stale base_ids.
+    let mut wal_ops = Vec::new();
+    let mut changed = Vec::new();
+    for attempt in 0..2 {
+        let (base_sig, meta_rows) = {
+            let eng = engine.read().unwrap();
+            resolve_phase2(&eng)
+        };
+        let mut stale = false;
+        overlay.mutate(|ov| {
+            let ov_sig = ov.base_signature();
+            if ov_sig != 0 && ov_sig != base_sig {
+                stale = true;
+                return;
+            }
+            for (p, (base_ids, rem_is_dir, ext_id)) in prepared.iter().zip(meta_rows.iter()) {
+                match p {
+                    PreparedOp::Upsert {
+                        full_path,
+                        is_dir,
+                        size,
+                        mtime_sec,
+                    } => {
+                        if ov.apply_upsert_prepared(
+                            full_path,
+                            *is_dir,
+                            *size,
+                            *mtime_sec,
+                            *ext_id,
+                            base_ids,
+                        ) {
+                            wal_ops.push(WalOp::Upsert {
+                                full_path: full_path.clone(),
+                                is_dir: *is_dir,
+                                size: *size,
+                                mtime_sec: *mtime_sec,
+                            });
+                            changed.push(ChangedItem {
+                                full_path: full_path.clone(),
+                                is_dir: *is_dir,
+                                size: *size,
+                                mtime_sec: *mtime_sec,
+                                is_remove: false,
+                            });
+                        }
+                    }
+                    PreparedOp::Remove { full_path } => {
+                        if ov.apply_remove_prepared(full_path, base_ids) {
+                            wal_ops.push(WalOp::Delete {
+                                full_path: full_path.clone(),
+                            });
+                            changed.push(ChangedItem {
+                                full_path: full_path.clone(),
+                                is_dir: *rem_is_dir,
+                                size: None,
+                                mtime_sec: 0,
+                                is_remove: true,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        if !stale || attempt == 1 {
+            break;
+        }
+        wal_ops.clear();
+        changed.clear();
+    }
 
     // Phase 4 (wal.lock() only — no engine or overlay lock held during disk write/flush):
     if !wal_ops.is_empty() {
@@ -1062,48 +1044,63 @@ pub fn rescan_folder_into_overlay(
     filter: &CompiledExclude,
 ) -> io::Result<usize> {
     let entries = WalkdirSource::new(root).enumerate_with_filter(filter, None, None)?;
-    let resolved: Vec<RescanResolved> = {
-        let eng = engine.read().unwrap();
-        entries
-            .into_iter()
-            .map(|ent| {
-                let (_, name) = split_parent_and_name(&ent.full_path);
-                let ext_id = if ent.is_dir { 0 } else { eng.find_ext_id(&name) };
-                let base_ids = eng.find_all_entry_ids_by_path(&ent.full_path);
-                RescanResolved {
-                    full_path: ent.full_path,
-                    is_dir: ent.is_dir,
-                    size: ent.size,
-                    mtime_sec: ent.mtime_sec,
-                    ext_id,
-                    base_ids,
+    let count = entries.len();
+    let mut applied = false;
+    for attempt in 0..2 {
+        let (base_sig, resolved): (u64, Vec<RescanResolved>) = {
+            let eng = engine.read().unwrap();
+            let sig = eng.snapshot_signature();
+            let rows = entries
+                .iter()
+                .map(|ent| {
+                    let (_, name) = split_parent_and_name(&ent.full_path);
+                    let ext_id = if ent.is_dir { 0 } else { eng.find_ext_id(&name) };
+                    let base_ids = eng.find_all_entry_ids_by_path(&ent.full_path);
+                    RescanResolved {
+                        full_path: ent.full_path.clone(),
+                        is_dir: ent.is_dir,
+                        size: ent.size,
+                        mtime_sec: ent.mtime_sec,
+                        ext_id,
+                        base_ids,
+                    }
+                })
+                .collect();
+            (sig, rows)
+        };
+
+        let mut stale = false;
+        overlay.mutate(|ov| {
+            let ov_sig = ov.base_signature();
+            if ov_sig != 0 && ov_sig != base_sig {
+                stale = true;
+                return;
+            }
+            for r in &resolved {
+                ov.apply_upsert_prepared(
+                    &r.full_path,
+                    r.is_dir,
+                    r.size,
+                    r.mtime_sec,
+                    r.ext_id,
+                    &r.base_ids,
+                );
+            }
+            applied = true;
+        });
+
+        if !stale || attempt == 1 {
+            if applied && !resolved.is_empty() {
+                let mut w = wal.lock().unwrap();
+                for r in &resolved {
+                    let _ = w.append_upsert(&r.full_path, r.is_dir, r.size, r.mtime_sec);
                 }
-            })
-            .collect()
-    };
-
-    let count = resolved.len();
-    overlay.mutate(|ov| {
-        for r in &resolved {
-            ov.apply_upsert_prepared(
-                &r.full_path,
-                r.is_dir,
-                r.size,
-                r.mtime_sec,
-                r.ext_id,
-                &r.base_ids,
-            );
+                let _ = w.flush();
+            }
+            break;
         }
-    });
-
-    if !resolved.is_empty() {
-        let mut w = wal.lock().unwrap();
-        for r in &resolved {
-            let _ = w.append_upsert(&r.full_path, r.is_dir, r.size, r.mtime_sec);
-        }
-        let _ = w.flush();
     }
-    Ok(count)
+    Ok(if applied { count } else { 0 })
 }
 
 fn win_hidden_or_system(meta: &fs::Metadata) -> bool {

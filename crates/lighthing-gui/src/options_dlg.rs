@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     ChooseColorW, GetOpenFileNameW, GetSaveFileNameW, CHOOSECOLORW, OFN_FILEMUSTEXIST,
-    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
     LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_PARAM, LVIF_STATE, LVIF_TEXT,
@@ -33,8 +33,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetWindowLongPtrW, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
+    GetWindowLongPtrW, IsWindow, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CREATESTRUCTW, DLGC_WANTALLKEYS, EN_CHANGE, EN_SETFOCUS,
     ES_AUTOHSCROLL, ES_CENTER, ES_NUMBER, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW,
@@ -574,6 +574,23 @@ struct OptionsState {
     hwnd_adv_idle_compact: HWND,
 }
 
+impl Drop for OptionsState {
+    fn drop(&mut self) {
+        unsafe {
+            for f in [self.font, self.font_bold] {
+                if !f.is_null() {
+                    DeleteObject(f as _);
+                }
+            }
+            for b in [self.brush_bg, self.brush_edit, self.brush_swatch] {
+                if !b.is_null() {
+                    DeleteObject(b as _);
+                }
+            }
+        }
+    }
+}
+
 fn global_slot_ref(cfg: &AppConfig, slot: usize) -> &str {
     match slot {
         1 => &cfg.global_hotkey_show,
@@ -878,7 +895,7 @@ unsafe fn pick_efu_file(owner: HWND, is_zh: bool) -> Option<String> {
     ofn.lpstrFile = buf.as_mut_ptr();
     ofn.nMaxFile = buf.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if GetOpenFileNameW(&mut ofn) != 0 {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..len]))
@@ -1656,7 +1673,7 @@ unsafe extern "system" fn opt_hk_edit_proc(
                             st.kb_append_next = false;
                             sync_keyboard_controls(st);
                         } else {
-                            DestroyWindow(dlg_hwnd);
+                            PostMessageW(dlg_hwnd, WM_CLOSE, 0, 0);
                         }
                         return 0;
                     }
@@ -1748,7 +1765,10 @@ unsafe fn submit_options(st: &mut OptionsState, close_after: bool) {
         desktop_changed,
     });
     let wp = if close_after { 2 } else { 1 };
-    PostMessageW(st.owner, WM_OPTIONS_APPLIED, wp, Box::into_raw(res) as LPARAM);
+    let raw_res = Box::into_raw(res);
+    if PostMessageW(st.owner, WM_OPTIONS_APPLIED, wp, raw_res as LPARAM) == 0 {
+        drop(Box::from_raw(raw_res));
+    }
 }
 
 unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
@@ -3052,7 +3072,11 @@ unsafe extern "system" fn options_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam as *const CREATESTRUCTW);
-        let st_ptr = cs.lpCreateParams as *mut OptionsState;
+        let slot = cs.lpCreateParams as *mut Option<Box<OptionsState>>;
+        let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+            return -1;
+        };
+        let st_ptr = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
         let st = &mut *st_ptr;
         st.hwnd = hwnd;
@@ -3265,6 +3289,10 @@ unsafe extern "system" fn options_wnd_proc(
                         .unwrap_or_else(|| color_slot_default(&base_pal, idx));
                     let mut cc_buf = st.custom_colors;
                     if let Some(picked) = open_color_picker(hwnd, init_cr, &mut cc_buf) {
+                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+                            return 0;
+                        }
+                        let st = &mut *ptr;
                         st.custom_colors = cc_buf;
                         if let Some(slot) = color_slot_mut(&mut st.cfg, idx) {
                             *slot = Some(picked);
@@ -3294,10 +3322,15 @@ unsafe extern "system" fn options_wnd_proc(
                     mark_dirty(st);
                 }
                 ID_IDX_DB_BROWSE => {
+                    let is_zh = st.is_zh;
                     if let Some(folder) = pick_folder_with_prompt(
                         hwnd,
-                        tr(st.is_zh, "Select folder for Lighthing database:", "选择 Lighthing 索引数据库保存目录："),
+                        tr(is_zh, "Select folder for Lighthing database:", "选择 Lighthing 索引数据库保存目录："),
                     ) {
+                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+                            return 0;
+                        }
+                        let st = &mut *ptr;
                         let db_file = PathBuf::from(&folder).join("index.lthg").to_string_lossy().into_owned();
                         SetWindowTextW(st.hwnd_idx_db_loc, wide(&db_file).as_ptr());
                         mark_dirty(st);
@@ -3356,10 +3389,15 @@ unsafe extern "system" fn options_wnd_proc(
                 }
                 ID_FLD_LIST | ID_EFU_LIST | ID_EXCL_FOLDERS_LIST => {}
                 ID_FLD_ADD => {
+                    let is_zh = st.is_zh;
                     if let Some(folder) = pick_folder_with_prompt(
                         hwnd,
-                        tr(st.is_zh, "Select folder to index and monitor:", "选择要纳入索引与监控的目录："),
+                        tr(is_zh, "Select folder to index and monitor:", "选择要纳入索引与监控的目录："),
                     ) {
+                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+                            return 0;
+                        }
+                        let st = &mut *ptr;
                         let existing = read_excl_folders_listbox(st.hwnd_fld_list);
                         if !existing.iter().any(|x| x.eq_ignore_ascii_case(&folder)) {
                             let idx = SendMessageW(st.hwnd_fld_list, LB_ADDSTRING, 0, wide(&folder).as_ptr() as LPARAM);
@@ -3384,7 +3422,12 @@ unsafe extern "system" fn options_wnd_proc(
                     PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_RESCAN_FOLDERS, 0);
                 }
                 ID_EFU_ADD => {
-                    if let Some(efu) = pick_efu_file(hwnd, st.is_zh) {
+                    let is_zh = st.is_zh;
+                    if let Some(efu) = pick_efu_file(hwnd, is_zh) {
+                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+                            return 0;
+                        }
+                        let st = &mut *ptr;
                         let existing = read_excl_folders_listbox(st.hwnd_efu_list);
                         if !existing.iter().any(|x| x.eq_ignore_ascii_case(&efu)) {
                             let idx = SendMessageW(st.hwnd_efu_list, LB_ADDSTRING, 0, wide(&efu).as_ptr() as LPARAM);
@@ -3418,8 +3461,9 @@ unsafe extern "system" fn options_wnd_proc(
                 ID_HIST_BTN_CLEAR_SEARCH => {
                     let msg_txt = tr(st.is_zh, "Clear all saved search history entries?", "确定要清空全部已保存的搜索历史记录吗？");
                     let title_txt = tr(st.is_zh, "Search History — Lighthing", "搜索历史 — Lighthing");
+                    let owner = st.owner;
                     if MessageBoxW(hwnd, wide(msg_txt).as_ptr(), wide(title_txt).as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
-                        PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_CLEAR_SEARCH_HIST, 0);
+                        PostMessageW(owner, WM_OPTIONS_ACTION, OPT_ACT_CLEAR_SEARCH_HIST, 0);
                     }
                 }
                 ID_IDX_BTN_REBUILD_NTFS => {
@@ -3435,7 +3479,12 @@ unsafe extern "system" fn options_wnd_proc(
                     PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_OPEN_INI, 0);
                 }
                 ID_EXCL_ADD_FOLDER => {
-                    if let Some(folder) = pick_exclude_folder(hwnd, st.is_zh) {
+                    let is_zh = st.is_zh;
+                    if let Some(folder) = pick_exclude_folder(hwnd, is_zh) {
+                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+                            return 0;
+                        }
+                        let st = &mut *ptr;
                         let existing = read_excl_folders_listbox(st.hwnd_excl_folders_list);
                         if !existing.iter().any(|x| x.eq_ignore_ascii_case(&folder)) {
                             let idx = SendMessageW(st.hwnd_excl_folders_list, LB_ADDSTRING, 0, wide(&folder).as_ptr() as LPARAM);
@@ -3554,44 +3603,52 @@ unsafe extern "system" fn options_wnd_proc(
                     }
                 }
                 ID_BTN_IMPORT => {
+                    let is_zh = st.is_zh;
                     if let Some(p) = pick_settings_import_file(hwnd) {
+                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+                            return 0;
+                        }
                         match fs::read_to_string(&p) {
                             Ok(text) => {
-                                let msg = if AppConfig::looks_like_everything_ini(&text) {
-                                    let n = st.cfg.import_everything_ini(&text);
-                                    if st.is_zh {
-                                        format!(
-                                            "已从 Everything.ini 导入 {n} 项兼容配置：\n{}\n\n请点击“应用”或“确定”保存。",
-                                            p.display()
-                                        )
+                                let msg = {
+                                    let st = &mut *ptr;
+                                    let msg = if AppConfig::looks_like_everything_ini(&text) {
+                                        let n = st.cfg.import_everything_ini(&text);
+                                        if st.is_zh {
+                                            format!(
+                                                "已从 Everything.ini 导入 {n} 项兼容配置：\n{}\n\n请点击“应用”或“确定”保存。",
+                                                p.display()
+                                            )
+                                        } else {
+                                            format!(
+                                                "Imported {n} compatible settings from Everything.ini:\n{}\n\nClick Apply or OK to keep.",
+                                                p.display()
+                                            )
+                                        }
                                     } else {
-                                        format!(
-                                            "Imported {n} compatible settings from Everything.ini:\n{}\n\nClick Apply or OK to keep.",
-                                            p.display()
-                                        )
-                                    }
-                                } else {
-                                    st.cfg = AppConfig::load_from(&p);
-                                    if st.is_zh {
-                                        format!(
-                                            "已导入 Lighthing 配置：\n{}\n\n请点击“应用”或“确定”保存。",
-                                            p.display()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Imported Lighthing settings from:\n{}\n\nClick Apply or OK to keep.",
-                                            p.display()
-                                        )
-                                    }
+                                        st.cfg = AppConfig::load_from(&p);
+                                        if st.is_zh {
+                                            format!(
+                                                "已导入 Lighthing 配置：\n{}\n\n请点击“应用”或“确定”保存。",
+                                                p.display()
+                                            )
+                                        } else {
+                                            format!(
+                                                "Imported Lighthing settings from:\n{}\n\nClick Apply or OK to keep.",
+                                                p.display()
+                                            )
+                                        }
+                                    };
+                                    st.syncing_ui = true;
+                                    sync_all_controls_from_cfg(st);
+                                    st.syncing_ui = false;
+                                    mark_dirty(st);
+                                    msg
                                 };
-                                st.syncing_ui = true;
-                                sync_all_controls_from_cfg(st);
-                                st.syncing_ui = false;
-                                mark_dirty(st);
                                 MessageBoxW(
                                     hwnd,
                                     wide(&msg).as_ptr(),
-                                    wide(tr(st.is_zh, "Import Settings — Lighthing", "导入配置 — Lighthing")).as_ptr(),
+                                    wide(tr(is_zh, "Import Settings — Lighthing", "导入配置 — Lighthing")).as_ptr(),
                                     MB_OK | MB_ICONINFORMATION,
                                 );
                             }
@@ -3600,7 +3657,7 @@ unsafe extern "system" fn options_wnd_proc(
                                 MessageBoxW(
                                     hwnd,
                                     wide(&msg).as_ptr(),
-                                    wide(tr(st.is_zh, "Import Settings — Lighthing", "导入配置 — Lighthing")).as_ptr(),
+                                    wide(tr(is_zh, "Import Settings — Lighthing", "导入配置 — Lighthing")).as_ptr(),
                                     MB_OK | MB_ICONERROR,
                                 );
                             }
@@ -3608,11 +3665,16 @@ unsafe extern "system" fn options_wnd_proc(
                     }
                 }
                 ID_BTN_EXPORT => {
+                    let is_zh = st.is_zh;
                     read_controls_into_cfg(st);
+                    let cfg_clone = st.cfg.clone();
                     if let Some(p) = pick_settings_export_file(hwnd) {
-                        match st.cfg.save_to(&p) {
+                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+                            return 0;
+                        }
+                        match cfg_clone.save_to(&p) {
                             Ok(()) => {
-                                let msg = if st.is_zh {
+                                let msg = if is_zh {
                                     format!("已导出 Lighthing 配置到：\n{}", p.display())
                                 } else {
                                     format!("Exported Lighthing settings to:\n{}", p.display())
@@ -3620,7 +3682,7 @@ unsafe extern "system" fn options_wnd_proc(
                                 MessageBoxW(
                                     hwnd,
                                     wide(&msg).as_ptr(),
-                                    wide(tr(st.is_zh, "Export Settings — Lighthing", "导出配置 — Lighthing")).as_ptr(),
+                                    wide(tr(is_zh, "Export Settings — Lighthing", "导出配置 — Lighthing")).as_ptr(),
                                     MB_OK | MB_ICONINFORMATION,
                                 );
                             }
@@ -3629,7 +3691,7 @@ unsafe extern "system" fn options_wnd_proc(
                                 MessageBoxW(
                                     hwnd,
                                     wide(&msg).as_ptr(),
-                                    wide(tr(st.is_zh, "Export Settings — Lighthing", "导出配置 — Lighthing")).as_ptr(),
+                                    wide(tr(is_zh, "Export Settings — Lighthing", "导出配置 — Lighthing")).as_ptr(),
                                     MB_OK | MB_ICONERROR,
                                 );
                             }
@@ -3682,23 +3744,8 @@ unsafe extern "system" fn options_wnd_proc(
                     unregister_hotkey_capture_edit(h_ed);
                 }
             }
-            if !st.font.is_null() {
-                DeleteObject(st.font as _);
-            }
-            if !st.font_bold.is_null() {
-                DeleteObject(st.font_bold as _);
-            }
-            if !st.brush_bg.is_null() {
-                DeleteObject(st.brush_bg as _);
-            }
-            if !st.brush_edit.is_null() {
-                DeleteObject(st.brush_edit as _);
-            }
-            if !st.brush_swatch.is_null() {
-                DeleteObject(st.brush_swatch as _);
-            }
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -3720,7 +3767,7 @@ unsafe fn pick_settings_import_file(owner: HWND) -> Option<PathBuf> {
     ofn.lpstrFile = buf.as_mut_ptr();
     ofn.nMaxFile = buf.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if GetOpenFileNameW(&mut ofn) != 0 {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
@@ -3746,7 +3793,7 @@ unsafe fn pick_settings_export_file(owner: HWND) -> Option<PathBuf> {
     ofn.nMaxFile = buf.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
     ofn.lpstrDefExt = def_ext.as_ptr();
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if GetSaveFileNameW(&mut ofn) != 0 {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
@@ -3824,7 +3871,7 @@ pub fn open_options_window(
     let start_menu_shortcut = is_start_menu_shortcut_installed();
     let desktop_shortcut = is_desktop_shortcut_installed();
 
-    let state = Box::new(OptionsState {
+    let mut init_state = Some(Box::new(OptionsState {
         owner: parent,
         hwnd: null_mut(),
         dark,
@@ -3986,8 +4033,7 @@ pub fn open_options_window(
         hwnd_adv_cpu_throttle: null_mut(),
         hwnd_adv_cpu_defer: null_mut(),
         hwnd_adv_idle_compact: null_mut(),
-    });
-    let st_ptr = Box::into_raw(state);
+    }));
 
     unsafe {
         let hwnd = CreateWindowExW(
@@ -4002,16 +4048,10 @@ pub fn open_options_window(
             parent,
             null_mut(),
             hinst,
-            st_ptr as *const _,
+            (&mut init_state as *mut Option<Box<OptionsState>>) as *const _,
         );
         if hwnd.is_null() {
-            let boxed = Box::from_raw(st_ptr);
-            if !boxed.brush_bg.is_null() {
-                DeleteObject(boxed.brush_bg as _);
-            }
-            if !boxed.brush_edit.is_null() {
-                DeleteObject(boxed.brush_edit as _);
-            }
+            drop(init_state);
             return;
         }
         register_modeless_hwnd("options", hwnd);

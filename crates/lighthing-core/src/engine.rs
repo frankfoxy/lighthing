@@ -419,6 +419,16 @@ impl HybridEngine {
         };
         let block_offsets =
             read_u64_slice_copy(mmap.slice_bytes(header.block_offsets_off(), (b + 1) * 8));
+        if block_offsets.windows(2).any(|w| w[0] > w[1])
+            || block_offsets
+                .last()
+                .is_some_and(|&end| end > header.names_blob_len())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid .lthg block_offsets table",
+            ));
+        }
         let raw_block_lens =
             read_u32_slice_copy(mmap.slice_bytes(header.raw_block_lens_off(), b * 4));
         let trigram_keys =
@@ -1057,6 +1067,12 @@ impl HybridEngine {
             raw_total += (cur_raw_block.len() - prev_len) as u64;
 
             let stored_name = &cur_raw_block[prev_len..cur_raw_block.len() - 1];
+            if cur_block_idx > u16::MAX as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "index exceeds maximum 65535 blocks",
+                ));
+            }
             if stored_name.len() >= 3 {
                 for w in stored_name.windows(3) {
                     let t = pack_trigram(
@@ -1179,7 +1195,8 @@ impl HybridEngine {
                 let (gid, bname) = base_cursor.current().unwrap();
                 let f = base_paf[gid];
                 let sc_info = if (f & FLAG_SIZE_OVERFLOW) != 0 {
-                    (true, base_ov[base_sc[gid] as usize], 0)
+                    let ov_val = base_ov.get(base_sc[gid] as usize).copied().unwrap_or(0);
+                    (true, ov_val, 0)
                 } else {
                     (false, 0, base_sc[gid])
                 };
@@ -1215,7 +1232,12 @@ impl HybridEngine {
 
         let out_n = out_paf.len();
         let num_blocks = out_n.div_ceil(BLOCK_SIZE);
-        assert!(num_blocks <= u16::MAX as usize, "block count exceeds u16");
+        if num_blocks > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "index exceeds maximum 65535 blocks",
+            ));
+        }
         let num_exts = ext_offsets.len() - 1;
         let inv = encode_inverted_from_pairs(trig_pairs, ext_pairs, num_exts);
 
@@ -1278,6 +1300,24 @@ impl HybridEngine {
         })
     }
 
+    fn reset_to_empty(&mut self) {
+        self.header = FileHeader::default();
+        self.ram = None;
+        self.mmap.close_handles();
+        self.exts = ExtTable {
+            offsets: vec![0],
+            bytes: Vec::new(),
+        };
+        self.block_offsets = vec![0];
+        self.raw_block_lens = Vec::new();
+        self.trigram_keys = Vec::new();
+        self.trigram_spans = Vec::new();
+        self.ext_post_spans = vec![0];
+        self.dir_rank = OnceLock::new();
+        self.dir_path_filter = OnceLock::new();
+        self.pinyin_index = OnceLock::new();
+    }
+
     /// Atomically replaces `target_path` from validated `tmp_path` and hot-swaps the active
     /// `HybridEngine` (keeping write lock duration sub-millisecond even in `InMemory` mode by
     /// preparing the RAM block cache unlocked ahead of acquiring the write lock).
@@ -1306,8 +1346,9 @@ impl HybridEngine {
         if had_orig {
             let _ = fs::remove_file(&bak_path);
             if let Err(e) = fs::rename(target_path, &bak_path) {
-                if let Ok(reopened) = Self::open(target_path, mode) {
-                    *eng = reopened;
+                match Self::open(target_path, mode) {
+                    Ok(reopened) => *eng = reopened,
+                    Err(_) => eng.reset_to_empty(),
                 }
                 return Err(e);
             }
@@ -1315,9 +1356,12 @@ impl HybridEngine {
         if let Err(e) = fs::rename(tmp_path, target_path) {
             if had_orig && bak_path.exists() {
                 let _ = fs::rename(&bak_path, target_path);
-                if let Ok(reopened) = Self::open(target_path, mode) {
-                    *eng = reopened;
+                match Self::open(target_path, mode) {
+                    Ok(reopened) => *eng = reopened,
+                    Err(_) => eng.reset_to_empty(),
                 }
+            } else {
+                eng.reset_to_empty();
             }
             return Err(e);
         }
@@ -1338,9 +1382,12 @@ impl HybridEngine {
                 let _ = fs::remove_file(target_path);
                 if had_orig && bak_path.exists() {
                     let _ = fs::rename(&bak_path, target_path);
-                    if let Ok(reopened) = Self::open(target_path, mode) {
-                        *eng = reopened;
+                    match Self::open(target_path, mode) {
+                        Ok(reopened) => *eng = reopened,
+                        Err(_) => eng.reset_to_empty(),
                     }
+                } else {
+                    eng.reset_to_empty();
                 }
                 Err(e)
             }
@@ -1396,9 +1443,10 @@ impl HybridEngine {
             let e = self.block_offsets[b_idx + 1] as usize;
             let rlen = self.raw_block_lens[b_idx] as usize;
             raw_buf.resize(rlen, 0);
-            let got = decomp
-                .decompress_to_buffer(&blob[s..e], &mut raw_buf)
-                .expect("zstd decompress failed");
+            let Ok(got) = decomp.decompress_to_buffer(&blob[s..e], &mut raw_buf) else {
+                raw_buf.clear();
+                continue;
+            };
             let raw = &raw_buf[..got];
             let base_idx = b_idx * BLOCK_SIZE;
             let mut local = 0usize;
@@ -2073,13 +2121,17 @@ impl HybridEngine {
 
     #[inline]
     fn entry_size(&self, idx: usize) -> Option<u64> {
-        let f = self.paf_slice()[idx];
+        let paf = self.paf_slice();
+        if idx >= paf.len() {
+            return None;
+        }
+        let f = paf[idx];
         if (f & FLAG_SIZE_UNKNOWN) != 0 {
             return None;
         }
-        let sc = self.size_compact_slice()[idx];
+        let sc = *self.size_compact_slice().get(idx)?;
         if (f & FLAG_SIZE_OVERFLOW) != 0 {
-            Some(self.size_overflow_slice()[sc as usize])
+            self.size_overflow_slice().get(sc as usize).copied()
         } else {
             Some(sc as u64)
         }
@@ -2136,9 +2188,14 @@ impl HybridEngine {
                 out.push('\\');
             }
             let d = stack[idx] as usize;
+            if d + 1 >= dno.len() {
+                continue;
+            }
             let s = dno[d] as usize;
             let e = dno[d + 1] as usize;
-            out.push_str(unsafe { std::str::from_utf8_unchecked(&dnb[s..e]) });
+            if s <= e && e <= dnb.len() {
+                out.push_str(std::str::from_utf8(&dnb[s..e]).unwrap_or(""));
+            }
         }
     }
 
@@ -2148,14 +2205,23 @@ impl HybridEngine {
         decomp: &mut zstd::bulk::Decompressor<'_>,
         out: &mut Vec<u8>,
     ) {
+        if b_idx + 1 >= self.block_offsets.len() || b_idx >= self.raw_block_lens.len() {
+            out.clear();
+            return;
+        }
         let s = self.block_offsets[b_idx] as usize;
         let e = self.block_offsets[b_idx + 1] as usize;
-        let src = &self.names_blob_slice()[s..e];
+        let blob = self.names_blob_slice();
+        if s > e || e > blob.len() {
+            out.clear();
+            return;
+        }
+        let src = &blob[s..e];
         out.resize(self.raw_block_lens[b_idx] as usize, 0);
-        let got = decomp
-            .decompress_to_buffer(src, out)
-            .expect("zstd decompress failed");
-        out.truncate(got);
+        match decomp.decompress_to_buffer(src, out) {
+            Ok(got) => out.truncate(got),
+            Err(_) => out.clear(),
+        }
     }
 
     fn decompress_block(&self, b_idx: usize) -> Vec<u8> {
@@ -2195,6 +2261,15 @@ impl HybridEngine {
         let gid = entry_id as usize;
         let paf = self.paf_slice();
         let mtimes = self.mtime_sec_slice();
+        if gid >= paf.len() || gid >= mtimes.len() {
+            return SearchHit {
+                name: String::new(),
+                path: String::new(),
+                size: None,
+                mtime_sec: 0,
+                is_dir: false,
+            };
+        }
         let f = paf[gid];
         let pid = f & PARENT_MASK;
         let mut path = String::with_capacity(260);
@@ -2269,9 +2344,13 @@ impl HybridEngine {
                         continue;
                     }
                     if let Some((dh, buf)) = dh_opt.as_mut() {
-                        let (bytes, r) = dh.read_unbuffered(blob_base + off, len, buf).unwrap();
-                        *ssd_bytes += r;
-                        decode_delta_u16(bytes, &mut tmp_dec);
+                        if let Ok((bytes, r)) = dh.read_unbuffered(blob_base + off, len, buf) {
+                            *ssd_bytes += r;
+                            decode_delta_u16(bytes, &mut tmp_dec);
+                        } else {
+                            let bytes = self.mmap.slice_bytes(blob_base + off, len);
+                            decode_delta_u16(bytes, &mut tmp_dec);
+                        }
                     } else if let Some(ram) = &self.ram {
                         let bytes = &ram.ext_post_blob[off as usize..off as usize + len];
                         decode_delta_u16(bytes, &mut tmp_dec);
@@ -2306,9 +2385,13 @@ impl HybridEngine {
                 let mut tmp_i = Vec::new();
                 for (idx, (off, len)) in spans.into_iter().enumerate() {
                     if let Some((dh, buf)) = dh_opt.as_mut() {
-                        let (bytes, r) = dh.read_unbuffered(blob_base + off, len, buf).unwrap();
-                        *ssd_bytes += r;
-                        decode_delta_u16(bytes, &mut tmp_dec);
+                        if let Ok((bytes, r)) = dh.read_unbuffered(blob_base + off, len, buf) {
+                            *ssd_bytes += r;
+                            decode_delta_u16(bytes, &mut tmp_dec);
+                        } else {
+                            let bytes = self.mmap.slice_bytes(blob_base + off, len);
+                            decode_delta_u16(bytes, &mut tmp_dec);
+                        }
                     } else if let Some(ram) = &self.ram {
                         let bytes = &ram.trigram_postings[off as usize..off as usize + len];
                         decode_delta_u16(bytes, &mut tmp_dec);
@@ -2399,7 +2482,7 @@ impl HybridEngine {
         let paged: Vec<HitKey> = if opts.limit == 0 || opts.offset >= keys.len() {
             Vec::new()
         } else {
-            let end = (opts.offset + opts.limit).min(keys.len());
+            let end = opts.offset.saturating_add(opts.limit).min(keys.len());
             keys[opts.offset..end].to_vec()
         };
         let hits = self.materialize_hits(&paged, overlay);
@@ -2614,10 +2697,14 @@ impl HybridEngine {
         let plan = build_trigram_plan(compiled);
         let mut plan_ssd_bytes = 0u64;
         let mut cand_blocks_opt = if cold_ssd {
-            let dh = DirectHandle::open(&self.path).unwrap();
-            let mut buf = AlignedBuf::new(256 * 1024);
-            let mut wrap = Some((&dh, &mut buf));
-            self.eval_plan(&plan, &mut wrap, &mut plan_ssd_bytes)
+            if let Ok(dh) = DirectHandle::open(&self.path) {
+                let mut buf = AlignedBuf::new(256 * 1024);
+                let mut wrap = Some((&dh, &mut buf));
+                self.eval_plan(&plan, &mut wrap, &mut plan_ssd_bytes)
+            } else {
+                let mut wrap = None;
+                self.eval_plan(&plan, &mut wrap, &mut plan_ssd_bytes)
+            }
         } else {
             let mut wrap = None;
             self.eval_plan(&plan, &mut wrap, &mut plan_ssd_bytes)
@@ -2710,7 +2797,7 @@ impl HybridEngine {
                         .fold(
                             || {
                                 (
-                                    DirectHandle::open(&self.path).unwrap(),
+                                    DirectHandle::open(&self.path).ok(),
                                     AlignedBuf::new(2 * 1024 * 1024 + 65536),
                                     zstd::bulk::Decompressor::new().unwrap(),
                                     Vec::with_capacity(32 * 1024),
@@ -2718,35 +2805,43 @@ impl HybridEngine {
                                     Vec::with_capacity(64),
                                 )
                             },
-                            |(dh, mut io_buf, mut decomp, mut raw_buf, mut acc, mut local_ids),
+                            |(dh_opt, mut io_buf, mut decomp, mut raw_buf, mut acc, mut local_ids),
                              (bs, be)| {
                                 if is_cancelled(cancel) {
-                                    return (dh, io_buf, decomp, raw_buf, acc, local_ids);
+                                    return (dh_opt, io_buf, decomp, raw_buf, acc, local_ids);
                                 }
                                 let off_s = self.block_offsets[bs];
                                 let off_e = self.block_offsets[be];
-                                let (chunk_bytes, read_bytes) = dh
-                                    .read_unbuffered(
-                                        blob_base + off_s,
-                                        (off_e - off_s) as usize,
-                                        &mut io_buf,
-                                    )
-                                    .unwrap();
-                                ssd_bytes.fetch_add(read_bytes, AtomicOrd::Relaxed);
+                                let need_len = (off_e.saturating_sub(off_s)) as usize;
+                                let chunk_bytes: &[u8] = if let Some(ref dh) = dh_opt {
+                                    match dh.read_unbuffered(blob_base + off_s, need_len, &mut io_buf)
+                                    {
+                                        Ok((bytes, read_bytes)) => {
+                                            ssd_bytes.fetch_add(read_bytes, AtomicOrd::Relaxed);
+                                            bytes
+                                        }
+                                        Err(_) => self.mmap.slice_bytes(blob_base + off_s, need_len),
+                                    }
+                                } else {
+                                    self.mmap.slice_bytes(blob_base + off_s, need_len)
+                                };
                                 for b_idx in bs..be {
                                     if is_cancelled(cancel) {
                                         break;
                                     }
                                     let rel_s = (self.block_offsets[b_idx] - off_s) as usize;
                                     let rel_e = (self.block_offsets[b_idx + 1] - off_s) as usize;
+                                    if rel_s > rel_e || rel_e > chunk_bytes.len() {
+                                        continue;
+                                    }
                                     let rlen = self.raw_block_lens[b_idx] as usize;
                                     raw_buf.resize(rlen, 0);
-                                    let got = decomp
-                                        .decompress_to_buffer(
-                                            &chunk_bytes[rel_s..rel_e],
-                                            &mut raw_buf,
-                                        )
-                                        .expect("zstd decompress failed");
+                                    let Ok(got) = decomp
+                                        .decompress_to_buffer(&chunk_bytes[rel_s..rel_e], &mut raw_buf)
+                                    else {
+                                        raw_buf.clear();
+                                        continue;
+                                    };
                                     let raw = &raw_buf[..got];
                                     self.eval_block_dispatch(
                                         b_idx,
@@ -2762,7 +2857,7 @@ impl HybridEngine {
                                         &mut acc,
                                     );
                                 }
-                                (dh, io_buf, decomp, raw_buf, acc, local_ids)
+                                (dh_opt, io_buf, decomp, raw_buf, acc, local_ids)
                             },
                         )
                         .map(|(_, _, _, _, acc, _)| acc)
@@ -2824,9 +2919,12 @@ impl HybridEngine {
                                     let e = self.block_offsets[b_idx + 1] as usize;
                                     let rlen = self.raw_block_lens[b_idx] as usize;
                                     raw_buf.resize(rlen, 0);
-                                    let got = decomp
+                                    let Ok(got) = decomp
                                         .decompress_to_buffer(&blob[s..e], &mut raw_buf)
-                                        .expect("zstd decompress failed");
+                                    else {
+                                        raw_buf.clear();
+                                        continue;
+                                    };
                                     let raw = &raw_buf[..got];
                                     self.eval_block_dispatch(
                                         b_idx,
@@ -2860,13 +2958,23 @@ impl HybridEngine {
                     let mut spans = Vec::with_capacity(cands.len());
                     let mut i = 0usize;
                     while i < cands.len() {
+                        if (cands[i] as usize) >= nb {
+                            i += 1;
+                            continue;
+                        }
                         let start_off = self.block_offsets[cands[i] as usize];
                         let mut j = i + 1;
                         while j < cands.len() {
+                            let cur_b = cands[j] as usize;
+                            if cur_b >= nb {
+                                break;
+                            }
                             let prev_end = self.block_offsets[cands[j - 1] as usize + 1];
-                            let cur_start = self.block_offsets[cands[j] as usize];
-                            let cur_end = self.block_offsets[cands[j] as usize + 1];
-                            if cur_start - prev_end <= 64 * 1024
+                            let cur_start = self.block_offsets[cur_b];
+                            let cur_end = self.block_offsets[cur_b + 1];
+                            if cur_start >= prev_end
+                                && cur_start - prev_end <= 64 * 1024
+                                && cur_end >= start_off
                                 && cur_end - start_off <= 1024 * 1024
                             {
                                 j += 1;
@@ -2882,7 +2990,7 @@ impl HybridEngine {
                         .fold(
                             || {
                                 (
-                                    DirectHandle::open(&self.path).unwrap(),
+                                    DirectHandle::open(&self.path).ok(),
                                     AlignedBuf::new(1024 * 1024 + 65536),
                                     zstd::bulk::Decompressor::new().unwrap(),
                                     Vec::with_capacity(32 * 1024),
@@ -2890,28 +2998,36 @@ impl HybridEngine {
                                     ChunkAcc::new(opts, keep_limit),
                                 )
                             },
-                            |(dh, mut io_buf, mut decomp, mut raw_buf, mut local_ids, mut acc),
+                            |(dh_opt, mut io_buf, mut decomp, mut raw_buf, mut local_ids, mut acc),
                              (si, sj)| {
                                 if is_cancelled(cancel) {
-                                    return (dh, io_buf, decomp, raw_buf, local_ids, acc);
+                                    return (dh_opt, io_buf, decomp, raw_buf, local_ids, acc);
                                 }
                                 let first_b = cands[si] as usize;
                                 let last_b = cands[sj - 1] as usize;
                                 let off_s = self.block_offsets[first_b];
                                 let off_e = self.block_offsets[last_b + 1];
-                                let (bytes, r) = dh
-                                    .read_unbuffered(
-                                        blob_base + off_s,
-                                        (off_e - off_s) as usize,
-                                        &mut io_buf,
-                                    )
-                                    .unwrap();
-                                ssd_bytes.fetch_add(r, AtomicOrd::Relaxed);
+                                let need_len = (off_e.saturating_sub(off_s)) as usize;
+                                let bytes: &[u8] = if let Some(ref dh) = dh_opt {
+                                    match dh.read_unbuffered(blob_base + off_s, need_len, &mut io_buf)
+                                    {
+                                        Ok((b, r)) => {
+                                            ssd_bytes.fetch_add(r, AtomicOrd::Relaxed);
+                                            b
+                                        }
+                                        Err(_) => self.mmap.slice_bytes(blob_base + off_s, need_len),
+                                    }
+                                } else {
+                                    self.mmap.slice_bytes(blob_base + off_s, need_len)
+                                };
                                 for &b_u16 in &cands[si..sj] {
                                     if is_cancelled(cancel) {
                                         break;
                                     }
                                     let b_idx = b_u16 as usize;
+                                    if b_idx >= nb {
+                                        continue;
+                                    }
                                     if let Some(eids) = single_ext {
                                         self.eval_ext_only_block(
                                             b_idx,
@@ -2938,11 +3054,17 @@ impl HybridEngine {
                                     }
                                     let rel_s = (self.block_offsets[b_idx] - off_s) as usize;
                                     let rel_e = (self.block_offsets[b_idx + 1] - off_s) as usize;
+                                    if rel_s > rel_e || rel_e > bytes.len() {
+                                        continue;
+                                    }
                                     let rlen = self.raw_block_lens[b_idx] as usize;
                                     raw_buf.resize(rlen, 0);
-                                    let got = decomp
-                                        .decompress_to_buffer(&bytes[rel_s..rel_e], &mut raw_buf)
-                                        .expect("zstd decompress failed");
+                                    let Ok(got) =
+                                        decomp.decompress_to_buffer(&bytes[rel_s..rel_e], &mut raw_buf)
+                                    else {
+                                        raw_buf.clear();
+                                        continue;
+                                    };
                                     let raw = &raw_buf[..got];
                                     self.eval_block_dispatch(
                                         b_idx,
@@ -2958,7 +3080,7 @@ impl HybridEngine {
                                         &mut acc,
                                     );
                                 }
-                                (dh, io_buf, decomp, raw_buf, local_ids, acc)
+                                (dh_opt, io_buf, decomp, raw_buf, local_ids, acc)
                             },
                         )
                         .map(|(_, _, _, _, _, acc)| acc)
@@ -2989,6 +3111,9 @@ impl HybridEngine {
                                         break;
                                     }
                                     let b_idx = b_u16 as usize;
+                                    if b_idx >= nb {
+                                        continue;
+                                    }
                                     if let Some(eids) = single_ext {
                                         self.eval_ext_only_block(
                                             b_idx,
@@ -3017,9 +3142,12 @@ impl HybridEngine {
                                     let e = self.block_offsets[b_idx + 1] as usize;
                                     let rlen = self.raw_block_lens[b_idx] as usize;
                                     raw_buf.resize(rlen, 0);
-                                    let got = decomp
+                                    let Ok(got) = decomp
                                         .decompress_to_buffer(&blob[s..e], &mut raw_buf)
-                                        .expect("zstd decompress failed");
+                                    else {
+                                        raw_buf.clear();
+                                        continue;
+                                    };
                                     let raw = &raw_buf[..got];
                                     self.eval_block_dispatch(
                                         b_idx,
@@ -3375,7 +3503,7 @@ impl HybridEngine {
         let paged: Vec<HitKey> = if opts.limit == 0 || opts.offset >= keys.len() {
             Vec::new()
         } else {
-            let end = (opts.offset + opts.limit).min(keys.len());
+            let end = opts.offset.saturating_add(opts.limit).min(keys.len());
             keys[opts.offset..end].to_vec()
         };
         let hits = self.materialize_hits(&paged, overlay);
@@ -3524,38 +3652,58 @@ impl HybridEngine {
                 .fold(
                     || {
                         (
-                            DirectHandle::open(&self.path).unwrap(),
+                            DirectHandle::open(&self.path).ok(),
                             AlignedBuf::new(2 * 1024 * 1024),
                             AlignedBuf::new(2 * 1024 * 1024),
                             AlignedBuf::new(2 * 1024 * 1024),
                             ChunkAcc::new(opts, keep_limit),
                         )
                     },
-                    |(dh, mut b_paf, mut b_sc, mut b_mt, mut acc), c| {
+                    |(dh_opt, mut b_paf, mut b_sc, mut b_mt, mut acc), c| {
                         if is_cancelled(cancel) {
-                            return (dh, b_paf, b_sc, b_mt, acc);
+                            return (dh_opt, b_paf, b_sc, b_mt, acc);
                         }
                         let s = c * chunk;
                         let e = (s + chunk).min(n);
                         let cnt = e - s;
-                        let (p_bytes, r1) = dh
-                            .read_unbuffered(paf_off + (s * 4) as u64, cnt * 4, &mut b_paf)
-                            .unwrap();
-                        let (s_bytes, r2) = dh
-                            .read_unbuffered(sc_off + (s * 4) as u64, cnt * 4, &mut b_sc)
-                            .unwrap();
-                        let (m_bytes, r3) = dh
-                            .read_unbuffered(mt_off + (s * 4) as u64, cnt * 4, &mut b_mt)
-                            .unwrap();
-                        ssd_bytes.fetch_add(r1 + r2 + r3, AtomicOrd::Relaxed);
-                        let cpaf = unsafe {
-                            std::slice::from_raw_parts(p_bytes.as_ptr() as *const u32, cnt)
+                        let direct_slices = dh_opt.as_ref().and_then(|dh| {
+                            let (p_bytes, r1) = dh
+                                .read_unbuffered(paf_off + (s * 4) as u64, cnt * 4, &mut b_paf)
+                                .ok()?;
+                            let (s_bytes, r2) = dh
+                                .read_unbuffered(sc_off + (s * 4) as u64, cnt * 4, &mut b_sc)
+                                .ok()?;
+                            let (m_bytes, r3) = dh
+                                .read_unbuffered(mt_off + (s * 4) as u64, cnt * 4, &mut b_mt)
+                                .ok()?;
+                            if p_bytes.len() == cnt * 4
+                                && s_bytes.len() == cnt * 4
+                                && m_bytes.len() == cnt * 4
+                                && (p_bytes.as_ptr() as usize).is_multiple_of(4)
+                                && (s_bytes.as_ptr() as usize).is_multiple_of(4)
+                                && (m_bytes.as_ptr() as usize).is_multiple_of(4)
+                            {
+                                ssd_bytes.fetch_add(r1 + r2 + r3, AtomicOrd::Relaxed);
+                                unsafe {
+                                    Some((
+                                        std::slice::from_raw_parts(p_bytes.as_ptr() as *const u32, cnt),
+                                        std::slice::from_raw_parts(s_bytes.as_ptr() as *const u32, cnt),
+                                        std::slice::from_raw_parts(m_bytes.as_ptr() as *const u32, cnt),
+                                    ))
+                                }
+                            } else {
+                                None
+                            }
+                        });
+                        let sc_full = if direct_slices.is_none() {
+                            Some(self.size_compact_slice())
+                        } else {
+                            None
                         };
-                        let csc = unsafe {
-                            std::slice::from_raw_parts(s_bytes.as_ptr() as *const u32, cnt)
-                        };
-                        let cmt = unsafe {
-                            std::slice::from_raw_parts(m_bytes.as_ptr() as *const u32, cnt)
+                        let (cpaf, csc, cmt) = if let Some(ds) = direct_slices {
+                            ds
+                        } else {
+                            (&paf[s..e], &sc_full.unwrap()[s..e], &mtimes[s..e])
                         };
                         for local in 0..cnt {
                             let gid = s + local;
@@ -3574,7 +3722,7 @@ impl HybridEngine {
                             let sz_opt = if (f & FLAG_SIZE_UNKNOWN) != 0 {
                                 None
                             } else if (f & FLAG_SIZE_OVERFLOW) != 0 {
-                                Some(ov_slice[csc[local] as usize])
+                                ov_slice.get(csc[local] as usize).copied()
                             } else {
                                 Some(csc[local] as u64)
                             };
@@ -3602,7 +3750,7 @@ impl HybridEngine {
                             };
                             acc.push_rank(rank, is_dir, sz_opt);
                         }
-                        (dh, b_paf, b_sc, b_mt, acc)
+                        (dh_opt, b_paf, b_sc, b_mt, acc)
                     },
                 )
                 .map(|(_, _, _, _, acc)| acc)
@@ -4323,16 +4471,24 @@ impl<'a> BlockNameCache<'a> {
             if self.blocks.len() >= 128 {
                 self.blocks.clear();
             }
-            let s = self.engine.block_offsets[b] as usize;
-            let e = self.engine.block_offsets[b + 1] as usize;
-            let src = &self.engine.names_blob_slice()[s..e];
-            let mut out = vec![0u8; self.engine.raw_block_lens[b] as usize];
-            let got = self
-                .decomp
-                .decompress_to_buffer(src, &mut out)
-                .expect("zstd decompress failed");
-            out.truncate(got);
-            self.blocks.insert(b, out);
+            if b + 1 < self.engine.block_offsets.len() && b < self.engine.raw_block_lens.len() {
+                let s = self.engine.block_offsets[b] as usize;
+                let e = self.engine.block_offsets[b + 1] as usize;
+                let blob = self.engine.names_blob_slice();
+                if s <= e && e <= blob.len() {
+                    let src = &blob[s..e];
+                    let mut out = vec![0u8; self.engine.raw_block_lens[b] as usize];
+                    match self.decomp.decompress_to_buffer(src, &mut out) {
+                        Ok(got) => out.truncate(got),
+                        Err(_) => out.clear(),
+                    }
+                    self.blocks.insert(b, out);
+                } else {
+                    self.blocks.insert(b, Vec::new());
+                }
+            } else {
+                self.blocks.insert(b, Vec::new());
+            }
         }
         entry_name_from_block(&self.blocks[&b], local)
     }

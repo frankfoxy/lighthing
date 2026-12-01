@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use hashbrown::HashMap;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, POINT, WPARAM};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::DataExchange::{
@@ -148,7 +148,9 @@ pub fn show_properties(hwnd: HWND, full_path: &str) {
 
 pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
     let utf16 = wide(text);
-    let bytes = utf16.len() * 2;
+    let Some(bytes) = utf16.len().checked_mul(2) else {
+        return;
+    };
     unsafe {
         if OpenClipboard(hwnd) == 0 {
             return;
@@ -157,10 +159,14 @@ pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
         let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if !hmem.is_null() {
             let ptr = GlobalLock(hmem) as *mut u8;
-            if !ptr.is_null() {
+            if ptr.is_null() {
+                let _ = GlobalFree(hmem);
+            } else {
                 copy_nonoverlapping(utf16.as_ptr() as *const u8, ptr, bytes);
                 GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT, hmem);
+                if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                    let _ = GlobalFree(hmem);
+                }
             }
         }
         CloseClipboard();
@@ -177,11 +183,18 @@ pub fn copy_bgra_image_to_clipboard(
     if width <= 0 || height <= 0 {
         return false;
     }
-    let row_bytes = width as usize * 4;
-    let total_px_bytes = row_bytes.saturating_mul(height as usize);
+    let Some(row_bytes) = (width as usize).checked_mul(4) else {
+        return false;
+    };
+    let Some(total_px_bytes) = row_bytes.checked_mul(height as usize) else {
+        return false;
+    };
     if bgra_top_down.len() < total_px_bytes {
         return false;
     }
+    let Ok(bi_size_image) = u32::try_from(total_px_bytes) else {
+        return false;
+    };
     #[repr(C)]
     struct BitmapInfoHeaderRaw {
         bi_size: u32,
@@ -197,7 +210,9 @@ pub fn copy_bgra_image_to_clipboard(
         bi_clr_important: u32,
     }
     let hdr_size = std::mem::size_of::<BitmapInfoHeaderRaw>();
-    let dib_bytes = hdr_size + total_px_bytes;
+    let Some(dib_bytes) = hdr_size.checked_add(total_px_bytes) else {
+        return false;
+    };
     let hdr = BitmapInfoHeaderRaw {
         bi_size: hdr_size as u32,
         bi_width: width,
@@ -205,7 +220,7 @@ pub fn copy_bgra_image_to_clipboard(
         bi_planes: 1,
         bi_bit_count: 32,
         bi_compression: 0,
-        bi_size_image: total_px_bytes as u32,
+        bi_size_image,
         bi_x_pels_per_meter: 0,
         bi_y_pels_per_meter: 0,
         bi_clr_used: 0,
@@ -223,6 +238,7 @@ pub fn copy_bgra_image_to_clipboard(
         }
         let dst = GlobalLock(hmem) as *mut u8;
         if dst.is_null() {
+            let _ = GlobalFree(hmem);
             CloseClipboard();
             return false;
         }
@@ -238,25 +254,56 @@ pub fn copy_bgra_image_to_clipboard(
         }
         GlobalUnlock(hmem);
         let ok = !SetClipboardData(CF_DIB, hmem).is_null();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
         CloseClipboard();
         ok
     }
 }
 
-pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) {
-    if paths.is_empty() {
-        return;
+fn sanitize_win_shell_path(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
     }
+    let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) {
     let mut list_u16: Vec<u16> = Vec::new();
-    for p in paths {
+    let mut count = 0usize;
+    for raw in paths {
+        let Some(p) = sanitize_win_shell_path(raw) else {
+            continue;
+        };
         use std::os::windows::ffi::OsStrExt;
-        list_u16.extend(std::ffi::OsStr::new(p).encode_wide());
+        list_u16.extend(std::ffi::OsStr::new(&p).encode_wide());
         list_u16.push(0);
+        count += 1;
+    }
+    if count == 0 {
+        return;
     }
     list_u16.push(0); // double NUL terminator
 
     let df_size = std::mem::size_of::<DROPFILES>();
-    let total_bytes = df_size + list_u16.len() * 2;
+    let Some(list_bytes) = list_u16.len().checked_mul(2) else {
+        return;
+    };
+    let Some(total_bytes) = df_size.checked_add(list_bytes) else {
+        return;
+    };
     unsafe {
         if OpenClipboard(hwnd) == 0 {
             return;
@@ -265,7 +312,9 @@ pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) {
         let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
         if !hmem.is_null() {
             let ptr = GlobalLock(hmem) as *mut u8;
-            if !ptr.is_null() {
+            if ptr.is_null() {
+                let _ = GlobalFree(hmem);
+            } else {
                 let df = DROPFILES {
                     pFiles: df_size as u32,
                     pt: POINT { x: 0, y: 0 },
@@ -276,10 +325,12 @@ pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) {
                 copy_nonoverlapping(
                     list_u16.as_ptr() as *const u8,
                     ptr.add(df_size),
-                    list_u16.len() * 2,
+                    list_bytes,
                 );
                 GlobalUnlock(hmem);
-                SetClipboardData(CF_HDROP, hmem);
+                if SetClipboardData(CF_HDROP, hmem).is_null() {
+                    let _ = GlobalFree(hmem);
+                }
             }
         }
         CloseClipboard();
@@ -287,14 +338,19 @@ pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) {
 }
 
 pub fn delete_files(hwnd: HWND, paths: &[String], permanent: bool) {
-    if paths.is_empty() {
-        return;
-    }
     let mut from_u16: Vec<u16> = Vec::new();
-    for p in paths {
+    let mut count = 0usize;
+    for raw in paths {
+        let Some(p) = sanitize_win_shell_path(raw) else {
+            continue;
+        };
         use std::os::windows::ffi::OsStrExt;
-        from_u16.extend(std::ffi::OsStr::new(p).encode_wide());
+        from_u16.extend(std::ffi::OsStr::new(&p).encode_wide());
         from_u16.push(0);
+        count += 1;
+    }
+    if count == 0 {
+        return;
     }
     from_u16.push(0);
 
@@ -378,8 +434,41 @@ pub fn posix_shell_quote(s: &str) -> String {
     out
 }
 
+/// Validates and converts a Windows path to a canonical WSL `/mnt/<drive>/...` path for deletion/rename,
+/// rejecting DrvFs PUA `/` (`\u{F02F}`) / `.` (`\u{F02E}`), trailing slashes, and `.`/`..` components.
+pub fn windows_path_to_wsl_linux(win_path: &str) -> Option<String> {
+    if win_path.contains(['\0', '\r', '\n', '\u{F02F}', '\u{F02E}']) {
+        return None;
+    }
+    let clean = win_path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(win_path)
+        .trim_matches(['\r', '\n', '\0']);
+    if !is_safe_wsl_delete_target(clean) || clean.ends_with(['\\', '/']) {
+        return None;
+    }
+    let wsl_path = to_wsl_path_for_exec(clean);
+    let wb = wsl_path.as_bytes();
+    if !(wb.starts_with(b"/mnt/")
+        && wb.len() > 7
+        && wb[5].is_ascii_alphabetic()
+        && wb[6] == b'/')
+    {
+        return None;
+    }
+    if wsl_path.ends_with('/') {
+        return None;
+    }
+    for seg in wsl_path[7..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(['\0', '\r', '\n']) {
+            return None;
+        }
+    }
+    Some(wsl_path)
+}
+
 /// Strict safety guard rejecting empty/whitespace-only strings, control characters, `.` / `..`,
-/// drive roots, bare UNC share roots, and protected Windows system/user-profile roots.
+/// PUA `/` or `.`, drive roots, bare UNC share roots, and protected Windows system/user-profile roots.
 pub fn is_safe_wsl_delete_target(win_path: &str) -> bool {
     let clean = win_path
         .strip_prefix(r"\\?\")
@@ -388,7 +477,7 @@ pub fn is_safe_wsl_delete_target(win_path: &str) -> bool {
     if clean.is_empty() || clean.trim().is_empty() {
         return false;
     }
-    if win_path.contains(['\0', '\r', '\n']) {
+    if win_path.contains(['\0', '\r', '\n', '\u{F02F}', '\u{F02E}']) {
         return false;
     }
     if clean
@@ -450,14 +539,9 @@ pub fn build_wsl_delete_command_preview(
     allow_recursive: bool,
 ) -> Result<String, String> {
     let clean = win_path.trim_matches(['\r', '\n', '\0']);
-    if !is_safe_wsl_delete_target(clean) {
-        return Err(String::from("BLOCKED: unsafe or protected path"));
-    }
-    let wsl_path = to_wsl_path_for_exec(clean);
-    let b = wsl_path.as_bytes();
-    if !(b.starts_with(b"/mnt/") && b.len() > 7 && b[5].is_ascii_alphabetic() && b[6] == b'/') {
-        return Err(String::from("BLOCKED: path cannot map to WSL /mnt/<drive>/..."));
-    }
+    let Some(wsl_path) = windows_path_to_wsl_linux(clean) else {
+        return Err(String::from("BLOCKED: unsafe path or cannot map to WSL /mnt/<drive>/..."));
+    };
     let quoted = posix_shell_quote(&wsl_path);
     if !is_dir {
         Ok(format!("wsl.exe -- rm -f -- {quoted}"))
@@ -491,14 +575,12 @@ pub fn rename_via_wsl(old_path: &str, new_path: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    if !is_safe_wsl_delete_target(old_path) || !is_safe_wsl_delete_target(new_path) {
+    let (Some(wsl_old), Some(wsl_new)) = (
+        windows_path_to_wsl_linux(old_path),
+        windows_path_to_wsl_linux(new_path),
+    ) else {
         return Err("Unsafe or protected path rejected for WSL rename.".to_string());
-    }
-    let wsl_old = to_wsl_path_for_exec(old_path);
-    let wsl_new = to_wsl_path_for_exec(new_path);
-    if !wsl_old.starts_with("/mnt/") || !wsl_new.starts_with("/mnt/") {
-        return Err("Path cannot be mapped to WSL /mnt/...".to_string());
-    }
+    };
     let case_only = new_path.eq_ignore_ascii_case(old_path);
     let out = if case_only {
         std::process::Command::new("wsl.exe")
@@ -616,15 +698,7 @@ pub fn scan_wsl_delete_impact(targets: &[(String, bool)], max_entries: usize) ->
 
     for (raw_path, hint_is_dir) in targets {
         let clean = raw_path.trim_matches(['\r', '\n', '\0']);
-        if !is_safe_wsl_delete_target(clean) {
-            scan.blocked_count += 1;
-            scan.all_verified_empty_safe_dirs = false;
-            continue;
-        }
-        let wsl_path = to_wsl_path_for_exec(clean);
-        let wb = wsl_path.as_bytes();
-        if !(wb.starts_with(b"/mnt/") && wb.len() > 7 && wb[5].is_ascii_alphabetic() && wb[6] == b'/')
-        {
+        if windows_path_to_wsl_linux(clean).is_none() {
             scan.blocked_count += 1;
             scan.all_verified_empty_safe_dirs = false;
             continue;
@@ -743,7 +817,7 @@ where
     let total = targets.len();
     let mut report = WslDeleteReport::default();
 
-    for (idx, (raw_path, hint_is_dir)) in targets.iter().enumerate() {
+    for (idx, (raw_path, _hint_is_dir)) in targets.iter().enumerate() {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             report.cancelled = true;
             break;
@@ -755,28 +829,27 @@ where
             current_path: clean.clone(),
         });
 
-        if !is_safe_wsl_delete_target(&clean) {
+        let Some(wsl_path) = windows_path_to_wsl_linux(&clean) else {
             report
                 .failed
                 .push((clean, "Unsafe or protected path rejected".to_string()));
             continue;
-        }
-        let wsl_path = to_wsl_path_for_exec(&clean);
-        let wb = wsl_path.as_bytes();
-        if !(wb.starts_with(b"/mnt/") && wb.len() > 7 && wb[5].is_ascii_alphabetic() && wb[6] == b'/')
-        {
-            report
-                .failed
-                .push((clean, "Path cannot be mapped to WSL /mnt/...".to_string()));
-            continue;
-        }
+        };
 
         let ext = extended_win_path(&clean);
-        let meta_opt = std::fs::symlink_metadata(&ext).ok();
-        let is_reparse = meta_opt.as_ref().is_some_and(|m| {
-            m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        });
-        let is_dir = meta_opt.as_ref().map_or(*hint_is_dir, |m| m.is_dir());
+        let meta = match std::fs::symlink_metadata(&ext) {
+            Ok(m) => m,
+            Err(e) => {
+                report.failed.push((
+                    clean,
+                    format!("Cannot verify target metadata before WSL delete: {e}"),
+                ));
+                continue;
+            }
+        };
+        let is_reparse =
+            meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        let is_dir = meta.is_dir();
 
         let cmd_args: [&str; 4] = if is_reparse {
             if is_dir {
@@ -831,6 +904,8 @@ where
                             std::thread::sleep(std::time::Duration::from_millis(35));
                         }
                         Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
                             exit_status = None;
                             let _ = e;
                             break;
@@ -985,11 +1060,11 @@ pub fn open_in_terminal(hwnd: HWND, full_path: &str, is_dir: bool, cmd_template:
             SW_SHOWNORMAL,
         )
     };
-    if (ret as isize) <= 32 {
+    if (ret as usize) <= 32 {
         let cmd_exe = wide("cmd.exe");
         let fallback_params = wide(&format!("/K cd /d \"{dir_str}\""));
         unsafe {
-            ShellExecuteW(
+            let _ = ShellExecuteW(
                 hwnd,
                 verb.as_ptr(),
                 cmd_exe.as_ptr(),
@@ -1208,5 +1283,21 @@ mod tests {
         assert!(!f1.exists() && !f2.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_path_to_wsl_linux_rejects_pua_slash_dot_and_traversal() {
+        assert_eq!(
+            windows_path_to_wsl_linux(r"D:\work\foo.txt").as_deref(),
+            Some("/mnt/d/work/foo.txt")
+        );
+        // PUA slash (\u{F02F}) and PUA dot (\u{F02E}) must be rejected
+        let pua_slash = format!(r"D:\work\bad{}sub", '\u{F02F}');
+        let pua_dot = format!(r"D:\work\{}{}", '\u{F02E}', '\u{F02E}');
+        assert_eq!(windows_path_to_wsl_linux(&pua_slash), None);
+        assert_eq!(windows_path_to_wsl_linux(&pua_dot), None);
+        assert_eq!(windows_path_to_wsl_linux(r"D:\work\dir\"), None);
+        assert_eq!(windows_path_to_wsl_linux(r"D:\work\dir/"), None);
+        assert_eq!(windows_path_to_wsl_linux(r"D:\work\..\evil"), None);
     }
 }

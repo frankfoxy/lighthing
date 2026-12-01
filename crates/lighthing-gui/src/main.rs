@@ -53,7 +53,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
     RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows_sys::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
@@ -64,8 +66,8 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject, INFINITE,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM,
@@ -80,7 +82,8 @@ use windows_sys::Win32::UI::Controls::{
     LVM_SETSELECTIONMARK, LVM_SUBITEMHITTEST, LVHITTESTINFO, LVN_BEGINDRAG, LVN_BEGINRDRAG,
     LVN_COLUMNCLICK, LVN_ENDSCROLL,
     LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_EX_HEADERDRAGDROP, LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS,
+    LVS_EX_HEADERDRAGDROP, LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS,
+    LVS_SHOWSELALWAYS,
     MEASUREITEMSTRUCT, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN,
     NMITEMACTIVATE, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
     TTF_SUBCLASS, TTF_TRACK, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
@@ -1049,6 +1052,69 @@ fn resolve_watch_roots(cfg: &AppConfig) -> Vec<PathBuf> {
     roots
 }
 
+fn post_boxed_to_slot<T>(hwnd_slot: &Arc<Mutex<isize>>, msg: u32, wparam: WPARAM, val: T) {
+    let hv = *hwnd_slot.lock().unwrap_or_else(|e| e.into_inner());
+    if hv == 0 {
+        return;
+    }
+    let raw = Box::into_raw(Box::new(val));
+    unsafe {
+        if PostMessageW(hv as HWND, msg, wparam, raw as LPARAM) == 0 {
+            drop(Box::from_raw(raw));
+        }
+    }
+}
+
+struct BusyFlagGuard(Arc<AtomicBool>);
+impl Drop for BusyFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct ComStaGuard(bool);
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty() || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 fn start_live_sync(
     cfg: &AppConfig,
     engine: &Arc<RwLock<HybridEngine>>,
@@ -1070,7 +1136,7 @@ fn start_live_sync(
     let policy = cfg.sync_throttle.to_policy();
     let hwnd_notify = Arc::clone(hwnd_slot);
     let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let hv = *hwnd_notify.lock().unwrap();
+        let hv = *hwnd_notify.lock().unwrap_or_else(|e| e.into_inner());
         if hv != 0 {
             unsafe {
                 PostMessageW(hv as HWND, WM_INDEX_UPDATED, 0, 0);
@@ -1167,26 +1233,25 @@ fn spawn_rescan_all_custom_folders(st: &GuiState, show_notice: bool) {
                 }
             }
         }
-        let hv = *hwnd_slot.lock().unwrap();
-        if hv != 0 {
-            let res = match last_err {
-                Some(e) if total == 0 => Err(e),
-                _ => Ok(total),
-            };
-            let folder = if dirs.len() == 1 {
-                dirs[0].clone()
-            } else {
-                PathBuf::from(format!("{} folders", dirs.len()))
-            };
-            let boxed = Box::into_raw(Box::new(RescanOutcome {
+        let res = match last_err {
+            Some(e) if total == 0 => Err(e),
+            _ => Ok(total),
+        };
+        let folder = if dirs.len() == 1 {
+            dirs[0].clone()
+        } else {
+            PathBuf::from(format!("{} folders", dirs.len()))
+        };
+        post_boxed_to_slot(
+            &hwnd_slot,
+            WM_RESCAN_DONE,
+            0,
+            RescanOutcome {
                 folder,
                 show_notice,
                 result: res,
-            })) as LPARAM;
-            unsafe {
-                PostMessageW(hv as HWND, WM_RESCAN_DONE, 0, boxed);
-            }
-        }
+            },
+        );
     });
 }
 
@@ -1248,13 +1313,7 @@ fn spawn_reload_efu_lists(st: &mut GuiState) {
                 ov.apply_upsert_prepared(&clean, is_dir, size, mtime_sec, ext_id, &[]);
             }
         });
-        let hv = *hwnd_slot.lock().unwrap();
-        if hv != 0 {
-            let boxed = Box::into_raw(Box::new(new_paths)) as LPARAM;
-            unsafe {
-                PostMessageW(hv as HWND, WM_EFU_LOADED, 0, boxed);
-            }
-        }
+        post_boxed_to_slot(&hwnd_slot, WM_EFU_LOADED, 0, new_paths);
     });
 }
 
@@ -1297,7 +1356,7 @@ fn finish_swap_after_build(
         let eng = engine.read().unwrap();
         (eng.snapshot_signature(), eng.total_entries())
     };
-    overlay.reset_for_base(total);
+    overlay.reset_for_base_with_sig(total, sig);
     if let Ok(mut w) = wal.lock() {
         let _ = w.reset_for_base(sig);
     }
@@ -1311,23 +1370,17 @@ fn post_rebuild_outcome(
     target_path: PathBuf,
     silent: bool,
 ) {
-    let hv = *hwnd_slot.lock().unwrap();
-    if hv != 0 {
-        let boxed = Box::new(RebuildOutcome {
+    post_boxed_to_slot(
+        hwnd_slot,
+        WM_REBUILD_DONE,
+        0,
+        RebuildOutcome {
             kind: kind.to_string(),
             ok,
             target_path,
             silent,
-        });
-        unsafe {
-            PostMessageW(
-                hv as HWND,
-                WM_REBUILD_DONE,
-                0,
-                Box::into_raw(boxed) as LPARAM,
-            );
-        }
-    }
+        },
+    );
 }
 
 fn show_modeless_notice(st: &GuiState, key: &str, title: &str, msg: &str) {
@@ -1373,6 +1426,7 @@ fn start_compact_job_ex(st: &mut GuiState, silent: bool) {
     let kind = st.i18n.t("menu.index.compact").replace('&', "");
 
     thread::spawn(move || {
+        let _busy_guard = BusyFlagGuard(busy);
         if silent {
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -1403,7 +1457,7 @@ fn start_compact_job_ex(st: &mut GuiState, silent: bool) {
             res.as_ref().copied().unwrap_or(0),
             res.is_ok(),
         );
-        busy.store(false, Ordering::SeqCst);
+        drop(_busy_guard);
         post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, silent);
     });
 }
@@ -1495,6 +1549,7 @@ fn launch_confirmed_scan_rebuild_job(st: &mut GuiState) {
     let kind = st.i18n.t("menu.index.rebuild_scan").replace('&', "");
 
     thread::spawn(move || {
+        let _busy_guard = BusyFlagGuard(busy);
         let res = (|| -> Result<usize, String> {
             let entries = WalkdirSource::enumerate_roots_with_filter(
                 &roots,
@@ -1507,7 +1562,7 @@ fn launch_confirmed_scan_rebuild_job(st: &mut GuiState) {
             IndexBuilder::build(entries, &tmp).map_err(|e| e.to_string())?;
             finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
         })();
-        busy.store(false, Ordering::SeqCst);
+        drop(_busy_guard);
         post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, false);
     });
 }
@@ -1547,6 +1602,7 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
     let kind = st.i18n.t("menu.index.rebuild_ntfs").replace('&', "");
 
     thread::spawn(move || {
+        let _busy_guard = BusyFlagGuard(busy);
         let res = (|| -> Result<usize, String> {
             let tmp = target_path.with_extension("lthg.tmp");
             if is_ntfs_admin_available() {
@@ -1624,14 +1680,14 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
                     drives_spec.trim()
                 };
                 let mut args = format!(
-                    "index-ntfs --drives \"{}\" --out \"{}\"",
-                    drives_arg,
-                    tmp.display()
+                    "index-ntfs --drives {} --out {}",
+                    quote_win_arg(drives_arg),
+                    quote_win_arg(&tmp.to_string_lossy()),
                 );
                 if exclude_cfg.enable_exclude && !exclude_cfg.exclude_files.trim().is_empty() {
                     args.push_str(&format!(
-                        " --exclude \"{}\"",
-                        exclude_cfg.exclude_files.replace('"', "")
+                        " --exclude {}",
+                        quote_win_arg(exclude_cfg.exclude_files.trim()),
                     ));
                 }
                 if exclude_cfg.enable_exclude && exclude_cfg.exclude_hidden_and_system {
@@ -1639,13 +1695,16 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
                 }
                 if exclude_cfg.enable_exclude {
                     for dir in &exclude_cfg.exclude_folders {
-                        let clean = dir.trim().replace('"', "");
+                        let clean = dir.trim();
                         if !clean.is_empty() {
-                            args.push_str(&format!(" --exclude-dirs \"{clean}\""));
+                            args.push_str(&format!(" --exclude-dirs {}", quote_win_arg(clean)));
                         }
                     }
                 }
 
+                let _com_guard = ComStaGuard(unsafe {
+                    CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0
+                });
                 let verb_w = wide("runas");
                 let file_w = wide(&cli_exe.to_string_lossy());
                 let params_w = wide(&args);
@@ -1674,13 +1733,14 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
                     let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
                     CloseHandle(sei.hProcess);
                 }
+                drop(_com_guard);
                 if exit_code != 0 || !tmp.is_file() {
                     return Err(format!("lighthing-cli index-ntfs exited with code {exit_code}"));
                 }
                 finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
             }
         })();
-        busy.store(false, Ordering::SeqCst);
+        drop(_busy_guard);
         post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, false);
     });
 }
@@ -1732,9 +1792,14 @@ fn get_edit_text(hwnd: HWND) -> String {
         if len <= 0 {
             return String::new();
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
-        String::from_utf16_lossy(&buf[..got as usize])
+        let clamped = (len as usize).min(1024 * 1024);
+        let mut buf = vec![0u16; clamped + 1];
+        let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if got <= 0 {
+            return String::new();
+        }
+        let take = (got as usize).min(buf.len() - 1);
+        String::from_utf16_lossy(&buf[..take])
     }
 }
 
@@ -2091,7 +2156,10 @@ fn execute_open_path(st: &GuiState, full_path: &str, mode: OpenMode) {
         && st.cfg.enable_run_history
         && !st.smoke_test
     {
-        st.run_history.lock().unwrap().record_run(full_path);
+        st.run_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_run(full_path);
     }
     if st.cfg.close_window_on_execute && !st.smoke_test && st.tray.is_some() {
         unsafe {
@@ -2605,7 +2673,8 @@ unsafe fn sync_menubar_items_from_hmenu(st: &mut GuiState) {
         mii.dwTypeData = buf.as_mut_ptr();
         mii.cch = (buf.len() - 1) as u32;
         if GetMenuItemInfoW(st.hmenu_main, i as u32, 1, &mut mii) != 0 {
-            let label = String::from_utf16_lossy(&buf[..mii.cch as usize]);
+            let take = (mii.cch as usize).min(buf.len());
+            let label = String::from_utf16_lossy(&buf[..take]);
             let (display, mnemonic) = parse_menu_mnemonic(&label);
             let right_aligned = (mii.fType & MFT_RIGHTJUSTIFY) != 0;
             let has_sub = !mii.hSubMenu.is_null();
@@ -4005,17 +4074,16 @@ fn spawn_reconcile_paths(st: &GuiState, candidates: Vec<(String, bool)>) {
     thread::spawn(move || {
         let (new_overlay, changed) =
             apply_background_delete_reconcile(&candidates, &engine, &overlay, &wal);
-        let hv = *hwnd_slot.lock().unwrap();
-        if hv != 0 {
-            let boxed = Box::into_raw(Box::new(MutationOutcome {
+        post_boxed_to_slot(
+            &hwnd_slot,
+            WM_MUTATION_DONE,
+            0,
+            MutationOutcome {
                 new_overlay,
                 changed,
                 from_delete_op: false,
-            })) as LPARAM;
-            unsafe {
-                PostMessageW(hv as HWND, WM_MUTATION_DONE, 0, boxed);
-            }
-        }
+            },
+        );
     });
 }
 
@@ -4061,17 +4129,16 @@ fn spawn_delete_and_reconcile(
             op_ms,
             rec_ms,
         );
-        let hv = *hwnd_slot.lock().unwrap();
-        if hv != 0 {
-            let boxed = Box::into_raw(Box::new(MutationOutcome {
+        post_boxed_to_slot(
+            &hwnd_slot,
+            WM_MUTATION_DONE,
+            0,
+            MutationOutcome {
                 new_overlay,
                 changed,
                 from_delete_op: true,
-            })) as LPARAM;
-            unsafe {
-                PostMessageW(hv as HWND, WM_MUTATION_DONE, 0, boxed);
-            }
-        }
+            },
+        );
     });
 }
 
@@ -4168,13 +4235,7 @@ fn spawn_rename_and_sync(st: &GuiState, p: dialogs::RenameApplyPayload) {
                 }
             }
         };
-        let hv = *hwnd_slot.lock().unwrap();
-        if hv != 0 {
-            let boxed = Box::into_raw(Box::new(outcome)) as LPARAM;
-            unsafe {
-                PostMessageW(hv as HWND, WM_RENAME_DONE, 0, boxed);
-            }
-        }
+        post_boxed_to_slot(&hwnd_slot, WM_RENAME_DONE, 0, outcome);
     });
 }
 
@@ -4208,25 +4269,23 @@ fn trigger_wsl_delete(st: &GuiState, items: Vec<(String, String, bool)>) {
                 op_ms + t_scan.elapsed().as_secs_f64() * 1000.0,
                 rec_ms,
             );
-            let hv = *hwnd_slot.lock().unwrap();
-            if hv != 0 {
-                let boxed = Box::into_raw(Box::new(WslDeleteOutcome {
+            post_boxed_to_slot(
+                &hwnd_slot,
+                WM_WSL_DELETE_DONE,
+                0,
+                WslDeleteOutcome {
                     report,
                     new_overlay,
                     changed,
-                })) as LPARAM;
-                unsafe {
-                    PostMessageW(hv as HWND, WM_WSL_DELETE_DONE, 0, boxed);
-                }
-            }
+                },
+            );
         } else {
-            let hv = *hwnd_slot.lock().unwrap();
-            if hv != 0 {
-                let boxed = Box::into_raw(Box::new(WslScanOutcome { targets, scan })) as LPARAM;
-                unsafe {
-                    PostMessageW(hv as HWND, WM_WSL_SCAN_READY, 0, boxed);
-                }
-            }
+            post_boxed_to_slot(
+                &hwnd_slot,
+                WM_WSL_SCAN_READY,
+                0,
+                WslScanOutcome { targets, scan },
+            );
         }
     });
 }
@@ -4327,7 +4386,11 @@ fn show_list_context_menu(st: &mut GuiState) {
                 }
                 CTX_TOP_SET_RUN_COUNT => {
                     if let Some((_, p, _)) = items.first() {
-                        let cur = st.run_history.lock().unwrap().count_of(p);
+                        let cur = st
+                            .run_history
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .count_of(p);
                         dialogs::open_set_run_count_window(
                             st.hwnd_main,
                             p,
@@ -4474,7 +4537,11 @@ fn show_quick_context_menu(
             }
             CTX_SET_RUN_COUNT => {
                 if let Some((_, p, _)) = items.first() {
-                    let cur = st.run_history.lock().unwrap().count_of(p);
+                    let cur = st
+                        .run_history
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .count_of(p);
                     dialogs::open_set_run_count_window(
                         st.hwnd_main,
                         p,
@@ -4750,7 +4817,9 @@ fn draw_highlighted_subitem(
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
-        RestoreDC(hdc, saved);
+        if saved != 0 {
+            RestoreDC(hdc, saved);
+        }
     }
 }
 
@@ -4891,7 +4960,7 @@ unsafe fn step_search_history_by_wheel(st: &mut GuiState, delta: i32) {
     };
     st.search_hist_cursor = next_cursor;
     let target_text = match next_cursor {
-        Some(idx) => st.search_history[idx].clone(),
+        Some(idx) => st.search_history.get(idx).cloned().unwrap_or_default(),
         None => st.search_hist_draft.clone(),
     };
     apply_search_text_from_history(st, &target_text);
@@ -4944,10 +5013,11 @@ unsafe fn show_search_history_menu(st: &mut GuiState) {
             InvalidateRect(st.hwnd_hist_btn, null(), 0);
         }
     } else if (1..=max_items).contains(&cmd) {
-        let chosen = st.search_history[cmd - 1].clone();
-        st.search_hist_cursor = Some(cmd - 1);
-        apply_search_text_from_history(st, &chosen);
-        SetFocus(st.hwnd_edit);
+        if let Some(chosen) = st.search_history.get(cmd.saturating_sub(1)).cloned() {
+            st.search_hist_cursor = Some(cmd.saturating_sub(1));
+            apply_search_text_from_history(st, &chosen);
+            SetFocus(st.hwnd_edit);
+        }
     }
 }
 
@@ -5104,7 +5174,8 @@ unsafe fn scroll_list_row_with_align(
         } else {
             scale(22, window_dpi(hwnd_main))
         };
-        let dy = (target_top as isize - cur_top as isize) * row_h as isize;
+        let dy = ((target_top as i64 - cur_top as i64).saturating_mul(row_h as i64))
+            .clamp(i32::MIN as i64, i32::MAX as i64);
         SendMessageW(hwnd_list, LVM_SCROLL, 0, dy as LPARAM);
         let after_top = SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
         if row < after_top || row >= after_top.saturating_add(page) {
@@ -5189,10 +5260,11 @@ fn open_index_at_path(st: &mut GuiState, p: PathBuf) {
             let total = new_eng.total_entries();
             let filter = CompiledExclude::from_config(&st.cfg.exclude);
             let mut new_ov = DeltaOverlay::new(total);
+            new_ov.set_base_signature(new_eng.snapshot_signature());
             if let Ok((new_wal, _)) =
                 IndexWal::open_and_replay(&wal_path, &new_eng, &mut new_ov, &filter)
             {
-                *st.wal.lock().unwrap() = new_wal;
+                *st.wal.lock().unwrap_or_else(|e| e.into_inner()) = new_wal;
             }
             *st.engine.write().unwrap() = new_eng;
             st.overlay.mutate(|ov| *ov = new_ov);
@@ -5259,7 +5331,7 @@ fn export_results_dialog(st: &GuiState) {
     ofn.nMaxFile = file_buf.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
     ofn.lpstrDefExt = def_ext.as_ptr();
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
     if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
         return;
@@ -5343,16 +5415,15 @@ fn export_results_dialog(st: &GuiState) {
             w.flush()?;
             Ok(exported)
         })();
-        let hv = *hwnd_slot.lock().unwrap();
-        if hv != 0 {
-            let boxed = Box::into_raw(Box::new(ExportOutcome {
+        post_boxed_to_slot(
+            &hwnd_slot,
+            WM_EXPORT_DONE,
+            0,
+            ExportOutcome {
                 path: out_path,
                 result,
-            })) as LPARAM;
-            unsafe {
-                PostMessageW(hv as HWND, WM_EXPORT_DONE, 0, boxed);
-            }
-        }
+            },
+        );
     });
 }
 
@@ -5400,7 +5471,7 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             }
         }
         CMD_FILE_OPEN_INDEX => {
-            if let Some(p) = pick_index_file_dialog(&st.i18n) {
+            if let Some(p) = pick_index_file_dialog(st.hwnd_main, &st.i18n) {
                 open_index_at_path(st, p);
             }
         }
@@ -5883,7 +5954,7 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
             let sync_snap = st.live_sync.as_ref().map(|l| l.snapshot());
             let ov_snap = st.overlay.snapshot();
             let (wal_frames, wal_bytes) = {
-                let w = st.wal.lock().unwrap();
+                let w = st.wal.lock().unwrap_or_else(|e| e.into_inner());
                 (w.frames_written(), w.file_bytes())
             };
             let eng = st.engine.read().unwrap();
@@ -5927,17 +5998,16 @@ fn handle_command(st: &mut GuiState, cmd_id: usize) {
                 let hwnd_slot = Arc::clone(&st.hwnd_slot);
                 thread::spawn(move || {
                     let result = rescan_folder_into_overlay(&folder, &eng, &ov, &wal, &filter);
-                    let hv = *hwnd_slot.lock().unwrap();
-                    if hv != 0 {
-                        let boxed = Box::into_raw(Box::new(RescanOutcome {
+                    post_boxed_to_slot(
+                        &hwnd_slot,
+                        WM_RESCAN_DONE,
+                        0,
+                        RescanOutcome {
                             folder,
                             show_notice: true,
                             result,
-                        })) as LPARAM;
-                        unsafe {
-                            PostMessageW(hv as HWND, WM_RESCAN_DONE, 0, boxed);
-                        }
-                    }
+                        },
+                    );
                 });
             }
         }
@@ -6935,7 +7005,9 @@ unsafe extern "system" fn list_subclass_proc(
                                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                             );
                         }
-                        RestoreDC(hdc, saved);
+                        if saved != 0 {
+                            RestoreDC(hdc, saved);
+                        }
                         return CDRF_SKIPDEFAULT as LRESULT;
                     }
                     _ => return CDRF_DODEFAULT as LRESULT,
@@ -7466,6 +7538,18 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or(0)
+}
+
+unsafe fn wnd_proc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut GuiState;
 
     if let Some(res) = forward_menu_message(msg, wparam, lparam) {
@@ -7717,6 +7801,7 @@ unsafe extern "system" fn wnd_proc(
                     | WS_VSCROLL
                     | LVS_REPORT
                     | LVS_OWNERDATA
+                    | LVS_SHAREIMAGELISTS
                     | LVS_SHOWSELALWAYS,
                 0,
                 0,
@@ -8365,11 +8450,16 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         options_dlg::WM_OPTIONS_APPLIED => {
+            let res_opt = if lparam != 0 {
+                Some(Box::from_raw(lparam as *mut options_dlg::OptionsResult))
+            } else {
+                None
+            };
             if !ptr.is_null() {
                 let st = &mut *ptr;
-                if wparam != 0 && lparam != 0 {
-                    let res = Box::from_raw(lparam as *mut options_dlg::OptionsResult);
-                    let old_cfg = st.cfg.clone();
+                if wparam != 0 {
+                    if let Some(res) = res_opt {
+                        let old_cfg = st.cfg.clone();
                     let new_cfg = res.cfg;
                     let mut gen_errs: Vec<String> = Vec::new();
                     if res.startup_changed
@@ -8627,6 +8717,7 @@ unsafe extern "system" fn wnd_proc(
                             return 0;
                         }
                     }
+                    }
                 } else if let Some(t) = st.tray.as_mut() {
                     let _ = t.update_all_hotkeys(
                         &st.cfg.global_hotkey,
@@ -8741,6 +8832,10 @@ unsafe extern "system" fn wnd_proc(
                         targets.first().map(|(s, _)| s.clone()).unwrap_or_default();
 
                     if allow_recursive || total > 2 {
+                        if !st.wsl_progress_hwnd.is_null() {
+                            dialogs::close_progress_window(st.wsl_progress_hwnd);
+                            st.wsl_progress_hwnd = null_mut();
+                        }
                         let detail = st.i18n.tf(
                             "dlg.progress.item",
                             &[
@@ -8785,25 +8880,12 @@ unsafe extern "system" fn wnd_proc(
                             allow_recursive,
                             Some(&cancel),
                             move |prog| {
-                                let hv = *hwnd_slot_prog.lock().unwrap();
-                                if hv != 0 {
-                                    let boxed =
-                                        Box::into_raw(Box::new(WslDeleteProgressOutcome(prog)))
-                                            as LPARAM;
-                                    unsafe {
-                                        if PostMessageW(
-                                            hv as HWND,
-                                            WM_WSL_DELETE_PROGRESS,
-                                            0,
-                                            boxed,
-                                        ) == 0
-                                        {
-                                            let _ = Box::from_raw(
-                                                boxed as *mut WslDeleteProgressOutcome,
-                                            );
-                                        }
-                                    }
-                                }
+                                post_boxed_to_slot(
+                                    &hwnd_slot_prog,
+                                    WM_WSL_DELETE_PROGRESS,
+                                    0,
+                                    WslDeleteProgressOutcome(prog),
+                                );
                             },
                         );
                         let op_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -8828,17 +8910,16 @@ unsafe extern "system" fn wnd_proc(
                             op_ms,
                             rec_ms,
                         );
-                        let hv = *hwnd_slot.lock().unwrap();
-                        if hv != 0 {
-                            let boxed = Box::into_raw(Box::new(WslDeleteOutcome {
+                        post_boxed_to_slot(
+                            &hwnd_slot,
+                            WM_WSL_DELETE_DONE,
+                            0,
+                            WslDeleteOutcome {
                                 report,
                                 new_overlay,
                                 changed,
-                            })) as LPARAM;
-                            unsafe {
-                                PostMessageW(hv as HWND, WM_WSL_DELETE_DONE, 0, boxed);
-                            }
-                        }
+                            },
+                        );
                     });
                 }
             }
@@ -8944,7 +9025,10 @@ unsafe extern "system" fn wnd_proc(
             if wparam != 0 && !ptr.is_null() {
                 if let Some((path, count)) = payload {
                     let st = &mut *ptr;
-                    st.run_history.lock().unwrap().set_count(&path, count);
+                    st.run_history
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_count(&path, count);
                     trigger_query(st);
                 }
             }
@@ -9243,8 +9327,14 @@ unsafe extern "system" fn wnd_proc(
                         schedule_preview_debounce(st, true);
                     }
                 } else if ev == 0x0205 /* WM_RBUTTONUP */ {
-                    if let Some(t) = &st.tray {
-                        t.show_context_menu(st.i18n.t("tray.show"), st.i18n.t("tray.exit"));
+                    if let Some((tray_hwnd, show_lbl, exit_lbl)) = st.tray.as_ref().map(|t| {
+                        (
+                            t.hwnd(),
+                            st.i18n.t("tray.show").to_string(),
+                            st.i18n.t("tray.exit").to_string(),
+                        )
+                    }) {
+                        tray::TrayHandle::show_context_menu_for_hwnd(tray_hwnd, &show_lbl, &exit_lbl);
                     }
                 }
             }
@@ -9368,10 +9458,16 @@ unsafe extern "system" fn wnd_proc(
                         }
                         LVN_GETDISPINFOW => {
                             let di = &mut *(lparam as *mut NMLVDISPINFOW);
+                            if di.item.iItem < 0 {
+                                return 0;
+                            }
                             let row = di.item.iItem as usize;
                             let col = di.item.iSubItem;
+                            let can_write_text = (di.item.mask & LVIF_TEXT) != 0
+                                && !di.item.pszText.is_null()
+                                && di.item.cchTextMax > 0;
                             if col == 1 {
-                                if (di.item.mask & LVIF_TEXT) != 0 {
+                                if can_write_text {
                                     let top = SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0)
                                         as usize;
                                     let ch_str = if row >= top
@@ -9405,7 +9501,7 @@ unsafe extern "system" fn wnd_proc(
                                         di.item.iImage = icons.icon_for(&hit.name, hit.is_dir);
                                     }
                                 }
-                                if (di.item.mask & LVIF_TEXT) != 0 {
+                                if can_write_text {
                                     let text = match col {
                                         0 => hit.name,
                                         2 => format_size(hit.size, hit.is_dir),
@@ -9709,7 +9805,8 @@ unsafe extern "system" fn wnd_proc(
                             } else {
                                 scale(22, window_dpi(st.hwnd_main))
                             };
-                            let dy = (target_top as i32 - new_top as i32) * row_h;
+                            let dy = ((target_top as i64 - new_top as i64).saturating_mul(row_h as i64))
+                                .clamp(i32::MIN as i64, i32::MAX as i64);
                             SendMessageW(st.hwnd_list, LVM_SCROLL, 0, dy as LPARAM);
                         }
                         InvalidateRect(st.hwnd_list, null(), 0);
@@ -9822,7 +9919,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(p) = st.preview.as_mut() {
                     p.unload_and_clear();
                 }
-                *st.hwnd_slot.lock().unwrap() = 0;
+                *st.hwnd_slot.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                 let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
                 let _ = KillTimer(hwnd, TIMER_WARMUP);
                 let _ = KillTimer(hwnd, TIMER_SYNC_REFRESH);
@@ -9922,7 +10019,7 @@ fn show_error_box(title: &str, text: &str) {
     }
 }
 
-fn pick_index_file_dialog(i18n: &I18n) -> Option<PathBuf> {
+fn pick_index_file_dialog(owner: HWND, i18n: &I18n) -> Option<PathBuf> {
     let mut filter: Vec<u16> = "Lighthing Index (*.lthg)\0*.lthg\0All Files (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
@@ -9934,11 +10031,12 @@ fn pick_index_file_dialog(i18n: &I18n) -> Option<PathBuf> {
     let mut file_buf = vec![0u16; 32768];
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
     ofn.lpstrFilter = filter.as_ptr();
     ofn.lpstrFile = file_buf.as_mut_ptr();
     ofn.nMaxFile = file_buf.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
         let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
         Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul])))
@@ -10158,7 +10256,7 @@ fn main() {
             )
         };
         if choice == IDYES {
-            if let Some(p) = pick_index_file_dialog(&i18n) {
+            if let Some(p) = pick_index_file_dialog(null_mut(), &i18n) {
                 p
             } else {
                 if !mutex_handle.is_null() {
@@ -10206,6 +10304,7 @@ fn main() {
     }
     let total_entries = engine.total_entries();
     let mut overlay = DeltaOverlay::new(total_entries);
+    overlay.set_base_signature(engine.snapshot_signature());
     let wal_path = IndexWal::default_wal_path_for(&index_path);
     let init_filter = CompiledExclude::from_config(&cfg.exclude);
     let t_wal = std::time::Instant::now();
@@ -10280,7 +10379,10 @@ fn main() {
         if max_n == 0 {
             return Vec::new();
         }
-        let recs = hist_bg.lock().unwrap().sorted_entries("");
+        let recs = hist_bg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sorted_entries("");
         if recs.is_empty() {
             return Vec::new();
         }
@@ -10383,16 +10485,8 @@ fn main() {
             }
 
             let post_payload = |payload: QueryResultPayload| {
-                let hwnd_val = *hwnd_bg.lock().unwrap();
-                if hwnd_val != 0 {
-                    let wparam = payload.gen as WPARAM;
-                    let boxed = Box::into_raw(Box::new(payload)) as LPARAM;
-                    unsafe {
-                        if PostMessageW(hwnd_val as HWND, WM_QUERY_DONE, wparam, boxed) == 0 {
-                            let _ = Box::from_raw(boxed as *mut QueryResultPayload);
-                        }
-                    }
-                }
+                let wparam = payload.gen as WPARAM;
+                post_boxed_to_slot(&hwnd_bg, WM_QUERY_DONE, wparam, payload);
             };
 
             if req.mode_switch_only {
@@ -10975,7 +11069,7 @@ fn main() {
             }
             process::exit(1);
         }
-        *hwnd_slot.lock().unwrap() = hwnd as isize;
+        *hwnd_slot.lock().unwrap_or_else(|e| e.into_inner()) = hwnd as isize;
         update_window_title(&state);
 
         if !smoke_test {

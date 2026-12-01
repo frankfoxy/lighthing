@@ -351,7 +351,12 @@ impl IndexBuilder {
         });
 
         let num_blocks = n.div_ceil(BLOCK_SIZE);
-        assert!(num_blocks <= u16::MAX as usize, "block count exceeds u16");
+        if num_blocks > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "index exceeds maximum 65535 blocks",
+            ));
+        }
 
         let mut parent_and_flags = Vec::with_capacity(n);
         let mut ext_id_col = Vec::with_capacity(n);

@@ -69,11 +69,18 @@ impl I18n {
         };
 
         // Allow drop-in external overrides/translations in %LOCALAPPDATA%\Lighthing\locales\<tag>.json
-        let ext_path = cfg_dir.join("locales").join(format!("{lang}.json"));
-        if let Ok(text) = fs::read_to_string(&ext_path) {
-            if let Ok(overlay) = serde_json::from_str::<HashMap<String, String>>(&text) {
-                for (k, v) in overlay {
-                    active.insert(k, v);
+        let safe_tag = !lang.is_empty()
+            && lang.len() <= 32
+            && lang
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if safe_tag {
+            let ext_path = cfg_dir.join("locales").join(format!("{lang}.json"));
+            if let Ok(text) = fs::read_to_string(&ext_path) {
+                if let Ok(overlay) = serde_json::from_str::<HashMap<String, String>>(&text) {
+                    for (k, v) in overlay {
+                        active.insert(k, v);
+                    }
                 }
             }
         }
@@ -205,6 +212,15 @@ mod tests {
         assert_eq!(zh.filter_name(1), "文件夹 (Folder)");
         assert_eq!(zh.filter_name(2), "文件 (File)");
 
+        // Path-traversal locale tag must not read outside locales directory
+        let evil_dir = std::env::temp_dir().join("lighthing_i18n_traversal_test");
+        let _ = fs::remove_dir_all(&evil_dir);
+        fs::create_dir_all(evil_dir.join("locales")).unwrap();
+        fs::write(evil_dir.join("secret.json"), r#"{"menu.file": "HIJACKED"}"#).unwrap();
+        let trav = I18n::load_with_dir(r"..\secret", &evil_dir);
+        assert_eq!(trav.t("menu.file"), "&File");
+
+        let _ = fs::remove_dir_all(&evil_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

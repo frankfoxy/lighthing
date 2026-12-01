@@ -5,7 +5,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Once};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -17,7 +17,7 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
     WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,8 +29,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GWLP_USERDATA, IDC_ARROW, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_SIZE,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    GWLP_USERDATA, IDC_ARROW, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_NCDESTROY,
+    WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -548,6 +548,9 @@ unsafe fn open_winhttp_request(
         path_str
     };
     let is_https = comp.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
+    if !is_https {
+        return Err(String::from("Refusing non-HTTPS update URL"));
+    }
 
     let agent = wide(&format!("Lighthing/{}", env!("CARGO_PKG_VERSION")));
     let mut h_sess_raw = WinHttpOpen(
@@ -599,7 +602,7 @@ unsafe fn open_winhttp_request(
     }
     let req = WinHttpHandle(h_req_raw);
 
-    let redir_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    let redir_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     let _ = WinHttpSetOption(
         req.0,
         WINHTTP_OPTION_REDIRECT_POLICY,
@@ -710,11 +713,15 @@ fn http_download_file<F>(
 where
     F: FnMut(u64, u64),
 {
+    const MAX_UPDATE_BYTES: u64 = 128 * 1024 * 1024;
     unsafe {
         let (_sess, _conn, req, status, header_len) =
             open_winhttp_request(url, "Accept: application/octet-stream\r\n", 60_000)?;
         if !(200..300).contains(&status) {
             return Err(format!("Download failed with HTTP {status}"));
+        }
+        if header_len > MAX_UPDATE_BYTES || expected_size > MAX_UPDATE_BYTES {
+            return Err(String::from("Update payload exceeds 128 MiB limit"));
         }
         let total = if header_len > 0 { header_len } else { expected_size };
 
@@ -733,20 +740,35 @@ where
             if WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut read)
                 == 0
             {
-                return Err(format!("Download interrupted (err {})", GetLastError()));
+                let err = format!("Download interrupted (err {})", GetLastError());
+                drop(file);
+                let _ = fs::remove_file(dest);
+                return Err(err);
             }
             if read == 0 {
                 break;
             }
-            file.write_all(&buf[..read as usize])
-                .map_err(|e| format!("Disk write error: {e}"))?;
+            if downloaded.saturating_add(read as u64) > MAX_UPDATE_BYTES {
+                drop(file);
+                let _ = fs::remove_file(dest);
+                return Err(String::from("Update payload exceeds 128 MiB limit"));
+            }
+            if let Err(e) = file.write_all(&buf[..read as usize]) {
+                drop(file);
+                let _ = fs::remove_file(dest);
+                return Err(format!("Disk write error: {e}"));
+            }
             downloaded += read as u64;
             if downloaded - last_reported >= 64 * 1024 || (total > 0 && downloaded >= total) {
                 last_reported = downloaded;
                 on_progress(downloaded, total);
             }
         }
-        file.flush().map_err(|e| format!("Disk flush error: {e}"))?;
+        if let Err(e) = file.flush() {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err(format!("Disk flush error: {e}"));
+        }
         on_progress(downloaded, total.max(downloaded));
         Ok(())
     }
@@ -902,20 +924,57 @@ pub fn spawn_update_check(hwnd_main: HWND, current_version: &'static str, manual
             Err(e) => UpdateCheckOutcome::Error(e),
         };
         let boxed = Box::new(UpdateCheckResult { manual, outcome });
+        let raw = Box::into_raw(boxed);
         unsafe {
-            let _ = PostMessageW(
+            if PostMessageW(
                 hwnd_raw as HWND,
                 WM_UPDATE_CHECK_DONE,
                 0,
-                Box::into_raw(boxed) as LPARAM,
-            );
+                raw as LPARAM,
+            ) == 0
+            {
+                drop(Box::from_raw(raw));
+            }
         }
     });
+}
+
+fn post_boxed_to_atomic<T>(slot: &AtomicIsize, msg: u32, wparam: WPARAM, val: T) {
+    let raw_hwnd = slot.load(Ordering::Acquire);
+    if raw_hwnd == 0 {
+        return;
+    }
+    let raw = Box::into_raw(Box::new(val));
+    unsafe {
+        if PostMessageW(raw_hwnd as HWND, msg, wparam, raw as LPARAM) == 0 {
+            drop(Box::from_raw(raw));
+        }
+    }
+}
+
+fn sanitize_update_tag(tag: &str) -> String {
+    let cleaned: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if cleaned.is_empty() || cleaned.contains("..") {
+        String::from("latest")
+    } else {
+        cleaned
+    }
 }
 
 struct UpdateDlgState {
     owner: HWND,
     hwnd: HWND,
+    hwnd_atomic: Arc<AtomicIsize>,
     dark: bool,
     pal: ThemePalette,
     i18n: I18n,
@@ -1045,17 +1104,19 @@ fn start_self_update_worker(st: &mut UpdateDlgState) {
         SendMessageW(st.hwnd_prog, PBM_SETPOS, 0, 0);
     }
 
-    let hwnd_dlg_raw = st.hwnd as isize;
+    let hwnd_atomic = Arc::clone(&st.hwnd_atomic);
     let cancel = Arc::clone(&st.cancel);
     let i18n = st.i18n.clone();
-    let tag = st.info.tag_name.clone();
+    let tag = sanitize_update_tag(&st.info.tag_name);
 
     std::thread::spawn(move || {
         let Ok(current_exe) = std::env::current_exe() else {
-            let msg = Box::new("Cannot resolve current executable path".to_string());
-            unsafe {
-                let _ = PostMessageW(hwnd_dlg_raw as HWND, WM_UPD_FAILED, 0, Box::into_raw(msg) as LPARAM);
-            }
+            post_boxed_to_atomic(
+                &hwnd_atomic,
+                WM_UPD_FAILED,
+                0,
+                "Cannot resolve current executable path".to_string(),
+            );
             return;
         };
 
@@ -1085,55 +1146,35 @@ fn start_self_update_worker(st: &mut UpdateDlgState) {
                     let done_s = format_bytes_human(done);
                     i18n.tf("upd.status.downloading_unknown", &[("done", &done_s)])
                 };
-                let boxed = Box::new(status);
-                unsafe {
-                    let _ = PostMessageW(
-                        hwnd_dlg_raw as HWND,
-                        WM_UPD_PROGRESS,
-                        permille,
-                        Box::into_raw(boxed) as LPARAM,
-                    );
-                }
+                post_boxed_to_atomic(&hwnd_atomic, WM_UPD_PROGRESS, permille, status);
             },
         );
 
         if let Err(err) = dl_res {
-            let boxed = Box::new(err);
-            unsafe {
-                let _ = PostMessageW(hwnd_dlg_raw as HWND, WM_UPD_FAILED, 0, Box::into_raw(boxed) as LPARAM);
-            }
+            post_boxed_to_atomic(&hwnd_atomic, WM_UPD_FAILED, 0, err);
+            return;
+        }
+        if cancel.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&download_path);
+            post_boxed_to_atomic(&hwnd_atomic, WM_UPD_FAILED, 0, "Download cancelled".to_string());
             return;
         }
 
-        let installing_msg = Box::new(i18n.t("upd.status.installing").to_string());
-        unsafe {
-            let _ = PostMessageW(
-                hwnd_dlg_raw as HWND,
-                WM_UPD_PROGRESS,
-                1000,
-                Box::into_raw(installing_msg) as LPARAM,
-            );
-        }
+        post_boxed_to_atomic(
+            &hwnd_atomic,
+            WM_UPD_PROGRESS,
+            1000,
+            i18n.t("upd.status.installing").to_string(),
+        );
 
         match stage_and_swap_update(&download_path, asset.is_zip, &current_exe) {
             Ok(exe_path) => {
                 let _ = fs::remove_file(&download_path);
-                let boxed = Box::new(exe_path);
-                unsafe {
-                    let _ = PostMessageW(
-                        hwnd_dlg_raw as HWND,
-                        WM_UPD_DONE,
-                        0,
-                        Box::into_raw(boxed) as LPARAM,
-                    );
-                }
+                post_boxed_to_atomic(&hwnd_atomic, WM_UPD_DONE, 0, exe_path);
             }
             Err(err) => {
                 let _ = fs::remove_file(&download_path);
-                let boxed = Box::new(err);
-                unsafe {
-                    let _ = PostMessageW(hwnd_dlg_raw as HWND, WM_UPD_FAILED, 0, Box::into_raw(boxed) as LPARAM);
-                }
+                post_boxed_to_atomic(&hwnd_atomic, WM_UPD_FAILED, 0, err);
             }
         }
     });
@@ -1150,10 +1191,15 @@ unsafe extern "system" fn update_dlg_proc(
     match msg {
         WM_CREATE => {
             let cs = &*(lparam as *const CREATESTRUCTW);
-            let st_ptr = cs.lpCreateParams as *mut UpdateDlgState;
+            let slot = cs.lpCreateParams as *mut Option<Box<UpdateDlgState>>;
+            let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+                return -1;
+            };
+            let st_ptr = Box::into_raw(boxed);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
             let st = &mut *st_ptr;
             st.hwnd = hwnd;
+            st.hwnd_atomic.store(hwnd as isize, Ordering::Release);
 
             let dpi = window_dpi(hwnd);
             st.font = create_ui_font(dpi);
@@ -1418,42 +1464,46 @@ unsafe extern "system" fn update_dlg_proc(
             0
         }
         WM_UPD_PROGRESS => {
-            if !ptr.is_null() && lparam != 0 {
-                let st = &*ptr;
+            if lparam != 0 {
                 let msg_box = Box::from_raw(lparam as *mut String);
-                SendMessageW(st.hwnd_prog, PBM_SETPOS, wparam.min(1000), 0);
-                SetWindowTextW(st.hwnd_status, wide(&msg_box).as_ptr());
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    SendMessageW(st.hwnd_prog, PBM_SETPOS, wparam.min(1000), 0);
+                    SetWindowTextW(st.hwnd_status, wide(&msg_box).as_ptr());
+                }
             }
             0
         }
         WM_UPD_FAILED => {
-            if !ptr.is_null() && lparam != 0 {
-                let st = &mut *ptr;
+            if lparam != 0 {
                 let err_box = Box::from_raw(lparam as *mut String);
-                st.busy = false;
-                if st.info.asset.is_some() {
-                    EnableWindow(st.hwnd_install, 1);
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.busy = false;
+                    if st.info.asset.is_some() {
+                        EnableWindow(st.hwnd_install, 1);
+                    }
+                    SetWindowTextW(st.hwnd_later, wide(st.i18n.t("upd.btn.later")).as_ptr());
+                    let txt = st.i18n.tf("upd.status.failed", &[("err", err_box.as_str())]);
+                    SetWindowTextW(st.hwnd_status, wide(&txt).as_ptr());
                 }
-                SetWindowTextW(st.hwnd_later, wide(st.i18n.t("upd.btn.later")).as_ptr());
-                let txt = st.i18n.tf("upd.status.failed", &[("err", err_box.as_str())]);
-                SetWindowTextW(st.hwnd_status, wide(&txt).as_ptr());
             }
             0
         }
         WM_UPD_DONE => {
-            if !ptr.is_null() && lparam != 0 {
-                let st = &mut *ptr;
+            if lparam != 0 {
                 let exe_box = Box::from_raw(lparam as *mut PathBuf);
-                st.busy = false;
-                SetWindowTextW(st.hwnd_status, wide(st.i18n.t("upd.status.restarting")).as_ptr());
-                let owner = st.owner;
-                let _ = DestroyWindow(hwnd);
-                let _ = PostMessageW(
-                    owner,
-                    WM_UPDATE_READY_RESTART,
-                    0,
-                    Box::into_raw(exe_box) as LPARAM,
-                );
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.busy = false;
+                    SetWindowTextW(st.hwnd_status, wide(st.i18n.t("upd.status.restarting")).as_ptr());
+                    let owner = st.owner;
+                    let _ = DestroyWindow(hwnd);
+                    let raw_exe = Box::into_raw(exe_box);
+                    if PostMessageW(owner, WM_UPDATE_READY_RESTART, 0, raw_exe as LPARAM) == 0 {
+                        drop(Box::from_raw(raw_exe));
+                    }
+                }
             }
             0
         }
@@ -1464,13 +1514,15 @@ unsafe extern "system" fn update_dlg_proc(
             let _ = DestroyWindow(hwnd);
             0
         }
-        windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY => {
+        WM_NCDESTROY => {
             unregister_modeless_hwnd(hwnd);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if !ptr.is_null() {
+                (*ptr).hwnd_atomic.store(0, Ordering::Release);
+                (*ptr).cancel.store(true, Ordering::Release);
                 drop(Box::from_raw(ptr));
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
-            0
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -1515,9 +1567,10 @@ pub fn show_update_dialog(
     let w = scale(560, dpi);
     let h = scale(480, dpi);
     let title = i18n.tf("upd.dlg.title", &[("version", &info.tag_name)]);
-    let state = Box::new(UpdateDlgState {
+    let mut init_state = Some(Box::new(UpdateDlgState {
         owner: parent,
         hwnd: null_mut(),
+        hwnd_atomic: Arc::new(AtomicIsize::new(0)),
         dark,
         pal: ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle),
         i18n: i18n.clone(),
@@ -1536,8 +1589,7 @@ pub fn show_update_dialog(
         hwnd_later: null_mut(),
         busy: false,
         cancel: Arc::new(AtomicBool::new(false)),
-    });
-    let st_raw = Box::into_raw(state);
+    }));
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -1552,13 +1604,11 @@ pub fn show_update_dialog(
             parent,
             null_mut(),
             hinst,
-            st_raw as *const c_void,
+            (&mut init_state as *mut Option<Box<UpdateDlgState>>) as *const c_void,
         )
     };
     if hwnd.is_null() {
-        unsafe {
-            drop(Box::from_raw(st_raw));
-        }
+        drop(init_state);
         return;
     }
     center_on_parent(hwnd, parent, w, h);

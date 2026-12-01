@@ -15,7 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
     SetScrollInfo, DRAWITEMSTRUCT, HDF_CENTER, HDF_RIGHT, HDI_FORMAT, HDI_TEXT, HDITEMW,
@@ -167,24 +167,22 @@ static OPEN_DIALOGS: Mutex<Option<HashMap<String, isize>>> = Mutex::new(None);
 static HOTKEY_CAPTURE_EDITS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 pub(crate) fn register_modeless_hwnd(key: &str, hwnd: HWND) {
-    if let Ok(mut g) = OPEN_DIALOGS.lock() {
-        let map = g.get_or_insert_with(HashMap::new);
-        map.insert(key.to_string(), hwnd as isize);
-    }
+    let mut g = OPEN_DIALOGS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    map.insert(key.to_string(), hwnd as isize);
 }
 
 pub(crate) fn unregister_modeless_hwnd(hwnd: HWND) {
     let val = hwnd as isize;
-    if let Ok(mut g) = OPEN_DIALOGS.lock() {
-        if let Some(map) = g.as_mut() {
-            map.retain(|_, v| *v != val);
-        }
+    let mut g = OPEN_DIALOGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = g.as_mut() {
+        map.retain(|_, v| *v != val);
     }
 }
 
 pub(crate) fn find_existing_dialog(key: &str) -> Option<HWND> {
     let h_raw = {
-        let g = OPEN_DIALOGS.lock().ok()?;
+        let g = OPEN_DIALOGS.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref()?.get(key).copied()?
     };
     let h = h_raw as HWND;
@@ -197,22 +195,18 @@ pub(crate) fn find_existing_dialog(key: &str) -> Option<HWND> {
 }
 
 pub(crate) fn register_hotkey_capture_edit(hwnd: HWND) {
-    if let Ok(mut v) = HOTKEY_CAPTURE_EDITS.lock() {
-        v.push(hwnd as isize);
-    }
+    let mut v = HOTKEY_CAPTURE_EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    v.push(hwnd as isize);
 }
 
 pub(crate) fn unregister_hotkey_capture_edit(hwnd: HWND) {
-    if let Ok(mut v) = HOTKEY_CAPTURE_EDITS.lock() {
-        v.retain(|&h| h != hwnd as isize);
-    }
+    let mut v = HOTKEY_CAPTURE_EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|&h| h != hwnd as isize);
 }
 
 pub fn close_all_open_dialogs() {
     let hwnds: Vec<HWND> = {
-        let Ok(mut g) = OPEN_DIALOGS.lock() else {
-            return;
-        };
+        let mut g = OPEN_DIALOGS.lock().unwrap_or_else(|e| e.into_inner());
         g.as_mut()
             .map(|m| m.drain().map(|(_, v)| v as HWND).collect())
             .unwrap_or_default()
@@ -378,9 +372,9 @@ pub fn handle_modeless_key(msg: &MSG) -> bool {
     };
     let is_modeless = OPEN_DIALOGS
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|m| m.values().any(|&v| v == root_id)))
-        .unwrap_or(false);
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|m| m.values().any(|&v| v == root_id));
     if !is_modeless {
         return false;
     }
@@ -388,8 +382,8 @@ pub fn handle_modeless_key(msg: &MSG) -> bool {
     let root_hwnd = root_id as HWND;
     let is_hk_edit = HOTKEY_CAPTURE_EDITS
         .lock()
-        .map(|v| v.contains(&(msg.hwnd as isize)))
-        .unwrap_or(false);
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(msg.hwnd as isize));
     if is_hk_edit {
         // Hotkey capture edit inspects raw WM_KEYDOWN/WM_SYSKEYDOWN in its own subclass.
         return false;
@@ -438,9 +432,14 @@ pub(crate) fn edit_text(hwnd: HWND) -> String {
         if len <= 0 {
             return String::new();
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
-        String::from_utf16_lossy(&buf[..got as usize])
+        let clamped = (len as usize).min(1024 * 1024);
+        let mut buf = vec![0u16; clamped + 1];
+        let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if got <= 0 {
+            return String::new();
+        }
+        let take = (got as usize).min(buf.len() - 1);
+        String::from_utf16_lossy(&buf[..take])
     }
 }
 
@@ -448,12 +447,13 @@ fn format_ts(sec: u64) -> String {
     if sec == 0 {
         return String::new();
     }
-    let local = sec as i64 + 8 * 3600;
+    let sec_i64 = i64::try_from(sec).unwrap_or(i64::MAX);
+    let local = sec_i64.saturating_add(8 * 3600);
     let days = local.div_euclid(86400);
     let rem = local.rem_euclid(86400);
     let hh = rem / 3600;
     let mm = (rem % 3600) / 60;
-    let z = days + 719468;
+    let z = days.saturating_add(719468);
     let era = z.div_euclid(146097);
     let doe = z.rem_euclid(146097);
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -496,6 +496,18 @@ struct InfoWndState {
     dark: bool,
 }
 
+impl Drop for InfoWndState {
+    fn drop(&mut self) {
+        unsafe {
+            for h in [self.font, self.brush_bg, self.brush_edit] {
+                if !h.is_null() {
+                    DeleteObject(h);
+                }
+            }
+        }
+    }
+}
+
 fn layout_info_wnd(st: &InfoWndState) {
     unsafe {
         let dpi = window_dpi(st.hwnd);
@@ -528,7 +540,11 @@ unsafe extern "system" fn info_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam as *const CREATESTRUCTW);
-        let st_ptr = cs.lpCreateParams as *mut InfoWndState;
+        let slot = cs.lpCreateParams as *mut Option<Box<InfoWndState>>;
+        let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+            return -1;
+        };
+        let st_ptr = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
         let st = &mut *st_ptr;
         st.hwnd = hwnd;
@@ -633,17 +649,8 @@ unsafe extern "system" fn info_wnd_proc(
         }
         WM_NCDESTROY => {
             unregister_modeless_hwnd(hwnd);
-            if !st.font.is_null() {
-                DeleteObject(st.font);
-            }
-            if !st.brush_bg.is_null() {
-                DeleteObject(st.brush_bg);
-            }
-            if !st.brush_edit.is_null() {
-                DeleteObject(st.brush_edit);
-            }
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -706,7 +713,7 @@ pub fn show_info_window(
         let w = scale((max_line * 8 + 70).clamp(440, 740), dpi);
         let h = scale((lines * 19 + 108).clamp(220, 600), dpi);
 
-        let state = Box::new(InfoWndState {
+        let mut init_state = Some(Box::new(InfoWndState {
             hwnd: null_mut(),
             hwnd_edit: null_mut(),
             hwnd_ok: null_mut(),
@@ -717,8 +724,7 @@ pub fn show_info_window(
             body_text: body.to_string(),
             ok_label: ok_label.to_string(),
             dark,
-        });
-        let raw = Box::into_raw(state);
+        }));
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
@@ -731,16 +737,10 @@ pub fn show_info_window(
             parent,
             null_mut(),
             hinst,
-            raw as *const _,
+            (&mut init_state as *mut Option<Box<InfoWndState>>) as *const _,
         );
         if hwnd.is_null() {
-            let boxed = Box::from_raw(raw);
-            if !boxed.brush_bg.is_null() {
-                DeleteObject(boxed.brush_bg);
-            }
-            if !boxed.brush_edit.is_null() {
-                DeleteObject(boxed.brush_edit);
-            }
+            drop(init_state);
             return;
         }
         register_modeless_hwnd(singleton_key, hwnd);
@@ -837,6 +837,33 @@ struct CardWndState {
     spec: CardPageSpec,
 }
 
+impl Drop for CardWndState {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.app_icon.is_null() {
+                let _ = DestroyIcon(self.app_icon);
+            }
+            for f in [
+                self.font_title,
+                self.font_body,
+                self.font_bold,
+                self.font_micro,
+                self.font_kpi,
+                self.font_mono,
+            ] {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
+            for b in [self.brush_bg, self.brush_surface] {
+                if !b.is_null() {
+                    DeleteObject(b);
+                }
+            }
+        }
+    }
+}
+
 fn card_hero_and_footer_h(dpi: u32) -> (i32, i32) {
     (scale(64, dpi), scale(48, dpi))
 }
@@ -891,7 +918,10 @@ fn layout_card_wnd(st: &mut CardWndState) {
 
         let mut bx = pad;
         for (i, bh_wnd) in st.action_hwnds.iter().enumerate() {
-            let lbl = &st.spec.footer_buttons[i].label;
+            let Some(bspec) = st.spec.footer_buttons.get(i) else {
+                continue;
+            };
+            let lbl = &bspec.label;
             let bw = scale((lbl.chars().count() as i32 * 8 + 26).clamp(96, 178), dpi);
             if bx + bw + scale(10, dpi) < w - pad - ok_w {
                 ShowWindow(*bh_wnd, SW_SHOW);
@@ -999,7 +1029,11 @@ unsafe extern "system" fn card_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam as *const CREATESTRUCTW);
-        let st_ptr = cs.lpCreateParams as *mut CardWndState;
+        let slot = cs.lpCreateParams as *mut Option<Box<CardWndState>>;
+        let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+            return -1;
+        };
+        let st_ptr = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
         let st = &mut *st_ptr;
         st.hwnd = hwnd;
@@ -1211,8 +1245,8 @@ unsafe extern "system" fn card_wnd_proc(
                 DestroyWindow(hwnd);
             } else if id >= ID_CARD_ACTION_BASE {
                 let idx = id - ID_CARD_ACTION_BASE;
-                if let Some(spec_btn) = st.spec.footer_buttons.get(idx) {
-                    match &spec_btn.action {
+                if let Some(action) = st.spec.footer_buttons.get(idx).map(|b| b.action.clone()) {
+                    match &action {
                         CardFooterAction::OpenUrl(url) => open_item(hwnd, url),
                         CardFooterAction::OpenFolder(dir) => open_folder(hwnd, dir),
                         CardFooterAction::OpenFile(p) => {
@@ -1220,11 +1254,14 @@ unsafe extern "system" fn card_wnd_proc(
                         }
                         CardFooterAction::CopyText(txt) => {
                             copy_text_to_clipboard(hwnd, txt);
-                            st.copied_btn_idx = Some(idx);
-                            if let Some(hb) = st.action_hwnds.get(idx) {
-                                InvalidateRect(*hb, null(), 0);
+                            if IsWindow(hwnd) != 0 && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == ptr as isize {
+                                let st = &mut *ptr;
+                                st.copied_btn_idx = Some(idx);
+                                if let Some(hb) = st.action_hwnds.get(idx) {
+                                    InvalidateRect(*hb, null(), 0);
+                                }
+                                SetTimer(hwnd, TIMER_CARD_COPIED, 1400, None);
                             }
-                            SetTimer(hwnd, TIMER_CARD_COPIED, 1400, None);
                         }
                     }
                 }
@@ -1244,29 +1281,11 @@ unsafe extern "system" fn card_wnd_proc(
         WM_NCDESTROY => {
             let _ = KillTimer(hwnd, TIMER_CARD_COPIED);
             unregister_modeless_hwnd(hwnd);
-            if !st.app_icon.is_null() {
-                let _ = DestroyIcon(st.app_icon);
+            if !st.hwnd_canvas.is_null() && IsWindow(st.hwnd_canvas) != 0 {
+                SetWindowLongPtrW(st.hwnd_canvas, GWLP_USERDATA, 0);
             }
-            for f in [
-                st.font_title,
-                st.font_body,
-                st.font_bold,
-                st.font_micro,
-                st.font_kpi,
-                st.font_mono,
-            ] {
-                if !f.is_null() {
-                    DeleteObject(f);
-                }
-            }
-            if !st.brush_bg.is_null() {
-                DeleteObject(st.brush_bg);
-            }
-            if !st.brush_surface.is_null() {
-                DeleteObject(st.brush_surface);
-            }
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1326,7 +1345,7 @@ fn show_card_page_window(
         let w = scale(spec.default_w, dpi);
         let h = scale(spec.default_h, dpi);
         let title_w = wide(&spec.title);
-        let state = Box::new(CardWndState {
+        let mut init_state = Some(Box::new(CardWndState {
             hwnd: null_mut(),
             hwnd_canvas: null_mut(),
             hwnd_ok: null_mut(),
@@ -1345,8 +1364,7 @@ fn show_card_page_window(
             content_h: 0,
             copied_btn_idx: None,
             spec,
-        });
-        let raw = Box::into_raw(state);
+        }));
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
@@ -1359,10 +1377,10 @@ fn show_card_page_window(
             parent,
             null_mut(),
             hinst,
-            raw as *const _,
+            (&mut init_state as *mut Option<Box<CardWndState>>) as *const _,
         );
         if hwnd.is_null() {
-            let _ = Box::from_raw(raw);
+            drop(init_state);
             return;
         }
         register_modeless_hwnd(singleton_key, hwnd);
@@ -2094,6 +2112,35 @@ struct ConfirmWndState {
     dark: bool,
 }
 
+impl Drop for ConfirmWndState {
+    fn drop(&mut self) {
+        unsafe {
+            if self.payload_raw != 0 {
+                if let Some(drop_fn) = self.payload_drop {
+                    drop_fn(self.payload_raw);
+                }
+                self.payload_raw = 0;
+            }
+            for f in [
+                self.font,
+                self.font_bold,
+                self.font_title,
+                self.font_mono,
+                self.font_micro_bold,
+            ] {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
+            for b in [self.brush_bg, self.brush_card, self.brush_cmd] {
+                if !b.is_null() {
+                    DeleteObject(b);
+                }
+            }
+        }
+    }
+}
+
 unsafe fn drop_pending_wsl_delete(raw: isize) {
     if raw != 0 {
         let _ = Box::from_raw(raw as *mut PendingWslDelete);
@@ -2352,7 +2399,11 @@ unsafe extern "system" fn confirm_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam as *const CREATESTRUCTW);
-        let st_ptr = cs.lpCreateParams as *mut ConfirmWndState;
+        let slot = cs.lpCreateParams as *mut Option<Box<ConfirmWndState>>;
+        let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+            return -1;
+        };
+        let st_ptr = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
         let st = &mut *st_ptr;
         st.hwnd = hwnd;
@@ -2624,7 +2675,11 @@ unsafe extern "system" fn confirm_wnd_proc(
             } else if id == ID_CONF_YES {
                 let p = st.payload_raw;
                 st.payload_raw = 0;
-                PostMessageW(st.owner, st.confirm_msg, 1, p);
+                if PostMessageW(st.owner, st.confirm_msg, 1, p) == 0 && p != 0 {
+                    if let Some(df) = st.payload_drop {
+                        df(p);
+                    }
+                }
                 DestroyWindow(hwnd);
             } else if id == ID_CONF_NO {
                 DestroyWindow(hwnd);
@@ -2637,24 +2692,8 @@ unsafe extern "system" fn confirm_wnd_proc(
         }
         WM_NCDESTROY => {
             unregister_modeless_hwnd(hwnd);
-            if st.payload_raw != 0 {
-                if let Some(drop_fn) = st.payload_drop {
-                    drop_fn(st.payload_raw);
-                }
-                st.payload_raw = 0;
-            }
-            for f in [st.font, st.font_bold, st.font_title, st.font_mono, st.font_micro_bold] {
-                if !f.is_null() {
-                    DeleteObject(f);
-                }
-            }
-            for b in [st.brush_bg, st.brush_card, st.brush_cmd] {
-                if !b.is_null() {
-                    DeleteObject(b);
-                }
-            }
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2737,7 +2776,7 @@ fn open_confirm_window_internal(
         let card_bg = if dark { rgb(20, 20, 24) } else { rgb(255, 255, 255) };
         let cmd_bg = if dark { rgb(14, 16, 20) } else { rgb(240, 242, 246) };
 
-        let state = Box::new(ConfirmWndState {
+        let mut init_state = Some(Box::new(ConfirmWndState {
             hwnd: null_mut(),
             owner,
             hwnd_targets_edit: null_mut(),
@@ -2773,8 +2812,7 @@ fn open_confirm_window_internal(
             payload_raw,
             payload_drop,
             dark,
-        });
-        let raw = Box::into_raw(state);
+        }));
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
@@ -2787,21 +2825,10 @@ fn open_confirm_window_internal(
             owner,
             null_mut(),
             hinst,
-            raw as *const _,
+            (&mut init_state as *mut Option<Box<ConfirmWndState>>) as *const _,
         );
         if hwnd.is_null() {
-            let mut boxed = Box::from_raw(raw);
-            if boxed.payload_raw != 0 {
-                if let Some(df) = boxed.payload_drop {
-                    df(boxed.payload_raw);
-                }
-                boxed.payload_raw = 0;
-            }
-            for b in [boxed.brush_bg, boxed.brush_card, boxed.brush_cmd] {
-                if !b.is_null() {
-                    DeleteObject(b);
-                }
-            }
+            drop(init_state);
             return;
         }
         register_modeless_hwnd(singleton_key, hwnd);
@@ -2967,6 +2994,18 @@ struct ProgressWndState {
     dark: bool,
 }
 
+impl Drop for ProgressWndState {
+    fn drop(&mut self) {
+        unsafe {
+            for f in [self.font_title, self.font_body] {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn progress_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2975,7 +3014,11 @@ unsafe extern "system" fn progress_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam as *const CREATESTRUCTW);
-        let st_ptr = cs.lpCreateParams as *mut ProgressWndState;
+        let slot = cs.lpCreateParams as *mut Option<Box<ProgressWndState>>;
+        let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+            return -1;
+        };
+        let st_ptr = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
         let st = &mut *st_ptr;
         st.hwnd = hwnd;
@@ -3129,13 +3172,8 @@ unsafe extern "system" fn progress_wnd_proc(
         WM_NCDESTROY => {
             KillTimer(hwnd, TIMER_PROG_ANIM);
             unregister_modeless_hwnd(hwnd);
-            for f in [st.font_title, st.font_body] {
-                if !f.is_null() {
-                    DeleteObject(f);
-                }
-            }
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -3182,7 +3220,7 @@ pub fn open_progress_window(
         let dpi = window_dpi(owner);
         let w = scale(480, dpi);
         let h = scale(172, dpi);
-        let st = Box::new(ProgressWndState {
+        let mut init_st = Some(Box::new(ProgressWndState {
             hwnd: null_mut(),
             hwnd_cancel: null_mut(),
             font_title: null_mut(),
@@ -3197,7 +3235,7 @@ pub fn open_progress_window(
             cancel_label: cancel_label.to_string(),
             cancelling_label: cancelling_label.to_string(),
             dark,
-        });
+        }));
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
@@ -3210,9 +3248,10 @@ pub fn open_progress_window(
             owner,
             null_mut(),
             hinst,
-            Box::into_raw(st) as *const _,
+            (&mut init_st as *mut Option<Box<ProgressWndState>>) as *const _,
         );
         if hwnd.is_null() {
+            drop(init_st);
             return null_mut();
         }
         register_modeless_hwnd("wsl_delete_progress", hwnd);
@@ -3227,13 +3266,15 @@ pub fn update_progress_window(hwnd: HWND, detail: &str, subtext: &str, pct: Opti
     if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
         return;
     }
-    let payload = Box::new(ProgressUpdatePayload {
+    let raw = Box::into_raw(Box::new(ProgressUpdatePayload {
         detail: detail.to_string(),
         subtext: subtext.to_string(),
         pct,
-    });
+    }));
     unsafe {
-        PostMessageW(hwnd, WM_PROG_UPDATE, 0, Box::into_raw(payload) as LPARAM);
+        if PostMessageW(hwnd, WM_PROG_UPDATE, 0, raw as LPARAM) == 0 {
+            drop(Box::from_raw(raw));
+        }
     }
 }
 
@@ -3290,6 +3331,25 @@ struct RunHistoryDlgState {
     history: Arc<Mutex<RunHistory>>,
     rows: Vec<RunRecord>,
     strings: HistoryDlgStrings,
+}
+
+impl Drop for RunHistoryDlgState {
+    fn drop(&mut self) {
+        unsafe {
+            for h in [
+                self.font,
+                self.brush_bg,
+                self.brush_edit,
+                self.brush_hdr_bg,
+                self.brush_hdr_hot_bg,
+                self.brush_hdr_border,
+            ] {
+                if !h.is_null() {
+                    DeleteObject(h);
+                }
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn hist_list_subclass_proc(
@@ -3383,7 +3443,9 @@ unsafe extern "system" fn hist_list_subclass_proc(
                                     align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                                 );
                             }
-                            RestoreDC(hdc, saved);
+                            if saved != 0 {
+                                RestoreDC(hdc, saved);
+                            }
                             return CDRF_SKIPDEFAULT;
                         }
                         _ => return CDRF_DODEFAULT,
@@ -3404,7 +3466,11 @@ unsafe extern "system" fn hist_list_subclass_proc(
 
 fn populate_history_list(st: &mut RunHistoryDlgState) {
     let filter = edit_text(st.hwnd_edit);
-    st.rows = st.history.lock().unwrap().sorted_entries(&filter);
+    st.rows = st
+        .history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sorted_entries(&filter);
     unsafe {
         SendMessageW(st.hwnd_list, WM_SETREDRAW, 0, 0);
         SendMessageW(st.hwnd_list, LVM_DELETEALLITEMS, 0, 0);
@@ -3499,7 +3565,11 @@ unsafe extern "system" fn run_history_wnd_proc(
     match msg {
         WM_CREATE => {
             let cs = &*(lparam as *const CREATESTRUCTW);
-            let st_ptr = cs.lpCreateParams as *mut RunHistoryDlgState;
+            let slot = cs.lpCreateParams as *mut Option<Box<RunHistoryDlgState>>;
+            let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+                return -1;
+            };
+            let st_ptr = Box::into_raw(boxed);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
             let st = &mut *st_ptr;
             st.hwnd = hwnd;
@@ -3684,26 +3754,43 @@ unsafe extern "system" fn run_history_wnd_proc(
                     populate_history_list(st);
                 } else if id == ID_BTN_OPEN {
                     if let Some(rec) = selected_record(st) {
-                        open_item(hwnd, &rec.full_path);
-                        st.history.lock().unwrap().record_run(&rec.full_path);
-                        populate_history_list(st);
-                        PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
+                        let full_path = rec.full_path.clone();
+                        let history = Arc::clone(&st.history);
+                        let owner = st.owner;
+                        open_item(hwnd, &full_path);
+                        history.lock().unwrap_or_else(|e| e.into_inner()).record_run(&full_path);
+                        if IsWindow(hwnd) != 0 && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == ptr as isize {
+                            populate_history_list(&mut *ptr);
+                        }
+                        PostMessageW(owner, WM_RUN_HISTORY_CHANGED, 0, 0);
                     }
                 } else if id == ID_BTN_PATH {
                     if let Some(rec) = selected_record(st) {
-                        open_in_explorer(hwnd, &rec.full_path);
+                        let full_path = rec.full_path.clone();
+                        open_in_explorer(hwnd, &full_path);
                     }
                 } else if id == ID_BTN_REMOVE {
                     if let Some(rec) = selected_record(st) {
-                        st.history.lock().unwrap().remove(&rec.full_path);
+                        st.history
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&rec.full_path);
                         populate_history_list(st);
                         PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
                     }
                 } else if id == ID_BTN_CLEAR {
-                    st.history.lock().unwrap().clear();
+                    st.history.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     populate_history_list(st);
                     PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
                 } else if id == ID_BTN_IMPORT {
+                    let import_title = st.strings.import_title.clone();
+                    let import_ok = st.strings.import_ok.clone();
+                    let import_fail = st.strings.import_fail.clone();
+                    let import_msg_title = st.strings.import_msg_title.clone();
+                    let ok_btn = st.strings.ok_btn.clone();
+                    let dark = st.dark;
+                    let history = Arc::clone(&st.history);
+                    let owner = st.owner;
                     let mut filter: Vec<u16> =
                         "Everything Run History (*.csv)\0*.csv\0All Files (*.*)\0*.*\0\0"
                             .encode_utf16()
@@ -3712,7 +3799,7 @@ unsafe extern "system" fn run_history_wnd_proc(
                         filter.push(0);
                         filter.push(0);
                     }
-                    let title = wide(&st.strings.import_title);
+                    let title = wide(&import_title);
                     let mut file_buf = vec![0u16; 32768];
                     let mut ofn: OPENFILENAMEW = std::mem::zeroed();
                     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -3721,33 +3808,37 @@ unsafe extern "system" fn run_history_wnd_proc(
                     ofn.lpstrFile = file_buf.as_mut_ptr();
                     ofn.nMaxFile = file_buf.len() as u32;
                     ofn.lpstrTitle = title.as_ptr();
-                    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
                     if GetOpenFileNameW(&mut ofn) != 0 {
                         let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
                         let p = std::path::PathBuf::from(String::from_utf16_lossy(&file_buf[..nul]));
                         let p_str = p.display().to_string();
-                        let msg = match st.history.lock().unwrap().import_everything_csv(&p) {
-                            Ok(n) => st
-                                .strings
-                                .import_ok
+                        let msg = match history
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .import_everything_csv(&p)
+                        {
+                            Ok(n) => import_ok
                                 .replace("{count}", &n.to_string())
                                 .replace("{path}", &p_str),
-                            Err(e) => st
-                                .strings
-                                .import_fail
+                            Err(e) => import_fail
                                 .replace("{path}", &p_str)
                                 .replace("{err}", &e.to_string()),
                         };
-                        populate_history_list(st);
-                        PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
-                        show_info_window(
-                            hwnd,
-                            "history_import",
-                            &st.strings.import_msg_title,
-                            &msg,
-                            st.dark,
-                            &st.strings.ok_btn,
-                        );
+                        if IsWindow(hwnd) != 0 && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == ptr as isize {
+                            populate_history_list(&mut *ptr);
+                        }
+                        PostMessageW(owner, WM_RUN_HISTORY_CHANGED, 0, 0);
+                        if IsWindow(hwnd) != 0 {
+                            show_info_window(
+                                hwnd,
+                                "history_import",
+                                &import_msg_title,
+                                &msg,
+                                dark,
+                                &ok_btn,
+                            );
+                        }
                     }
                 } else if id == ID_BTN_CLOSE {
                     DestroyWindow(hwnd);
@@ -3761,10 +3852,15 @@ unsafe extern "system" fn run_history_wnd_proc(
                 let hdr = &*(lparam as *const NMHDR);
                 if hdr.idFrom == ID_DLG_LIST && hdr.code == NM_DBLCLK {
                     if let Some(rec) = selected_record(st) {
-                        open_item(hwnd, &rec.full_path);
-                        st.history.lock().unwrap().record_run(&rec.full_path);
-                        populate_history_list(st);
-                        PostMessageW(st.owner, WM_RUN_HISTORY_CHANGED, 0, 0);
+                        let full_path = rec.full_path.clone();
+                        let history = Arc::clone(&st.history);
+                        let owner = st.owner;
+                        open_item(hwnd, &full_path);
+                        history.lock().unwrap_or_else(|e| e.into_inner()).record_run(&full_path);
+                        if IsWindow(hwnd) != 0 && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == ptr as isize {
+                            populate_history_list(&mut *ptr);
+                        }
+                        PostMessageW(owner, WM_RUN_HISTORY_CHANGED, 0, 0);
                     }
                     return 0;
                 }
@@ -3841,27 +3937,12 @@ unsafe extern "system" fn run_history_wnd_proc(
         WM_NCDESTROY => {
             unregister_modeless_hwnd(hwnd);
             if !ptr.is_null() {
-                let st = &mut *ptr;
-                if !st.font.is_null() {
-                    DeleteObject(st.font);
+                let st = &*ptr;
+                if !st.hwnd_list.is_null() && IsWindow(st.hwnd_list) != 0 {
+                    SetWindowLongPtrW(st.hwnd_list, GWLP_USERDATA, 0);
                 }
-                if !st.brush_bg.is_null() {
-                    DeleteObject(st.brush_bg);
-                }
-                if !st.brush_edit.is_null() {
-                    DeleteObject(st.brush_edit);
-                }
-                if !st.brush_hdr_bg.is_null() {
-                    DeleteObject(st.brush_hdr_bg);
-                }
-                if !st.brush_hdr_hot_bg.is_null() {
-                    DeleteObject(st.brush_hdr_hot_bg);
-                }
-                if !st.brush_hdr_border.is_null() {
-                    DeleteObject(st.brush_hdr_border);
-                }
-                let _ = Box::from_raw(ptr);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -3913,7 +3994,7 @@ pub fn open_run_history_window(
         let w = scale(780, dpi);
         let h = scale(470, dpi);
 
-        let state = Box::new(RunHistoryDlgState {
+        let mut init_state = Some(Box::new(RunHistoryDlgState {
             hwnd: null_mut(),
             owner: parent,
             hwnd_edit: null_mut(),
@@ -3952,8 +4033,7 @@ pub fn open_run_history_window(
                 import_msg_title: i18n.t("dlg.history.import_msg_title").to_string(),
                 ok_btn: i18n.t("dlg.btn.ok").to_string(),
             },
-        });
-        let raw = Box::into_raw(state);
+        }));
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
@@ -3966,25 +4046,10 @@ pub fn open_run_history_window(
             parent,
             null_mut(),
             hinst,
-            raw as *const _,
+            (&mut init_state as *mut Option<Box<RunHistoryDlgState>>) as *const _,
         );
         if hwnd.is_null() {
-            let boxed = Box::from_raw(raw);
-            if !boxed.brush_bg.is_null() {
-                DeleteObject(boxed.brush_bg);
-            }
-            if !boxed.brush_edit.is_null() {
-                DeleteObject(boxed.brush_edit);
-            }
-            if !boxed.brush_hdr_bg.is_null() {
-                DeleteObject(boxed.brush_hdr_bg);
-            }
-            if !boxed.brush_hdr_hot_bg.is_null() {
-                DeleteObject(boxed.brush_hdr_hot_bg);
-            }
-            if !boxed.brush_hdr_border.is_null() {
-                DeleteObject(boxed.brush_hdr_border);
-            }
+            drop(init_state);
             return;
         }
         register_modeless_hwnd("run_history", hwnd);
@@ -4019,6 +4084,18 @@ struct RenameWndState {
     dark: bool,
 }
 
+impl Drop for RenameWndState {
+    fn drop(&mut self) {
+        unsafe {
+            for h in [self.font, self.brush_bg, self.brush_edit] {
+                if !h.is_null() {
+                    DeleteObject(h);
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn rename_edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -4033,7 +4110,7 @@ unsafe extern "system" fn rename_edit_subclass_proc(
         if vk == VK_RETURN {
             let dlg = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
             if !dlg.is_null() {
-                SendMessageW(dlg, WM_COMMAND, ID_REN_OK, 0);
+                PostMessageW(dlg, WM_COMMAND, ID_REN_OK, 0);
             }
             return 0;
         }
@@ -4061,7 +4138,11 @@ unsafe extern "system" fn rename_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam as *const CREATESTRUCTW);
-        let st_ptr = cs.lpCreateParams as *mut RenameWndState;
+        let slot = cs.lpCreateParams as *mut Option<Box<RenameWndState>>;
+        let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+            return -1;
+        };
+        let st_ptr = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
         let st = &mut *st_ptr;
         st.hwnd = hwnd;
@@ -4210,8 +4291,10 @@ unsafe extern "system" fn rename_wnd_proc(
                     old_path: st.old_path.clone(),
                     new_name,
                     is_dir: st.is_dir,
-                })) as isize;
-                PostMessageW(st.owner, WM_RENAME_APPLY, 1, payload);
+                }));
+                if PostMessageW(st.owner, WM_RENAME_APPLY, 1, payload as isize) == 0 {
+                    drop(Box::from_raw(payload));
+                }
                 DestroyWindow(hwnd);
             } else if id == ID_REN_CANCEL {
                 DestroyWindow(hwnd);
@@ -4224,17 +4307,8 @@ unsafe extern "system" fn rename_wnd_proc(
         }
         WM_NCDESTROY => {
             unregister_modeless_hwnd(hwnd);
-            if !st.font.is_null() {
-                DeleteObject(st.font);
-            }
-            if !st.brush_bg.is_null() {
-                DeleteObject(st.brush_bg);
-            }
-            if !st.brush_edit.is_null() {
-                DeleteObject(st.brush_edit);
-            }
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4276,7 +4350,7 @@ pub fn open_rename_window(
     });
 
     let pal = ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle);
-    let state = Box::new(RenameWndState {
+    let mut init_state = Some(Box::new(RenameWndState {
         hwnd: null_mut(),
         owner: parent,
         hwnd_edit: null_mut(),
@@ -4294,13 +4368,12 @@ pub fn open_rename_window(
         ok_label: i18n.t("dlg.btn.ok").to_string(),
         cancel_label: i18n.t("dlg.hotkey.btn.cancel").to_string(),
         dark,
-    });
+    }));
 
     unsafe {
         let dpi = window_dpi(parent);
         let win_w = scale(466, dpi);
         let win_h = scale(160, dpi);
-        let raw = Box::into_raw(state);
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
@@ -4313,16 +4386,10 @@ pub fn open_rename_window(
             parent,
             null_mut(),
             hinst,
-            raw as *const _,
+            (&mut init_state as *mut Option<Box<RenameWndState>>) as *const _,
         );
         if hwnd.is_null() {
-            let boxed = Box::from_raw(raw);
-            if !boxed.brush_bg.is_null() {
-                DeleteObject(boxed.brush_bg);
-            }
-            if !boxed.brush_edit.is_null() {
-                DeleteObject(boxed.brush_edit);
-            }
+            drop(init_state);
             return;
         }
         register_modeless_hwnd("rename", hwnd);
@@ -4351,6 +4418,18 @@ struct RunCountWndState {
     dark: bool,
 }
 
+impl Drop for RunCountWndState {
+    fn drop(&mut self) {
+        unsafe {
+            for h in [self.font, self.brush_bg, self.brush_edit] {
+                if !h.is_null() {
+                    DeleteObject(h);
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn run_count_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -4359,7 +4438,11 @@ unsafe extern "system" fn run_count_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam as *const CREATESTRUCTW);
-        let st_ptr = cs.lpCreateParams as *mut RunCountWndState;
+        let slot = cs.lpCreateParams as *mut Option<Box<RunCountWndState>>;
+        let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+            return -1;
+        };
+        let st_ptr = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
         let st = &mut *st_ptr;
         st.hwnd = hwnd;
@@ -4477,10 +4560,12 @@ unsafe extern "system" fn run_count_wnd_proc(
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
             if id == ID_RC_OK {
-                let raw = edit_text(st.hwnd_edit);
-                let count = raw.trim().parse::<u32>().unwrap_or(st.init_count);
-                let payload = Box::new((st.full_path.clone(), count));
-                PostMessageW(st.owner, WM_SET_RUN_COUNT, 0, Box::into_raw(payload) as LPARAM);
+                let raw_txt = edit_text(st.hwnd_edit);
+                let count = raw_txt.trim().parse::<u32>().unwrap_or(st.init_count);
+                let raw = Box::into_raw(Box::new((st.full_path.clone(), count)));
+                if PostMessageW(st.owner, WM_SET_RUN_COUNT, 1, raw as LPARAM) == 0 {
+                    drop(Box::from_raw(raw));
+                }
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -4507,17 +4592,8 @@ unsafe extern "system" fn run_count_wnd_proc(
         }
         WM_NCDESTROY => {
             unregister_modeless_hwnd(hwnd);
-            if !st.font.is_null() {
-                DeleteObject(st.font);
-            }
-            if !st.brush_bg.is_null() {
-                DeleteObject(st.brush_bg);
-            }
-            if !st.brush_edit.is_null() {
-                DeleteObject(st.brush_edit);
-            }
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4561,7 +4637,7 @@ pub fn open_set_run_count_window(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| full_path.to_string());
     let pal = ThemePalette::for_mode(dark, HighlightStyle::BoldSubtle);
-    let state = Box::new(RunCountWndState {
+    let mut init_state = Some(Box::new(RunCountWndState {
         hwnd: null_mut(),
         owner: parent,
         hwnd_edit: null_mut(),
@@ -4577,13 +4653,12 @@ pub fn open_set_run_count_window(
         ok_label: i18n.t("dlg.btn.ok").to_string(),
         cancel_label: i18n.t("dlg.hotkey.btn.cancel").to_string(),
         dark,
-    });
+    }));
 
     unsafe {
         let dpi = window_dpi(parent);
         let win_w = scale(420, dpi);
         let win_h = scale(160, dpi);
-        let raw = Box::into_raw(state);
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
@@ -4596,16 +4671,10 @@ pub fn open_set_run_count_window(
             parent,
             null_mut(),
             hinst,
-            raw as *const _,
+            (&mut init_state as *mut Option<Box<RunCountWndState>>) as *const _,
         );
         if hwnd.is_null() {
-            let boxed = Box::from_raw(raw);
-            if !boxed.brush_bg.is_null() {
-                DeleteObject(boxed.brush_bg);
-            }
-            if !boxed.brush_edit.is_null() {
-                DeleteObject(boxed.brush_edit);
-            }
+            drop(init_state);
             return;
         }
         register_modeless_hwnd("set_run_count", hwnd);

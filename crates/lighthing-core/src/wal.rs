@@ -323,8 +323,11 @@ impl IndexWal {
         let crc = crc32c(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
 
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&buf)?;
+        let start_pos = self.file.seek(SeekFrom::End(0))?;
+        if let Err(e) = self.file.write_all(&buf) {
+            let _ = self.file.set_len(start_pos);
+            return Err(e);
+        }
         self.frames_written += 1;
         self.file_bytes += buf.len() as u64;
         Ok(())

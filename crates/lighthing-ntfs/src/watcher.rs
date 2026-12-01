@@ -8,16 +8,15 @@ use std::thread::{self, JoinHandle};
 
 use lighthing_core::format::to_wide_null;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_NOTIFY_ENUM_DIR,
+    ERROR_OPERATION_ABORTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
     FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_NOTIFY_CHANGE_DIR_NAME,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, ResetEvent, SetEvent, SetThreadPriority, WaitForMultipleObjects,
@@ -113,7 +112,9 @@ impl DirChangeWatcher {
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         unsafe {
-            let _ = SetEvent(self.stop_event.0);
+            if !self.stop_event.0.is_null() {
+                let _ = SetEvent(self.stop_event.0);
+            }
         }
         for jh in self.threads.drain(..) {
             let _ = jh.join();
@@ -181,39 +182,61 @@ fn watch_loop(
         return;
     }
 
-    let mut buf = vec![0u8; WATCH_BUF_BYTES];
+    let mut buf = vec![0u32; WATCH_BUF_BYTES / 4];
     let filter_flags = FILE_NOTIFY_CHANGE_FILE_NAME
         | FILE_NOTIFY_CHANGE_DIR_NAME
         | FILE_NOTIFY_CHANGE_SIZE
         | FILE_NOTIFY_CHANGE_LAST_WRITE;
 
-    while !stop_flag.load(Ordering::Relaxed) {
+    'watch: while !stop_flag.load(Ordering::Relaxed) {
         unsafe {
             ResetEvent(io_ev);
         }
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = io_ev;
-        let mut bytes_ret = 0u32;
 
-        let ok = unsafe {
+        let mut ok = unsafe {
             ReadDirectoryChangesW(
                 dir_h,
                 buf.as_mut_ptr() as *mut _,
-                buf.len() as u32,
+                (buf.len() * 4) as u32,
                 1,
                 filter_flags,
-                &mut bytes_ret,
+                null_mut(),
                 &mut ov,
                 None,
             )
         };
         if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err != 997 /* ERROR_IO_PENDING */ {
+            let mut err = unsafe { GetLastError() };
+            if err == ERROR_INVALID_PARAMETER && buf.len() * 4 > 64 * 1024 {
+                buf = vec![0u32; (64 * 1024) / 4];
+                unsafe {
+                    ResetEvent(io_ev);
+                }
+                ov = unsafe { std::mem::zeroed() };
+                ov.hEvent = io_ev;
+                ok = unsafe {
+                    ReadDirectoryChangesW(
+                        dir_h,
+                        buf.as_mut_ptr() as *mut _,
+                        (buf.len() * 4) as u32,
+                        1,
+                        filter_flags,
+                        null_mut(),
+                        &mut ov,
+                        None,
+                    )
+                };
+                if ok == 0 {
+                    err = unsafe { GetLastError() };
+                }
+            }
+            if ok == 0 && err != 997 /* ERROR_IO_PENDING */ {
                 if let Some(rtx) = ready_tx.take() {
                     let _ = rtx.send(());
                 }
-                break;
+                break 'watch;
             }
         }
         if let Some(rtx) = ready_tx.take() {
@@ -222,59 +245,73 @@ fn watch_loop(
 
         let handles = [stop_ev, io_ev];
         let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-        if wait_res == WAIT_OBJECT_0 || stop_flag.load(Ordering::Relaxed) {
+        if wait_res == WAIT_OBJECT_0
+            || stop_flag.load(Ordering::Relaxed)
+            || wait_res != WAIT_OBJECT_0 + 1
+        {
             unsafe {
                 let _ = CancelIoEx(dir_h, &ov);
+                let mut drained = 0u32;
+                let _ = GetOverlappedResult(dir_h, &ov, &mut drained, 1);
             }
-            break;
-        }
-        if wait_res != WAIT_OBJECT_0 + 1 {
-            break;
+            break 'watch;
         }
 
         let mut transferred = 0u32;
-        let ov_ok = unsafe { GetOverlappedResult(dir_h, &ov, &mut transferred, 0) };
+        let ov_ok = unsafe { GetOverlappedResult(dir_h, &ov, &mut transferred, 1) };
         if ov_ok == 0 {
             let err = unsafe { GetLastError() };
             if err == ERROR_OPERATION_ABORTED {
-                break;
+                break 'watch;
             }
-            if err == ERROR_NOTIFY_ENUM_DIR {
-                let _ = tx.send(FsChangeEvent {
-                    full_path: root_prefix.clone(),
-                    kind: FsChangeKind::Overflow,
-                });
+            if err == ERROR_NOTIFY_ENUM_DIR
+                && tx
+                    .send(FsChangeEvent {
+                        full_path: root_prefix.clone(),
+                        kind: FsChangeKind::Overflow,
+                    })
+                    .is_err()
+            {
+                break 'watch;
             }
             continue;
         }
         if transferred == 0 {
-            let _ = tx.send(FsChangeEvent {
-                full_path: root_prefix.clone(),
-                kind: FsChangeKind::Overflow,
-            });
+            if tx
+                .send(FsChangeEvent {
+                    full_path: root_prefix.clone(),
+                    kind: FsChangeKind::Overflow,
+                })
+                .is_err()
+            {
+                break 'watch;
+            }
             continue;
         }
 
+        let buf_bytes =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 4) };
         let mut off = 0usize;
-        let max_len = (transferred as usize).min(buf.len());
-        while off + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= max_len {
-            let info = unsafe { &*(buf[off..].as_ptr() as *const FILE_NOTIFY_INFORMATION) };
-            let name_bytes = info.FileNameLength as usize;
+        let max_len = (transferred as usize).min(buf_bytes.len());
+        while off + 12 <= max_len {
+            let next_off = u32::from_le_bytes(buf_bytes[off..off + 4].try_into().unwrap()) as usize;
+            let action = u32::from_le_bytes(buf_bytes[off + 4..off + 8].try_into().unwrap());
+            let name_bytes =
+                u32::from_le_bytes(buf_bytes[off + 8..off + 12].try_into().unwrap()) as usize;
             let name_start = off + 12;
-            if name_start + name_bytes <= max_len {
-                let utf16 = unsafe {
-                    std::slice::from_raw_parts(
-                        buf[name_start..].as_ptr() as *const u16,
-                        name_bytes / 2,
-                    )
-                };
-                let rel = String::from_utf16_lossy(utf16);
+            if name_bytes <= max_len - name_start {
+                let even_bytes = name_bytes & !1;
+                let utf16: Vec<u16> = buf_bytes[name_start..name_start + even_bytes]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let rel = String::from_utf16_lossy(&utf16);
                 let full_path = if rel.is_empty() {
                     root_prefix.clone()
                 } else {
                     format!("{root_prefix}\\{rel}")
                 };
-                let kind = match info.Action {
+                let kind = match action {
                     FILE_ACTION_ADDED => Some(FsChangeKind::Added),
                     FILE_ACTION_REMOVED => Some(FsChangeKind::Removed),
                     FILE_ACTION_MODIFIED => Some(FsChangeKind::Modified),
@@ -284,14 +321,17 @@ fn watch_loop(
                 };
                 if let Some(k) = kind {
                     if tx.send(FsChangeEvent { full_path, kind: k }).is_err() {
-                        break;
+                        break 'watch;
                     }
                 }
             }
-            if info.NextEntryOffset == 0 {
+            if next_off == 0 {
                 break;
             }
-            off += info.NextEntryOffset as usize;
+            match off.checked_add(next_off) {
+                Some(nxt) if nxt > off => off = nxt,
+                _ => break,
+            }
         }
     }
 

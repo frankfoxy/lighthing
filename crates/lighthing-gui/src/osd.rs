@@ -286,6 +286,7 @@ impl LayeredCanvas {
         if !old_f.is_null() {
             SelectObject(self.scratch_dc, old_f);
         }
+        let _ = windows_sys::Win32::Graphics::Gdi::GdiFlush();
 
         let stride = self.scratch_w as usize;
         let scratch_ptr: *const u8 = self.scratch_px;

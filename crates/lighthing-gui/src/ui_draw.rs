@@ -5,10 +5,11 @@ use lighthing_ntfs::SyncPhase;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, FillRect, GetWindowDC, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT, HGDIOBJ, SRCCOPY, TRANSPARENT,
+    DeleteObject, DrawTextW, FillRect, GdiFlush, GetWindowDC, ReleaseDC, RestoreDC, SaveDC,
+    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT, HGDIOBJ, SRCCOPY,
+    TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -104,10 +105,14 @@ impl Canvas {
     unsafe fn new_capturing(src_dc: HDC, sx: i32, sy: i32, w: i32, h: i32) -> Option<Self> {
         let cv = Self::new(src_dc, w, h)?;
         BitBlt(cv.mem_dc, 0, 0, w, h, src_dc, sx, sy, SRCCOPY);
+        let _ = GdiFlush();
         Some(cv)
     }
 
     fn fill_solid(&mut self, color: u32) {
+        unsafe {
+            let _ = GdiFlush();
+        }
         let (r, g, b) = unpack_rgb(color);
         let len = (self.w as usize) * (self.h as usize);
         let slice = unsafe { std::slice::from_raw_parts_mut(self.pixels, len * 4) };
@@ -125,7 +130,7 @@ impl Canvas {
             return;
         }
         let a = alpha.clamp(0.0, 1.0);
-        let off = ((y * self.w + x) as usize) * 4;
+        let off = ((y as usize) * (self.w as usize) + (x as usize)) * 4;
         unsafe {
             let p = self.pixels.add(off);
             let inv = 1.0 - a;
@@ -137,6 +142,9 @@ impl Canvas {
     }
 
     fn fill_rect_alpha(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32, alpha: f32) {
+        unsafe {
+            let _ = GdiFlush();
+        }
         let (r, g, b) = unpack_rgb(color);
         let sx = x0.max(0);
         let sy = y0.max(0);
@@ -148,7 +156,7 @@ impl Canvas {
         if alpha >= 0.998 {
             for y in sy..ey {
                 for x in sx..ex {
-                    let off = ((y * self.w + x) as usize) * 4;
+                    let off = ((y as usize) * (self.w as usize) + (x as usize)) * 4;
                     unsafe {
                         let p = self.pixels.add(off);
                         *p = b;
@@ -178,6 +186,9 @@ impl Canvas {
         color: u32,
         alpha: f32,
     ) {
+        unsafe {
+            let _ = GdiFlush();
+        }
         let (r, g, b) = unpack_rgb(color);
         let hw = ((x1 - x0) * 0.5).max(0.0);
         let hh = ((y1 - y0) * 0.5).max(0.0);
@@ -216,6 +227,9 @@ impl Canvas {
         color: u32,
         alpha: f32,
     ) {
+        unsafe {
+            let _ = GdiFlush();
+        }
         let (r, g, b) = unpack_rgb(color);
         let hw = ((x1 - x0) * 0.5).max(0.0);
         let hh = ((y1 - y0) * 0.5).max(0.0);
@@ -255,6 +269,9 @@ impl Canvas {
         color: u32,
         alpha: f32,
     ) {
+        unsafe {
+            let _ = GdiFlush();
+        }
         let (r, g, b) = unpack_rgb(color);
         let vx = x1 - x0;
         let vy = y1 - y0;
@@ -348,6 +365,9 @@ impl Canvas {
     }
 
     fn fill_circle_aa(&mut self, cx: f32, cy: f32, rad: f32, color: u32, alpha: f32) {
+        unsafe {
+            let _ = GdiFlush();
+        }
         let (r, g, b) = unpack_rgb(color);
         let ix0 = ((cx - rad).floor() as i32 - 1).max(0);
         let iy0 = ((cy - rad).floor() as i32 - 1).max(0);
@@ -376,6 +396,9 @@ impl Canvas {
         color: u32,
         alpha: f32,
     ) {
+        unsafe {
+            let _ = GdiFlush();
+        }
         let (r, g, b) = unpack_rgb(color);
         let half_s = stroke_w * 0.5;
         let pad = half_s.ceil() as i32 + 2;
@@ -400,6 +423,9 @@ impl Canvas {
     fn fill_poly_aa(&mut self, pts: &[(f32, f32)], color: u32, alpha: f32) {
         if pts.len() < 3 {
             return;
+        }
+        unsafe {
+            let _ = GdiFlush();
         }
         let (r, g, b) = unpack_rgb(color);
         let mut min_x = pts[0].0;
@@ -1740,7 +1766,8 @@ pub unsafe fn handle_dark_menu_bar(
             let no_accel = (udmi.dis.itemState & ODS_NOACCEL) != 0;
 
             if update_badge_id.is_some_and(|id| mii.wID == id) && got != 0 && mii.cch > 0 {
-                let label = String::from_utf16_lossy(&text_buf[..mii.cch as usize]);
+                let n = (mii.cch as usize).min(text_buf.len());
+                let label = String::from_utf16_lossy(&text_buf[..n]);
                 draw_update_badge_pill(
                     udmi.dis.hDC,
                     &udmi.dis.rcItem,
@@ -3116,6 +3143,7 @@ pub unsafe fn draw_confirm_dialog_chrome(
     canvas.fill_rect_alpha(0, spec.footer_top, w, spec.footer_top + 1, card_border, 0.85);
 
     // ClearType text rendering onto memory DC
+    let saved = SaveDC(canvas.mem_dc);
     let old_mode = SetBkMode(canvas.mem_dc, TRANSPARENT as i32);
     let tx_left = pad + scale(46, dpi);
     let tx_right = w - pad;
@@ -3126,11 +3154,12 @@ pub unsafe fn draw_confirm_dialog_chrome(
         right: tx_right,
         bottom: scale(34, dpi),
     };
-    let old_f = if !spec.font_title.is_null() {
-        SelectObject(canvas.mem_dc, spec.font_title as _)
-    } else {
-        null_mut()
+    let select_font = |hdc: HDC, f: HFONT| {
+        if !f.is_null() {
+            SelectObject(hdc, f as _);
+        }
     };
+    select_font(canvas.mem_dc, spec.font_title);
     SetTextColor(canvas.mem_dc, fg_main);
     DrawTextW(
         canvas.mem_dc,
@@ -3140,9 +3169,7 @@ pub unsafe fn draw_confirm_dialog_chrome(
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
 
-    if !spec.font_body.is_null() {
-        SelectObject(canvas.mem_dc, spec.font_body as _);
-    }
+    select_font(canvas.mem_dc, spec.font_body);
     SetTextColor(canvas.mem_dc, fg_sub);
     let mut rc_sub = RECT {
         left: tx_left,
@@ -3159,9 +3186,7 @@ pub unsafe fn draw_confirm_dialog_chrome(
     );
 
     if !spec.impact_text.is_empty() {
-        if !spec.font_bold.is_null() {
-            SelectObject(canvas.mem_dc, spec.font_bold as _);
-        }
+        select_font(canvas.mem_dc, spec.font_bold);
         SetTextColor(canvas.mem_dc, fg_main);
         let mut rc_pill_txt = RECT {
             left: spec.pill_rect.left + scale(22, dpi),
@@ -3183,9 +3208,7 @@ pub unsafe fn draw_confirm_dialog_chrome(
     } else {
         rgb(92, 98, 110)
     };
-    if !spec.font_micro_bold.is_null() {
-        SelectObject(canvas.mem_dc, spec.font_micro_bold as _);
-    }
+    select_font(canvas.mem_dc, spec.font_micro_bold);
     SetTextColor(canvas.mem_dc, sec_fg);
     let mut rc_tlabel = RECT {
         left: pad,
@@ -3217,10 +3240,11 @@ pub unsafe fn draw_confirm_dialog_chrome(
         );
     }
 
-    if !old_f.is_null() {
-        SelectObject(canvas.mem_dc, old_f);
+    if saved != 0 {
+        RestoreDC(canvas.mem_dc, saved);
+    } else {
+        SetBkMode(canvas.mem_dc, old_mode);
     }
-    SetBkMode(canvas.mem_dc, old_mode);
     canvas.blit_to(hdc, 0, 0);
 }
 
@@ -3305,12 +3329,11 @@ pub unsafe fn draw_progress_dialog_chrome(
         );
     }
 
+    let saved = SaveDC(canvas.mem_dc);
     let old_mode = SetBkMode(canvas.mem_dc, TRANSPARENT as i32);
-    let old_f = if !font_title.is_null() {
-        SelectObject(canvas.mem_dc, font_title as _)
-    } else {
-        null_mut()
-    };
+    if !font_title.is_null() {
+        SelectObject(canvas.mem_dc, font_title as _);
+    }
     SetTextColor(canvas.mem_dc, fg_main);
     let mut rc_title = RECT {
         left: pad,
@@ -3358,10 +3381,11 @@ pub unsafe fn draw_progress_dialog_chrome(
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
 
-    if !old_f.is_null() {
-        SelectObject(canvas.mem_dc, old_f);
+    if saved != 0 {
+        RestoreDC(canvas.mem_dc, saved);
+    } else {
+        SetBkMode(canvas.mem_dc, old_mode);
     }
-    SetBkMode(canvas.mem_dc, old_mode);
     canvas.blit_to(hdc, 0, 0);
 }
 
@@ -3764,13 +3788,12 @@ pub unsafe fn draw_card_hero(
         );
     }
 
+    let saved = SaveDC(canvas.mem_dc);
     let old_mode = SetBkMode(canvas.mem_dc, TRANSPARENT as i32);
     let tx_left = pad + icon_sz + scale(12, dpi);
-    let old_f = if !font_title.is_null() {
-        SelectObject(canvas.mem_dc, font_title as _)
-    } else {
-        null_mut()
-    };
+    if !font_title.is_null() {
+        SelectObject(canvas.mem_dc, font_title as _);
+    }
     let wt = wide(title);
     let mut calc = RECT {
         left: 0,
@@ -3831,10 +3854,11 @@ pub unsafe fn draw_card_hero(
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
 
-    if !old_f.is_null() {
-        SelectObject(canvas.mem_dc, old_f);
+    if saved != 0 {
+        RestoreDC(canvas.mem_dc, saved);
+    } else {
+        SetBkMode(canvas.mem_dc, old_mode);
     }
-    SetBkMode(canvas.mem_dc, old_mode);
     canvas.blit_to(hdc, 0, 0);
 }
 
@@ -3926,12 +3950,11 @@ pub unsafe fn draw_card_canvas(
     let card_x0 = outer_pad;
     let card_x1 = (w - outer_pad).max(card_x0 + 80);
 
+    let saved = SaveDC(canvas.mem_dc);
     let old_mode = SetBkMode(canvas.mem_dc, TRANSPARENT as i32);
-    let old_f = if !font_body.is_null() {
-        SelectObject(canvas.mem_dc, font_body as _)
-    } else {
-        null_mut()
-    };
+    if !font_body.is_null() {
+        SelectObject(canvas.mem_dc, font_body as _);
+    }
 
     let draw_sec_header = |cv: &mut Canvas, icon: CardIconKind, title: &str, top_y: i32| {
         let icon_r = scale(6, dpi) as f32;
@@ -4344,9 +4367,10 @@ pub unsafe fn draw_card_canvas(
         cy += sec_h + card_gap;
     }
 
-    if !old_f.is_null() {
-        SelectObject(canvas.mem_dc, old_f);
+    if saved != 0 {
+        RestoreDC(canvas.mem_dc, saved);
+    } else {
+        SetBkMode(canvas.mem_dc, old_mode);
     }
-    SetBkMode(canvas.mem_dc, old_mode);
     canvas.blit_to(hdc, 0, 0);
 }
