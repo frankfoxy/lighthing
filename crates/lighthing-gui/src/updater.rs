@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
@@ -5,6 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Once};
 
@@ -25,18 +27,19 @@ use windows_sys::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLAS
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, LoadCursorW,
-    MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    GWLP_USERDATA, IDC_ARROW, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_NCDESTROY,
-    WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, MoveWindow,
+    PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW,
+    CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW, SW_SHOW,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_NCDESTROY, WM_SIZE, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP,
+    WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::config::HighlightStyle;
 use crate::dialogs::{
-    center_on_parent, find_existing_dialog, register_modeless_hwnd, unregister_modeless_hwnd,
+    center_on_parent, clone_window_rc, find_existing_dialog, register_modeless_hwnd,
+    take_window_rc, unregister_modeless_hwnd,
 };
 use crate::i18n::I18n;
 use crate::theme::{
@@ -1186,66 +1189,90 @@ unsafe extern "system" fn update_dlg_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut UpdateDlgState;
-
-    match msg {
-        WM_CREATE => {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if msg == WM_CREATE {
             let cs = &*(lparam as *const CREATESTRUCTW);
-            let slot = cs.lpCreateParams as *mut Option<Box<UpdateDlgState>>;
-            let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+            let slot = cs.lpCreateParams as *mut Option<Rc<RefCell<UpdateDlgState>>>;
+            let Some(rc) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
                 return -1;
             };
-            let st_ptr = Box::into_raw(boxed);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
-            let st = &mut *st_ptr;
-            st.hwnd = hwnd;
-            st.hwnd_atomic.store(hwnd as isize, Ordering::Release);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(Rc::clone(&rc)) as isize);
 
             let dpi = window_dpi(hwnd);
-            st.font = create_ui_font(dpi);
-            st.font_title = create_ui_font_bold_sized(dpi, 12);
-            st.brush_bg = CreateSolidBrush(st.pal.win_bg);
-            st.brush_edit = CreateSolidBrush(st.pal.edit_bg);
-            apply_window_dark_mode(hwnd, st.dark);
+            let (
+                dark,
+                font,
+                font_title,
+                heading,
+                meta,
+                notes_text,
+                status_text,
+                has_asset,
+                btn_install,
+                btn_github,
+                btn_later,
+            ) = {
+                let mut st = rc.borrow_mut();
+                st.hwnd = hwnd;
+                st.hwnd_atomic.store(hwnd as isize, Ordering::Release);
+                st.font = create_ui_font(dpi);
+                st.font_title = create_ui_font_bold_sized(dpi, 12);
+                st.brush_bg = CreateSolidBrush(st.pal.win_bg);
+                st.brush_edit = CreateSolidBrush(st.pal.edit_bg);
+
+                let heading = st
+                    .i18n
+                    .tf("upd.dlg.heading", &[("version", &st.info.tag_name)]);
+                let cur_v = format!("v{}", env!("CARGO_PKG_VERSION"));
+                let meta = if let Some(ref a) = st.info.asset {
+                    let sz = format_bytes_human(a.size);
+                    st.i18n.tf(
+                        "upd.dlg.meta",
+                        &[
+                            ("current", &cur_v),
+                            ("latest", &st.info.tag_name),
+                            ("date", &st.info.published_at),
+                            ("size", &sz),
+                        ],
+                    )
+                } else {
+                    st.i18n.tf(
+                        "upd.dlg.meta_nosize",
+                        &[
+                            ("current", &cur_v),
+                            ("latest", &st.info.tag_name),
+                            ("date", &st.info.published_at),
+                        ],
+                    )
+                };
+                let notes_text = format_changelog_for_edit(&st.info.changelog, &st.i18n);
+                let status_text = if st.info.asset.is_some() {
+                    st.i18n.t("upd.status.ready").to_string()
+                } else {
+                    st.i18n.t("upd.status.no_asset").to_string()
+                };
+                (
+                    st.dark,
+                    st.font,
+                    st.font_title,
+                    heading,
+                    meta,
+                    notes_text,
+                    status_text,
+                    st.info.asset.is_some(),
+                    st.i18n.t("upd.btn.install").to_string(),
+                    st.i18n.t("upd.btn.github").to_string(),
+                    st.i18n.t("upd.btn.later").to_string(),
+                )
+            };
+            apply_window_dark_mode(hwnd, dark);
 
             let hinst = GetModuleHandleW(null());
-            let heading = st
-                .i18n
-                .tf("upd.dlg.heading", &[("version", &st.info.tag_name)]);
-            let cur_v = format!("v{}", env!("CARGO_PKG_VERSION"));
-            let meta = if let Some(ref a) = st.info.asset {
-                let sz = format_bytes_human(a.size);
-                st.i18n.tf(
-                    "upd.dlg.meta",
-                    &[
-                        ("current", &cur_v),
-                        ("latest", &st.info.tag_name),
-                        ("date", &st.info.published_at),
-                        ("size", &sz),
-                    ],
-                )
-            } else {
-                st.i18n.tf(
-                    "upd.dlg.meta_nosize",
-                    &[
-                        ("current", &cur_v),
-                        ("latest", &st.info.tag_name),
-                        ("date", &st.info.published_at),
-                    ],
-                )
-            };
-            let notes_text = format_changelog_for_edit(&st.info.changelog, &st.i18n);
-            let status_text = if st.info.asset.is_some() {
-                st.i18n.t("upd.status.ready")
-            } else {
-                st.i18n.t("upd.status.no_asset")
-            };
-
             let static_cls = wide("STATIC");
             let edit_cls = wide("EDIT");
             let btn_cls = wide("BUTTON");
 
-            st.hwnd_title = CreateWindowExW(
+            let hwnd_title = CreateWindowExW(
                 0,
                 static_cls.as_ptr(),
                 wide(&heading).as_ptr(),
@@ -1259,9 +1286,9 @@ unsafe extern "system" fn update_dlg_proc(
                 hinst,
                 null(),
             );
-            SendMessageW(st.hwnd_title, WM_SETFONT, st.font_title as usize, 1);
+            SendMessageW(hwnd_title, WM_SETFONT, font_title as usize, 1);
 
-            st.hwnd_meta = CreateWindowExW(
+            let hwnd_meta = CreateWindowExW(
                 0,
                 static_cls.as_ptr(),
                 wide(&meta).as_ptr(),
@@ -1275,9 +1302,9 @@ unsafe extern "system" fn update_dlg_proc(
                 hinst,
                 null(),
             );
-            SendMessageW(st.hwnd_meta, WM_SETFONT, st.font as usize, 1);
+            SendMessageW(hwnd_meta, WM_SETFONT, font as usize, 1);
 
-            st.hwnd_edit = CreateWindowExW(
+            let hwnd_edit = CreateWindowExW(
                 0,
                 edit_cls.as_ptr(),
                 wide(&notes_text).as_ptr(),
@@ -1298,15 +1325,15 @@ unsafe extern "system" fn update_dlg_proc(
                 hinst,
                 null(),
             );
-            SendMessageW(st.hwnd_edit, WM_SETFONT, st.font as usize, 1);
+            SendMessageW(hwnd_edit, WM_SETFONT, font as usize, 1);
             let m = scale(8, dpi) as usize;
-            SendMessageW(st.hwnd_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, ((m << 16) | m) as LPARAM);
-            apply_control_theme(st.hwnd_edit, st.dark);
+            SendMessageW(hwnd_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, ((m << 16) | m) as LPARAM);
+            apply_control_theme(hwnd_edit, dark);
 
-            st.hwnd_status = CreateWindowExW(
+            let hwnd_status = CreateWindowExW(
                 0,
                 static_cls.as_ptr(),
-                wide(status_text).as_ptr(),
+                wide(&status_text).as_ptr(),
                 WS_CHILD | WS_VISIBLE,
                 0,
                 0,
@@ -1317,9 +1344,9 @@ unsafe extern "system" fn update_dlg_proc(
                 hinst,
                 null(),
             );
-            SendMessageW(st.hwnd_status, WM_SETFONT, st.font as usize, 1);
+            SendMessageW(hwnd_status, WM_SETFONT, font as usize, 1);
 
-            st.hwnd_prog = CreateWindowExW(
+            let hwnd_prog = CreateWindowExW(
                 0,
                 PROGRESS_CLASSW,
                 null(),
@@ -1333,13 +1360,13 @@ unsafe extern "system" fn update_dlg_proc(
                 hinst,
                 null(),
             );
-            SendMessageW(st.hwnd_prog, PBM_SETRANGE32, 0, 1000);
-            SendMessageW(st.hwnd_prog, PBM_SETPOS, 0, 0);
+            SendMessageW(hwnd_prog, PBM_SETRANGE32, 0, 1000);
+            SendMessageW(hwnd_prog, PBM_SETPOS, 0, 0);
 
-            st.hwnd_install = CreateWindowExW(
+            let hwnd_install = CreateWindowExW(
                 0,
                 btn_cls.as_ptr(),
-                wide(st.i18n.t("upd.btn.install")).as_ptr(),
+                wide(&btn_install).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
                 0,
                 0,
@@ -1350,16 +1377,16 @@ unsafe extern "system" fn update_dlg_proc(
                 hinst,
                 null(),
             );
-            SendMessageW(st.hwnd_install, WM_SETFONT, st.font as usize, 1);
-            apply_control_theme(st.hwnd_install, st.dark);
-            if st.info.asset.is_none() {
-                EnableWindow(st.hwnd_install, 0);
+            SendMessageW(hwnd_install, WM_SETFONT, font as usize, 1);
+            apply_control_theme(hwnd_install, dark);
+            if !has_asset {
+                EnableWindow(hwnd_install, 0);
             }
 
-            st.hwnd_github = CreateWindowExW(
+            let hwnd_github = CreateWindowExW(
                 0,
                 btn_cls.as_ptr(),
-                wide(st.i18n.t("upd.btn.github")).as_ptr(),
+                wide(&btn_github).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
                 0,
                 0,
@@ -1370,13 +1397,13 @@ unsafe extern "system" fn update_dlg_proc(
                 hinst,
                 null(),
             );
-            SendMessageW(st.hwnd_github, WM_SETFONT, st.font as usize, 1);
-            apply_control_theme(st.hwnd_github, st.dark);
+            SendMessageW(hwnd_github, WM_SETFONT, font as usize, 1);
+            apply_control_theme(hwnd_github, dark);
 
-            st.hwnd_later = CreateWindowExW(
+            let hwnd_later = CreateWindowExW(
                 0,
                 btn_cls.as_ptr(),
-                wide(st.i18n.t("upd.btn.later")).as_ptr(),
+                wide(&btn_later).as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
                 0,
                 0,
@@ -1387,145 +1414,193 @@ unsafe extern "system" fn update_dlg_proc(
                 hinst,
                 null(),
             );
-            SendMessageW(st.hwnd_later, WM_SETFONT, st.font as usize, 1);
-            apply_control_theme(st.hwnd_later, st.dark);
+            SendMessageW(hwnd_later, WM_SETFONT, font as usize, 1);
+            apply_control_theme(hwnd_later, dark);
 
-            layout_update_dlg(st);
-            register_modeless_hwnd("update", hwnd);
-            0
-        }
-        WM_SIZE => {
-            if !ptr.is_null() {
-                layout_update_dlg(&*ptr);
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.hwnd_title = hwnd_title;
+                st.hwnd_meta = hwnd_meta;
+                st.hwnd_edit = hwnd_edit;
+                st.hwnd_status = hwnd_status;
+                st.hwnd_prog = hwnd_prog;
+                st.hwnd_install = hwnd_install;
+                st.hwnd_github = hwnd_github;
+                st.hwnd_later = hwnd_later;
+                layout_update_dlg(&st);
             }
-            0
+            register_modeless_hwnd("update", hwnd);
+            return 0;
         }
-        WM_GETMINMAXINFO => {
-            if lparam != 0 {
+
+        let Some(rc) = clone_window_rc::<RefCell<UpdateDlgState>>(hwnd) else {
+            if msg == WM_GETMINMAXINFO && lparam != 0 {
                 let mmi = &mut *(lparam as *mut windows_sys::Win32::UI::WindowsAndMessaging::MINMAXINFO);
                 let dpi = window_dpi(hwnd);
                 mmi.ptMinTrackSize.x = scale(440, dpi);
                 mmi.ptMinTrackSize.y = scale(360, dpi);
+                return 0;
             }
-            0
-        }
-        WM_CTLCOLORDLG => {
-            if !ptr.is_null() {
-                return (*ptr).brush_bg as LRESULT;
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+
+        match msg {
+            WM_SIZE => {
+                if let Ok(st) = rc.try_borrow() {
+                    layout_update_dlg(&st);
+                }
+                0
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CTLCOLORSTATIC => {
-            if !ptr.is_null() {
-                let st = &*ptr;
-                let hdc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
-                let ctrl = lparam as HWND;
-                let fg = if ctrl == st.hwnd_meta || ctrl == st.hwnd_status {
-                    st.pal.key_fg
-                } else {
-                    st.pal.list_fg
-                };
-                SetTextColor(hdc, fg);
-                SetBkColor(hdc, st.pal.win_bg);
-                return st.brush_bg as LRESULT;
+            WM_GETMINMAXINFO => {
+                if lparam != 0 {
+                    let mmi = &mut *(lparam as *mut windows_sys::Win32::UI::WindowsAndMessaging::MINMAXINFO);
+                    let dpi = window_dpi(hwnd);
+                    mmi.ptMinTrackSize.x = scale(440, dpi);
+                    mmi.ptMinTrackSize.y = scale(360, dpi);
+                }
+                0
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CTLCOLOREDIT => {
-            if !ptr.is_null() {
-                let st = &*ptr;
-                let hdc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
-                SetTextColor(hdc, st.pal.edit_fg);
-                SetBkColor(hdc, st.pal.edit_bg);
-                return st.brush_edit as LRESULT;
+            WM_CTLCOLORDLG => {
+                if let Ok(st) = rc.try_borrow() {
+                    return st.brush_bg as LRESULT;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CTLCOLORBTN => {
-            if !ptr.is_null() {
-                return (*ptr).brush_bg as LRESULT;
+            WM_CTLCOLORSTATIC => {
+                if let Ok(st) = rc.try_borrow() {
+                    let hdc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
+                    let ctrl = lparam as HWND;
+                    let fg = if ctrl == st.hwnd_meta || ctrl == st.hwnd_status {
+                        st.pal.key_fg
+                    } else {
+                        st.pal.list_fg
+                    };
+                    SetTextColor(hdc, fg);
+                    SetBkColor(hdc, st.pal.win_bg);
+                    return st.brush_bg as LRESULT;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_COMMAND => {
-            if !ptr.is_null() {
-                let st = &mut *ptr;
+            WM_CTLCOLOREDIT => {
+                if let Ok(st) = rc.try_borrow() {
+                    let hdc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
+                    SetTextColor(hdc, st.pal.edit_fg);
+                    SetBkColor(hdc, st.pal.edit_bg);
+                    return st.brush_edit as LRESULT;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLORBTN => {
+                if let Ok(st) = rc.try_borrow() {
+                    return st.brush_bg as LRESULT;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_COMMAND => {
                 let id = wparam & 0xFFFF;
                 match id {
-                    ID_UPD_BTN_INSTALL if !st.busy => start_self_update_worker(st),
-                    ID_UPD_BTN_GITHUB => open_url_in_browser(hwnd, &st.info.html_url),
+                    ID_UPD_BTN_INSTALL => {
+                        if let Ok(mut st) = rc.try_borrow_mut() {
+                            if !st.busy {
+                                start_self_update_worker(&mut st);
+                            }
+                        }
+                    }
+                    ID_UPD_BTN_GITHUB => {
+                        let url_opt = rc.try_borrow().ok().map(|st| st.info.html_url.clone());
+                        if let Some(url) = url_opt {
+                            open_url_in_browser(hwnd, &url);
+                        }
+                    }
                     ID_UPD_BTN_LATER => {
-                        st.cancel.store(true, Ordering::Release);
+                        if let Ok(st) = rc.try_borrow() {
+                            st.cancel.store(true, Ordering::Release);
+                        }
                         let _ = DestroyWindow(hwnd);
                     }
                     _ => {}
                 }
+                0
             }
-            0
-        }
-        WM_UPD_PROGRESS => {
-            if lparam != 0 {
-                let msg_box = Box::from_raw(lparam as *mut String);
-                if !ptr.is_null() {
-                    let st = &*ptr;
-                    SendMessageW(st.hwnd_prog, PBM_SETPOS, wparam.min(1000), 0);
-                    SetWindowTextW(st.hwnd_status, wide(&msg_box).as_ptr());
-                }
-            }
-            0
-        }
-        WM_UPD_FAILED => {
-            if lparam != 0 {
-                let err_box = Box::from_raw(lparam as *mut String);
-                if !ptr.is_null() {
-                    let st = &mut *ptr;
-                    st.busy = false;
-                    if st.info.asset.is_some() {
-                        EnableWindow(st.hwnd_install, 1);
-                    }
-                    SetWindowTextW(st.hwnd_later, wide(st.i18n.t("upd.btn.later")).as_ptr());
-                    let txt = st.i18n.tf("upd.status.failed", &[("err", err_box.as_str())]);
-                    SetWindowTextW(st.hwnd_status, wide(&txt).as_ptr());
-                }
-            }
-            0
-        }
-        WM_UPD_DONE => {
-            if lparam != 0 {
-                let exe_box = Box::from_raw(lparam as *mut PathBuf);
-                if !ptr.is_null() {
-                    let st = &mut *ptr;
-                    st.busy = false;
-                    SetWindowTextW(st.hwnd_status, wide(st.i18n.t("upd.status.restarting")).as_ptr());
-                    let owner = st.owner;
-                    let _ = DestroyWindow(hwnd);
-                    let raw_exe = Box::into_raw(exe_box);
-                    if PostMessageW(owner, WM_UPDATE_READY_RESTART, 0, raw_exe as LPARAM) == 0 {
-                        drop(Box::from_raw(raw_exe));
+            WM_UPD_PROGRESS => {
+                if lparam != 0 {
+                    let msg_box = Box::from_raw(lparam as *mut String);
+                    let targets = rc.try_borrow().ok().map(|st| (st.hwnd_prog, st.hwnd_status));
+                    if let Some((hwnd_prog, hwnd_status)) = targets {
+                        SendMessageW(hwnd_prog, PBM_SETPOS, wparam.min(1000), 0);
+                        SetWindowTextW(hwnd_status, wide(&msg_box).as_ptr());
                     }
                 }
+                0
             }
-            0
-        }
-        WM_CLOSE => {
-            if !ptr.is_null() {
-                (*ptr).cancel.store(true, Ordering::Release);
+            WM_UPD_FAILED => {
+                if lparam != 0 {
+                    let err_box = Box::from_raw(lparam as *mut String);
+                    let ui = rc.try_borrow_mut().ok().map(|mut st| {
+                        st.busy = false;
+                        (
+                            st.info.asset.is_some(),
+                            st.hwnd_install,
+                            st.hwnd_later,
+                            st.i18n.t("upd.btn.later").to_string(),
+                            st.hwnd_status,
+                            st.i18n.tf("upd.status.failed", &[("err", err_box.as_str())]),
+                        )
+                    });
+                    if let Some((has_asset, hwnd_install, hwnd_later, later_lbl, hwnd_status, fail_txt)) = ui {
+                        if has_asset {
+                            EnableWindow(hwnd_install, 1);
+                        }
+                        SetWindowTextW(hwnd_later, wide(&later_lbl).as_ptr());
+                        SetWindowTextW(hwnd_status, wide(&fail_txt).as_ptr());
+                    }
+                }
+                0
             }
-            let _ = DestroyWindow(hwnd);
-            0
-        }
-        WM_NCDESTROY => {
-            unregister_modeless_hwnd(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            if !ptr.is_null() {
-                (*ptr).hwnd_atomic.store(0, Ordering::Release);
-                (*ptr).cancel.store(true, Ordering::Release);
-                drop(Box::from_raw(ptr));
+            WM_UPD_DONE => {
+                if lparam != 0 {
+                    let exe_box = Box::from_raw(lparam as *mut PathBuf);
+                    let done_info = rc.try_borrow_mut().ok().map(|mut st| {
+                        st.busy = false;
+                        (
+                            st.hwnd_status,
+                            st.i18n.t("upd.status.restarting").to_string(),
+                            st.owner,
+                        )
+                    });
+                    if let Some((hwnd_status, restarting_txt, owner)) = done_info {
+                        SetWindowTextW(hwnd_status, wide(&restarting_txt).as_ptr());
+                        let _ = DestroyWindow(hwnd);
+                        let raw_exe = Box::into_raw(exe_box);
+                        if PostMessageW(owner, WM_UPDATE_READY_RESTART, 0, raw_exe as LPARAM) == 0 {
+                            drop(Box::from_raw(raw_exe));
+                        }
+                    }
+                }
+                0
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            WM_CLOSE => {
+                if let Ok(st) = rc.try_borrow() {
+                    st.cancel.store(true, Ordering::Release);
+                }
+                let _ = DestroyWindow(hwnd);
+                0
+            }
+            WM_NCDESTROY => {
+                unregister_modeless_hwnd(hwnd);
+                drop(rc);
+                if let Some(taken) = take_window_rc::<RefCell<UpdateDlgState>>(hwnd) {
+                    if let Ok(st) = taken.try_borrow() {
+                        st.hwnd_atomic.store(0, Ordering::Release);
+                        st.cancel.store(true, Ordering::Release);
+                    }
+                    drop(taken);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    }))
+    .unwrap_or(0)
 }
 
 pub fn show_update_dialog(
@@ -1567,7 +1642,7 @@ pub fn show_update_dialog(
     let w = scale(560, dpi);
     let h = scale(480, dpi);
     let title = i18n.tf("upd.dlg.title", &[("version", &info.tag_name)]);
-    let mut init_state = Some(Box::new(UpdateDlgState {
+    let mut init_state = Some(Rc::new(RefCell::new(UpdateDlgState {
         owner: parent,
         hwnd: null_mut(),
         hwnd_atomic: Arc::new(AtomicIsize::new(0)),
@@ -1589,7 +1664,7 @@ pub fn show_update_dialog(
         hwnd_later: null_mut(),
         busy: false,
         cancel: Arc::new(AtomicBool::new(false)),
-    }));
+    })));
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -1604,7 +1679,7 @@ pub fn show_update_dialog(
             parent,
             null_mut(),
             hinst,
-            (&mut init_state as *mut Option<Box<UpdateDlgState>>) as *const c_void,
+            (&mut init_state as *mut Option<Rc<RefCell<UpdateDlgState>>>) as *const c_void,
         )
     };
     if hwnd.is_null() {

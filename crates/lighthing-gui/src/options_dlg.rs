@@ -1,7 +1,8 @@
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::rc::Rc;
 use std::sync::Once;
 
 use lighthing_core::{FutureMtimeMode, StorageMode};
@@ -29,22 +30,23 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW,
+    DefSubclassProc, RemoveWindowSubclass, SHBrowseForFolderW, SHGetPathFromIDListW,
+    SetWindowSubclass, BROWSEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetWindowLongPtrW, IsWindow, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CREATESTRUCTW, DLGC_WANTALLKEYS, EN_CHANGE, EN_SETFOCUS,
-    ES_AUTOHSCROLL, ES_CENTER, ES_NUMBER, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, IDC_ARROW,
-    IDYES, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT,
-    LBS_NOTIFY, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, SW_HIDE, SW_SHOW,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETDLGCODE,
-    WM_HSCROLL, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, LoadCursorW,
+    MessageBoxW, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CREATESTRUCTW, DLGC_WANTALLKEYS, EN_CHANGE, EN_SETFOCUS, ES_AUTOHSCROLL,
+    ES_CENTER, ES_NUMBER, ES_READONLY, GWLP_USERDATA, IDC_ARROW, IDYES, LB_ADDSTRING, LB_GETCURSEL,
+    LB_SETCURSEL, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_ICONQUESTION, MB_OK, MB_YESNO, SW_HIDE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETDLGCODE, WM_HSCROLL, WM_KEYDOWN, WM_NCDESTROY,
+    WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SYSCHAR, WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::config::{
@@ -55,8 +57,9 @@ use crate::config::{
     ShortcutConfig, SidePos, StatusBarStyle, ThemeMode,
 };
 use crate::dialogs::{
-    center_on_parent, edit_text, find_existing_dialog, register_hotkey_capture_edit,
-    register_modeless_hwnd, unregister_hotkey_capture_edit, unregister_modeless_hwnd,
+    center_on_parent, clone_window_rc, edit_text, find_existing_dialog,
+    register_hotkey_capture_edit, register_modeless_hwnd, take_window_rc,
+    unregister_hotkey_capture_edit, unregister_modeless_hwnd,
 };
 use crate::i18n::I18n;
 use crate::theme::{
@@ -137,8 +140,8 @@ pub enum OptionsTab {
 }
 
 const CLS_OPTIONS: &str = "LighthingOptionsDlg";
+const SUBCLASS_OPT_HK_EDIT: usize = 201;
 static REG_OPTIONS_CLS: Once = Once::new();
-static ORIG_OPT_HK_PROC: AtomicIsize = AtomicIsize::new(0);
 
 #[inline]
 fn tr<'a>(is_zh: bool, en: &'a str, zh: &'a str) -> &'a str {
@@ -375,12 +378,56 @@ const COMMANDS: &[CmdDesc] = &[
     CmdDesc { label: "Tools | Options...", get: |s| &s.open_options, set: |s, v| s.open_options = v },
 ];
 
+#[derive(Clone, Copy)]
+struct OptionsChrome {
+    pal: ThemePalette,
+    brush_bg: HBRUSH,
+    brush_edit: HBRUSH,
+    hwnd_fc_swatch: HWND,
+    brush_swatch: HBRUSH,
+}
+
+impl OptionsChrome {
+    fn empty() -> Self {
+        Self {
+            pal: ThemePalette::for_mode(false, HighlightStyle::BoldSubtle),
+            brush_bg: null_mut(),
+            brush_edit: null_mut(),
+            hwnd_fc_swatch: null_mut(),
+            brush_swatch: null_mut(),
+        }
+    }
+}
+
+struct OptionsWindow {
+    state: RefCell<OptionsState>,
+    chrome: Rc<Cell<OptionsChrome>>,
+    syncing_ui: Rc<Cell<bool>>,
+}
+
+struct SyncingUiGuard(Rc<Cell<bool>>, bool);
+
+impl SyncingUiGuard {
+    fn enter(cell: &Rc<Cell<bool>>) -> Self {
+        let prev = cell.replace(true);
+        Self(Rc::clone(cell), prev)
+    }
+}
+
+impl Drop for SyncingUiGuard {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
 struct OptionsState {
     owner: HWND,
     hwnd: HWND,
     dark: bool,
     is_zh: bool,
     pal: ThemePalette,
+    chrome: Rc<Cell<OptionsChrome>>,
+    syncing_ui: Rc<Cell<bool>>,
     font: HFONT,
     font_bold: HFONT,
     brush_bg: HBRUSH,
@@ -406,7 +453,6 @@ struct OptionsState {
     custom_colors: [u32; 16],
     brush_swatch: HBRUSH,
     dirty: bool,
-    syncing_ui: bool,
     closed_via_ok: bool,
 
     tab_titles: [String; NUM_PAGES],
@@ -574,8 +620,21 @@ struct OptionsState {
     hwnd_adv_idle_compact: HWND,
 }
 
+impl OptionsState {
+    fn sync_chrome(&self) {
+        self.chrome.set(OptionsChrome {
+            pal: self.pal,
+            brush_bg: self.brush_bg,
+            brush_edit: self.brush_edit,
+            hwnd_fc_swatch: self.hwnd_fc_swatch,
+            brush_swatch: self.brush_swatch,
+        });
+    }
+}
+
 impl Drop for OptionsState {
     fn drop(&mut self) {
+        self.chrome.set(OptionsChrome::empty());
         unsafe {
             for f in [self.font, self.font_bold] {
                 if !f.is_null() {
@@ -680,10 +739,12 @@ unsafe fn sync_color_swatch(st: &mut OptionsState) {
     let idx = st.selected_color_item.min(7);
     let custom = color_slot_get(&st.cfg, idx);
     let shown = custom.unwrap_or_else(|| color_slot_default(&base_pal, idx));
-    if !st.brush_swatch.is_null() {
-        DeleteObject(st.brush_swatch as _);
-    }
+    let old = st.brush_swatch;
     st.brush_swatch = CreateSolidBrush(shown);
+    st.sync_chrome();
+    if !old.is_null() {
+        DeleteObject(old as _);
+    }
     if !st.hwnd_fc_swatch.is_null() {
         windows_sys::Win32::Graphics::Gdi::InvalidateRect(st.hwnd_fc_swatch, null(), 1);
     }
@@ -695,6 +756,7 @@ unsafe fn sync_color_swatch(st: &mut OptionsState) {
             (false, true) => format!("{hex}（主题默认）"),
             (false, false) => format!("{hex} (Theme Default)"),
         };
+        let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
         SetWindowTextW(st.hwnd_fc_hex, wide(&txt).as_ptr());
     }
 }
@@ -751,8 +813,7 @@ unsafe fn refresh_ntfs_list_ui(st: &mut OptionsState) {
     if st.hwnd_ntfs_list.is_null() {
         return;
     }
-    let prev = st.syncing_ui;
-    st.syncing_ui = true;
+    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
     let spec = st.cfg.watched_drives.trim();
     let is_auto = spec.is_empty() || spec.eq_ignore_ascii_case("auto");
     let explicit: Vec<char> = spec
@@ -824,7 +885,6 @@ unsafe fn refresh_ntfs_list_ui(st: &mut OptionsState) {
             0,
         );
     }
-    st.syncing_ui = prev;
 }
 
 unsafe fn apply_ntfs_selection_to_cfg(st: &mut OptionsState) {
@@ -847,12 +907,12 @@ unsafe fn apply_ntfs_selection_to_cfg(st: &mut OptionsState) {
             letters.join(",")
         };
     }
-    let prev = st.syncing_ui;
-    st.syncing_ui = true;
-    if !st.hwnd_idx_drives.is_null() {
-        SetWindowTextW(st.hwnd_idx_drives, wide(&st.cfg.watched_drives).as_ptr());
+    {
+        let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+        if !st.hwnd_idx_drives.is_null() {
+            SetWindowTextW(st.hwnd_idx_drives, wide(&st.cfg.watched_drives).as_ptr());
+        }
     }
-    st.syncing_ui = prev;
     refresh_ntfs_list_ui(st);
     mark_dirty(st);
 }
@@ -919,7 +979,7 @@ unsafe fn open_color_picker(hwnd: HWND, initial: u32, custom: &mut [u32; 16]) ->
 }
 
 unsafe fn sync_keyboard_controls(st: &mut OptionsState) {
-    st.syncing_ui = true;
+    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
     SetWindowTextW(st.hwnd_hk_toggle, wide(&fmt_hotkey_display(&st.cfg.global_hotkey)).as_ptr());
     SetWindowTextW(st.hwnd_hk_show, wide(&fmt_hotkey_display(&st.cfg.global_hotkey_show)).as_ptr());
     SetWindowTextW(st.hwnd_hk_new, wide(&fmt_hotkey_display(&st.cfg.global_hotkey_new)).as_ptr());
@@ -938,14 +998,14 @@ unsafe fn sync_keyboard_controls(st: &mut OptionsState) {
         .map(|d| fmt_hotkey_display((d.get)(&st.cfg.shortcuts)))
         .unwrap_or_default();
     SetWindowTextW(st.hwnd_kb_cmd_edit, wide(&cmd_text).as_ptr());
-    st.syncing_ui = false;
 }
 
 unsafe fn populate_command_list(st: &mut OptionsState) {
+    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
     let filter = edit_text(st.hwnd_kb_filter).trim().to_ascii_lowercase();
     SendMessageW(st.hwnd_kb_list, LVM_DELETEALLITEMS, 0, 0);
 
-    let mut first_row: Option<i32> = None;
+    let mut first_row: Option<(i32, usize)> = None;
     let mut matched_sel_row: Option<i32> = None;
     let mut row = 0i32;
 
@@ -974,7 +1034,7 @@ unsafe fn populate_command_list(st: &mut OptionsState) {
             SendMessageW(st.hwnd_kb_list, LVM_SETITEMTEXTW, inserted as usize, &sub as *const _ as LPARAM);
 
             if first_row.is_none() {
-                first_row = Some(inserted);
+                first_row = Some((inserted, cmd_idx));
             }
             if st.selected_cmd_idx == Some(cmd_idx) {
                 matched_sel_row = Some(inserted);
@@ -983,7 +1043,12 @@ unsafe fn populate_command_list(st: &mut OptionsState) {
         row += 1;
     }
 
-    if let Some(target_row) = matched_sel_row.or(first_row) {
+    if let Some(target_row) = matched_sel_row.or_else(|| {
+        first_row.map(|(r, cidx)| {
+            st.selected_cmd_idx = Some(cidx);
+            r
+        })
+    }) {
         let mut st_lvi: LVITEMW = std::mem::zeroed();
         st_lvi.mask = LVIF_STATE;
         st_lvi.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -1119,16 +1184,13 @@ fn ctx_item_vis_get(cfg: &AppConfig, idx: usize) -> CtxItemVis {
 }
 
 unsafe fn sync_ctx_item_vis_combo(st: &mut OptionsState) {
-    let prev = st.syncing_ui;
-    st.syncing_ui = true;
+    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
     let vis = ctx_item_vis_get(&st.cfg, st.selected_ctx_item);
     SendMessageW(st.hwnd_ctx_item_vis, CB_SETCURSEL, vis_to_idx(vis), 0);
-    st.syncing_ui = prev;
 }
 
 unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
-    let prev_syncing = st.syncing_ui;
-    st.syncing_ui = true;
+    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
     let set_chk = |h: HWND, b: bool| {
         if !h.is_null() {
             SendMessageW(h, BM_SETCHECK, if b { BST_CHECKED } else { BST_UNCHECKED }, 0);
@@ -1285,10 +1347,8 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             sync_ctx_item_vis_combo(st);
         }
         8 => {
-            st.syncing_ui = prev_syncing;
             sync_keyboard_controls(st);
             populate_command_list(st);
-            return;
         }
         9 => {
             set_chk(st.hwnd_hist_enable_run, st.cfg.enable_run_history);
@@ -1303,9 +1363,7 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             SetWindowTextW(st.hwnd_idx_db_loc, wide(&st.cfg.database_location).as_ptr());
         }
         11 => {
-            st.syncing_ui = prev_syncing;
             refresh_ntfs_list_ui(st);
-            return;
         }
         12 => {
             sync_excl_folders_listbox(st.hwnd_fld_list, &st.cfg.custom_folders);
@@ -1341,8 +1399,6 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
         }
         _ => {}
     }
-
-    st.syncing_ui = prev_syncing;
 }
 
 unsafe fn sync_all_controls_from_cfg(st: &mut OptionsState) {
@@ -1608,28 +1664,38 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
     }
 }
 
-unsafe fn show_tab(st: &mut OptionsState, tab: usize) {
+unsafe fn show_tab(win: &Rc<OptionsWindow>, tab: usize) {
     let tab = tab.min(NUM_PAGES - 1);
-    st.active_tab = tab;
-    SendMessageW(st.hwnd_cat, LB_SETCURSEL, tab, 0);
-    SetWindowTextW(st.hwnd_page_title, wide(st.tab_titles[tab].trim()).as_ptr());
+    let hwnd = {
+        let Ok(mut st) = win.state.try_borrow_mut() else {
+            return;
+        };
+        st.active_tab = tab;
+        {
+            let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+            SendMessageW(st.hwnd_cat, LB_SETCURSEL, tab, 0);
+            SetWindowTextW(st.hwnd_page_title, wide(st.tab_titles[tab].trim()).as_ptr());
+        }
 
-    SendMessageW(st.hwnd, WM_SETREDRAW, 0, 0);
-    ensure_page_created(st, tab);
-    if let Some(prev) = st.prev_shown_tab {
-        if prev != tab {
-            for &h in &st.page_ctrls[prev] {
-                ShowWindow(h, SW_HIDE);
+        SendMessageW(st.hwnd, WM_SETREDRAW, 0, 0);
+        ensure_page_created(&mut st, tab);
+        if let Some(prev) = st.prev_shown_tab {
+            if prev != tab {
+                for &h in &st.page_ctrls[prev] {
+                    ShowWindow(h, SW_HIDE);
+                }
             }
         }
-    }
-    for &h in &st.page_ctrls[tab] {
-        ShowWindow(h, SW_SHOW);
-    }
-    st.prev_shown_tab = Some(tab);
-    SendMessageW(st.hwnd, WM_SETREDRAW, 1, 0);
+        for &h in &st.page_ctrls[tab] {
+            ShowWindow(h, SW_SHOW);
+        }
+        st.prev_shown_tab = Some(tab);
+        st.sync_chrome();
+        st.hwnd
+    };
+    SendMessageW(hwnd, WM_SETREDRAW, 1, 0);
     RedrawWindow(
-        st.hwnd,
+        hwnd,
         null(),
         null_mut(),
         RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
@@ -1637,7 +1703,7 @@ unsafe fn show_tab(st: &mut OptionsState, tab: usize) {
 }
 
 unsafe fn mark_dirty(st: &mut OptionsState) {
-    if !st.syncing_ui && !st.dirty {
+    if !st.syncing_ui.get() && !st.dirty {
         st.dirty = true;
         if !st.hwnd_apply.is_null() {
             EnableWindow(st.hwnd_apply, 1);
@@ -1650,91 +1716,103 @@ unsafe extern "system" fn opt_hk_edit_proc(
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    uid_subclass: usize,
+    dw_ref_data: usize,
 ) -> LRESULT {
-    match msg {
-        WM_GETDLGCODE => return DLGC_WANTALLKEYS as LRESULT,
-        WM_CHAR | WM_SYSCHAR => return 0,
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let vk = wparam as u16;
-            if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
-                return 0;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match msg {
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(opt_hk_edit_proc), uid_subclass);
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
             }
-            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-            let alt = GetKeyState(VK_MENU as i32) < 0;
-            let shift = GetKeyState(VK_SHIFT as i32) < 0;
-            let win = GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0;
-            let dlg_hwnd = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
-            if !dlg_hwnd.is_null() {
-                let st_ptr = GetWindowLongPtrW(dlg_hwnd, GWLP_USERDATA) as *mut OptionsState;
-                if !st_ptr.is_null() {
-                    let st = &mut *st_ptr;
-                    if vk == VK_ESCAPE && !ctrl && !alt && !shift && !win {
-                        if st.kb_append_next {
-                            st.kb_append_next = false;
-                            sync_keyboard_controls(st);
+            WM_GETDLGCODE => return DLGC_WANTALLKEYS as LRESULT,
+            WM_CHAR | WM_SYSCHAR => return 0,
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wparam as u16;
+                if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+                    return 0;
+                }
+                let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                let alt = GetKeyState(VK_MENU as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                let win_key = GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0;
+                let dlg_hwnd = dw_ref_data as HWND;
+                if let Some(win) = clone_window_rc::<OptionsWindow>(dlg_hwnd) {
+                    let close_dlg = {
+                        let Ok(mut st) = win.state.try_borrow_mut() else {
+                            return 0;
+                        };
+                        if vk == VK_ESCAPE && !ctrl && !alt && !shift && !win_key {
+                            if st.kb_append_next {
+                                st.kb_append_next = false;
+                                sync_keyboard_controls(&mut st);
+                                false
+                            } else {
+                                true
+                            }
                         } else {
-                            PostMessageW(dlg_hwnd, WM_CLOSE, 0, 0);
-                        }
-                        return 0;
-                    }
-                    let cid = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(hwnd) as usize;
-                    if cid == ID_KB_CMD_EDIT {
-                        if let Some(cmd_idx) = st.selected_cmd_idx {
-                            if let Some(desc) = COMMANDS.get(cmd_idx) {
+                            let cid =
+                                windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(hwnd)
+                                    as usize;
+                            if cid == ID_KB_CMD_EDIT {
+                                if let Some(cmd_idx) = st.selected_cmd_idx {
+                                    if let Some(desc) = COMMANDS.get(cmd_idx) {
+                                        let ch = KeyChord {
+                                            ctrl,
+                                            alt,
+                                            shift,
+                                            win: false,
+                                            vk,
+                                        };
+                                        let fmt = ch.format();
+                                        let new_val = if st.kb_append_next {
+                                            st.kb_append_next = false;
+                                            append_chord_spec((desc.get)(&st.cfg.shortcuts), &fmt)
+                                        } else {
+                                            fmt
+                                        };
+                                        (desc.set)(&mut st.cfg.shortcuts, new_val);
+                                        mark_dirty(&mut st);
+                                        sync_keyboard_controls(&mut st);
+                                        populate_command_list(&mut st);
+                                    }
+                                }
+                            } else {
+                                let slot = match cid {
+                                    ID_KB_SHOW_EDIT => 1,
+                                    ID_KB_NEW_EDIT => 2,
+                                    _ => 0,
+                                };
+                                st.active_global_slot = slot;
+                                // Preserve Win modifier if user toggled the Win checkbox ahead of pressing the key
+                                let keep_win = win_key
+                                    || SendMessageW(st.hwnd_mod_win, BM_GETCHECK, 0, 0)
+                                        == BST_CHECKED as isize;
                                 let ch = KeyChord {
                                     ctrl,
                                     alt,
                                     shift,
-                                    win: false,
+                                    win: keep_win,
                                     vk,
                                 };
-                                let fmt = ch.format();
-                                let new_val = if st.kb_append_next {
-                                    st.kb_append_next = false;
-                                    append_chord_spec((desc.get)(&st.cfg.shortcuts), &fmt)
-                                } else {
-                                    fmt
-                                };
-                                (desc.set)(&mut st.cfg.shortcuts, new_val);
-                                mark_dirty(st);
-                                sync_keyboard_controls(st);
-                                populate_command_list(st);
+                                global_slot_set(&mut st.cfg, slot, ch.format());
+                                mark_dirty(&mut st);
+                                sync_keyboard_controls(&mut st);
                             }
+                            false
                         }
-                    } else {
-                        let slot = match cid {
-                            ID_KB_SHOW_EDIT => 1,
-                            ID_KB_NEW_EDIT => 2,
-                            _ => 0,
-                        };
-                        st.active_global_slot = slot;
-                        // Preserve Win modifier if user toggled the Win checkbox ahead of pressing the key
-                        let keep_win = win
-                            || SendMessageW(st.hwnd_mod_win, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                        let ch = KeyChord {
-                            ctrl,
-                            alt,
-                            shift,
-                            win: keep_win,
-                            vk,
-                        };
-                        global_slot_set(&mut st.cfg, slot, ch.format());
-                        mark_dirty(st);
-                        sync_keyboard_controls(st);
+                    };
+                    if close_dlg {
+                        PostMessageW(dlg_hwnd, WM_CLOSE, 0, 0);
                     }
                 }
+                return 0;
             }
-            return 0;
+            _ => {}
         }
-        _ => {}
-    }
-    let orig = ORIG_OPT_HK_PROC.load(Ordering::Acquire);
-    if orig != 0 {
-        let f = std::mem::transmute::<isize, WNDPROC>(orig);
-        CallWindowProcW(f, hwnd, msg, wparam, lparam)
-    } else {
-        DefWindowProcW(hwnd, msg, wparam, lparam)
-    }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or(0)
 }
 
 unsafe fn submit_options(st: &mut OptionsState, close_after: bool) {
@@ -2553,12 +2631,13 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             let hk_edit_w = (pw - hk_lbl_w - clr_w - scale(14, dpi)).max(scale(150, dpi));
             let hk_clr_x = hk_edit_x + hk_edit_w + scale(6, dpi);
             let attach_hk_subclass = |h_ed: HWND| {
-                SetWindowLongPtrW(h_ed, GWLP_USERDATA, hwnd as isize);
                 register_hotkey_capture_edit(h_ed);
-                let orig = SetWindowLongPtrW(h_ed, GWLP_WNDPROC, opt_hk_edit_proc as *const () as isize);
-                if orig != 0 {
-                    let _ = ORIG_OPT_HK_PROC.compare_exchange(0, orig, Ordering::Release, Ordering::Relaxed);
-                }
+                let _ = SetWindowSubclass(
+                    h_ed,
+                    Some(opt_hk_edit_proc),
+                    SUBCLASS_OPT_HK_EDIT,
+                    hwnd as usize,
+                );
             };
 
             make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "Toggle window Hotkey:", "呼出/隐藏全局热键："), &mut ctrls);
@@ -3070,686 +3149,881 @@ unsafe extern "system" fn options_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CREATE {
-        let cs = &*(lparam as *const CREATESTRUCTW);
-        let slot = cs.lpCreateParams as *mut Option<Box<OptionsState>>;
-        let Some(boxed) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
-            return -1;
-        };
-        let st_ptr = Box::into_raw(boxed);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
-        let st = &mut *st_ptr;
-        st.hwnd = hwnd;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if msg == WM_CREATE {
+            let cs = &*(lparam as *const CREATESTRUCTW);
+            let slot = cs.lpCreateParams as *mut Option<Rc<OptionsWindow>>;
+            let Some(win) = (!slot.is_null()).then(|| (*slot).take()).flatten() else {
+                return -1;
+            };
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(Rc::clone(&win)) as isize);
 
-        let dpi = crate::theme::window_dpi(hwnd);
-        let hinst = GetModuleHandleW(null());
-        apply_window_dark_mode(hwnd, st.dark);
-        st.font = create_ui_font(dpi);
-        st.font_bold = create_ui_font_bold(dpi);
+            let dpi = crate::theme::window_dpi(hwnd);
+            let hinst = GetModuleHandleW(null());
+            let mut rc: RECT_ALIAS = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let cw = rc.right - rc.left;
+            let ch = rc.bottom - rc.top;
+            let pad = scale(12, dpi);
+            let nav_w = scale(164, dpi);
+            let footer_h = scale(42, dpi);
+            let body_h = (ch - pad * 2 - footer_h).max(scale(260, dpi));
 
-        let mut rc: RECT_ALIAS = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        let cw = rc.right - rc.left;
-        let ch = rc.bottom - rc.top;
-        let pad = scale(12, dpi);
-        let nav_w = scale(164, dpi);
-        let footer_h = scale(42, dpi);
-        let body_h = (ch - pad * 2 - footer_h).max(scale(260, dpi));
-        let is_zh = st.is_zh;
+            let (dark, font, font_bold, is_zh, tab_titles, init_tab) = {
+                let mut st = win.state.borrow_mut();
+                st.hwnd = hwnd;
+                st.font = create_ui_font(dpi);
+                st.font_bold = create_ui_font_bold(dpi);
+                st.sync_chrome();
+                (
+                    st.dark,
+                    st.font,
+                    st.font_bold,
+                    st.is_zh,
+                    st.tab_titles.clone(),
+                    st.active_tab,
+                )
+            };
+            apply_window_dark_mode(hwnd, dark);
 
-        st.hwnd_cat = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
-            wide("LISTBOX").as_ptr(),
-            wide("").as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | (LBS_NOTIFY as u32) | (LBS_NOINTEGRALHEIGHT as u32),
-            pad,
-            pad,
-            nav_w,
-            body_h,
-            hwnd,
-            ID_CAT_LIST as _,
-            hinst,
-            null(),
-        );
-        SendMessageW(st.hwnd_cat, WM_SETFONT, st.font as WPARAM, 1);
-        apply_control_theme(st.hwnd_cat, st.dark);
-        for title in &st.tab_titles {
-            SendMessageW(st.hwnd_cat, LB_ADDSTRING, 0, wide(title).as_ptr() as LPARAM);
-        }
-
-        let px = pad * 2 + nav_w;
-        let pw = (cw - px - pad).max(scale(320, dpi));
-        let top_y = pad + scale(30, dpi);
-        st.layout_dpi = dpi;
-        st.layout_px = px;
-        st.layout_pw = pw;
-        st.layout_top_y = top_y;
-        st.layout_body_h = body_h;
-        st.layout_pad = pad;
-
-        st.hwnd_page_title = CreateWindowExW(
-            0,
-            wide("STATIC").as_ptr(),
-            wide(st.tab_titles[st.active_tab].trim()).as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            px,
-            pad,
-            pw,
-            scale(22, dpi),
-            hwnd,
-            null_mut(),
-            hinst,
-            null(),
-        );
-        SendMessageW(st.hwnd_page_title, WM_SETFONT, st.font_bold as WPARAM, 1);
-
-        let make_footer_btn = |id: usize, x: i32, y: i32, w: i32, h: i32, title: &str, is_def: bool| -> HWND {
-            let style = WS_CHILD
-                | WS_VISIBLE
-                | WS_TABSTOP
-                | if is_def { BS_DEFPUSHBUTTON as u32 } else { BS_PUSHBUTTON as u32 };
-            let h_ctrl = CreateWindowExW(
-                0,
-                wide("BUTTON").as_ptr(),
-                wide(title).as_ptr(),
-                style,
-                x,
-                y,
-                w,
-                h,
+            let hwnd_cat = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                wide("LISTBOX").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | (LBS_NOTIFY as u32) | (LBS_NOINTEGRALHEIGHT as u32),
+                pad,
+                pad,
+                nav_w,
+                body_h,
                 hwnd,
-                id as _,
+                ID_CAT_LIST as _,
                 hinst,
                 null(),
             );
-            SendMessageW(h_ctrl, WM_SETFONT, st.font as WPARAM, 0);
-            apply_control_theme(h_ctrl, st.dark);
-            h_ctrl
+            SendMessageW(hwnd_cat, WM_SETFONT, font as WPARAM, 1);
+            apply_control_theme(hwnd_cat, dark);
+            for title in &tab_titles {
+                SendMessageW(hwnd_cat, LB_ADDSTRING, 0, wide(title).as_ptr() as LPARAM);
+            }
+
+            let px = pad * 2 + nav_w;
+            let pw = (cw - px - pad).max(scale(320, dpi));
+            let top_y = pad + scale(30, dpi);
+
+            let hwnd_page_title = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide(tab_titles[init_tab].trim()).as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                px,
+                pad,
+                pw,
+                scale(22, dpi),
+                hwnd,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            SendMessageW(hwnd_page_title, WM_SETFONT, font_bold as WPARAM, 1);
+
+            let make_footer_btn = |id: usize, x: i32, y: i32, w: i32, h: i32, title: &str, is_def: bool| -> HWND {
+                let style = WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | if is_def { BS_DEFPUSHBUTTON as u32 } else { BS_PUSHBUTTON as u32 };
+                let h_ctrl = CreateWindowExW(
+                    0,
+                    wide("BUTTON").as_ptr(),
+                    wide(title).as_ptr(),
+                    style,
+                    x,
+                    y,
+                    w,
+                    h,
+                    hwnd,
+                    id as _,
+                    hinst,
+                    null(),
+                );
+                SendMessageW(h_ctrl, WM_SETFONT, font as WPARAM, 0);
+                apply_control_theme(h_ctrl, dark);
+                h_ctrl
+            };
+
+            let by = ch - pad - scale(28, dpi);
+            let bw = scale(80, dpi);
+            let bh = scale(28, dpi);
+            let ibw = scale(84, dpi);
+            make_footer_btn(ID_BTN_IMPORT, pad, by, ibw, bh, tr(is_zh, "Import...", "导入..."), false);
+            make_footer_btn(ID_BTN_EXPORT, pad + ibw + scale(6, dpi), by, ibw, bh, tr(is_zh, "Export...", "导出..."), false);
+            make_footer_btn(ID_BTN_DEFAULTS, pad + (ibw + scale(6, dpi)) * 2, by, scale(96, dpi), bh, tr(is_zh, "Defaults", "恢复默认"), false);
+            let hwnd_apply = make_footer_btn(ID_BTN_APPLY, cw - pad - bw, by, bw, bh, tr(is_zh, "Apply", "应用"), false);
+            EnableWindow(hwnd_apply, 0);
+            make_footer_btn(ID_BTN_CANCEL, cw - pad - bw * 2 - scale(8, dpi), by, bw, bh, tr(is_zh, "Cancel", "取消"), false);
+            make_footer_btn(ID_BTN_OK, cw - pad - bw * 3 - scale(16, dpi), by, bw, bh, tr(is_zh, "OK", "确定"), true);
+
+            if let Ok(mut st) = win.state.try_borrow_mut() {
+                st.hwnd_cat = hwnd_cat;
+                st.hwnd_page_title = hwnd_page_title;
+                st.hwnd_apply = hwnd_apply;
+                st.layout_dpi = dpi;
+                st.layout_px = px;
+                st.layout_pw = pw;
+                st.layout_top_y = top_y;
+                st.layout_body_h = body_h;
+                st.layout_pad = pad;
+            }
+
+            show_tab(&win, init_tab);
+            let focus_hwnd = win.state.try_borrow().ok().map(|st| {
+                if init_tab == OptionsTab::Keyboard as usize {
+                    st.hwnd_hk_toggle
+                } else {
+                    st.hwnd_cat
+                }
+            });
+            if let Some(hf) = focus_hwnd {
+                if !hf.is_null() {
+                    SetFocus(hf);
+                }
+            }
+            return 0;
+        }
+
+        let Some(win) = clone_window_rc::<OptionsWindow>(hwnd) else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
 
-        // --- Bottom Bar ---
-        let by = ch - pad - scale(28, dpi);
-        let bw = scale(80, dpi);
-        let bh = scale(28, dpi);
-        let ibw = scale(84, dpi);
-        make_footer_btn(ID_BTN_IMPORT, pad, by, ibw, bh, tr(is_zh, "Import...", "导入..."), false);
-        make_footer_btn(ID_BTN_EXPORT, pad + ibw + scale(6, dpi), by, ibw, bh, tr(is_zh, "Export...", "导出..."), false);
-        make_footer_btn(ID_BTN_DEFAULTS, pad + (ibw + scale(6, dpi)) * 2, by, scale(96, dpi), bh, tr(is_zh, "Defaults", "恢复默认"), false);
-        st.hwnd_apply = make_footer_btn(ID_BTN_APPLY, cw - pad - bw, by, bw, bh, tr(is_zh, "Apply", "应用"), false);
-        EnableWindow(st.hwnd_apply, 0);
-        make_footer_btn(ID_BTN_CANCEL, cw - pad - bw * 2 - scale(8, dpi), by, bw, bh, tr(is_zh, "Cancel", "取消"), false);
-        make_footer_btn(ID_BTN_OK, cw - pad - bw * 3 - scale(16, dpi), by, bw, bh, tr(is_zh, "OK", "确定"), true);
-
-        let init_tab = st.active_tab;
-        show_tab(st, init_tab);
-        if init_tab == OptionsTab::Keyboard as usize {
-            SetFocus(st.hwnd_hk_toggle);
-        } else {
-            SetFocus(st.hwnd_cat);
-        }
-        return 0;
-    }
-
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OptionsState;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let st = &mut *ptr;
-
-    match msg {
-        WM_ERASEBKGND => {
-            let mut rc: RECT_ALIAS = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-            FillRect(wparam as HDC, &rc, st.brush_bg);
-            1
-        }
-        WM_CTLCOLORDLG => st.brush_bg as LRESULT,
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            if msg == WM_CTLCOLORSTATIC && (lparam as HWND) == st.hwnd_fc_swatch && !st.brush_swatch.is_null() {
-                return st.brush_swatch as LRESULT;
+        match msg {
+            WM_ERASEBKGND => {
+                let c = win.chrome.get();
+                if c.brush_bg.is_null() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let mut rc: RECT_ALIAS = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                FillRect(wparam as HDC, &rc, c.brush_bg);
+                1
             }
-            let hdc = wparam as HDC;
-            SetTextColor(hdc, st.pal.edit_fg);
-            SetBkColor(hdc, st.pal.win_bg);
-            st.brush_bg as LRESULT
-        }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            let hdc = wparam as HDC;
-            SetTextColor(hdc, st.pal.edit_fg);
-            SetBkColor(hdc, st.pal.edit_bg);
-            st.brush_edit as LRESULT
-        }
-        WM_HSCROLL => {
-            if !st.syncing_ui && (lparam as HWND) == st.hwnd_osd_slider {
-                let pos = (SendMessageW(st.hwnd_osd_slider, TBM_GETPOS, 0, 0) as i32).clamp(10, 95);
-                st.syncing_ui = true;
-                SetWindowTextW(st.hwnd_osd_opacity_edit, wide(&pos.to_string()).as_ptr());
-                st.syncing_ui = false;
-                mark_dirty(st);
-            }
-            0
-        }
-        WM_NOTIFY => {
-            let hdr = &*(lparam as *const NMHDR);
-            if hdr.idFrom == ID_KB_LIST && hdr.code == LVN_ITEMCHANGED {
-                let nmlv = &*(lparam as *const NMLISTVIEW);
-                if (nmlv.uNewState & LVIS_SELECTED) != 0 {
-                    st.kb_append_next = false;
-                    st.selected_cmd_idx = Some(nmlv.lParam as usize);
-                    sync_keyboard_controls(st);
+            WM_CTLCOLORDLG => {
+                let c = win.chrome.get();
+                if c.brush_bg.is_null() {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                } else {
+                    c.brush_bg as LRESULT
                 }
             }
-            0
-        }
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            let code = ((wparam >> 16) & 0xFFFF) as u32;
-            match id {
-                ID_CAT_LIST if code == LBN_SELCHANGE => {
-                    let sel = SendMessageW(st.hwnd_cat, LB_GETCURSEL, 0, 0);
-                    if sel >= 0 {
-                        show_tab(st, sel as usize);
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let c = win.chrome.get();
+                if msg == WM_CTLCOLORSTATIC
+                    && (lparam as HWND) == c.hwnd_fc_swatch
+                    && !c.brush_swatch.is_null()
+                {
+                    return c.brush_swatch as LRESULT;
+                }
+                if c.brush_bg.is_null() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let hdc = wparam as HDC;
+                SetTextColor(hdc, c.pal.edit_fg);
+                SetBkColor(hdc, c.pal.win_bg);
+                c.brush_bg as LRESULT
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let c = win.chrome.get();
+                if c.brush_edit.is_null() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let hdc = wparam as HDC;
+                SetTextColor(hdc, c.pal.edit_fg);
+                SetBkColor(hdc, c.pal.edit_bg);
+                c.brush_edit as LRESULT
+            }
+            WM_HSCROLL => {
+                if win.syncing_ui.get() {
+                    return 0;
+                }
+                if let Ok(mut st) = win.state.try_borrow_mut() {
+                    if (lparam as HWND) == st.hwnd_osd_slider {
+                        let pos = (SendMessageW(st.hwnd_osd_slider, TBM_GETPOS, 0, 0) as i32)
+                            .clamp(10, 95);
+                        {
+                            let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                            SetWindowTextW(st.hwnd_osd_opacity_edit, wide(&pos.to_string()).as_ptr());
+                        }
+                        mark_dirty(&mut st);
                     }
                 }
-                ID_UI_SHORTCUT_OSD => {
-                    sync_osd_opacity_enabled(st);
-                    mark_dirty(st);
+                0
+            }
+            WM_NOTIFY => {
+                if win.syncing_ui.get() {
+                    return 0;
                 }
-                ID_CTX_ITEM_LIST => {
-                    if code == LBN_SELCHANGE {
-                        let sel = SendMessageW(st.hwnd_ctx_item_list, LB_GETCURSEL, 0, 0);
+                let hdr = &*(lparam as *const NMHDR);
+                if hdr.idFrom == ID_KB_LIST && hdr.code == LVN_ITEMCHANGED {
+                    let nmlv = &*(lparam as *const NMLISTVIEW);
+                    if (nmlv.uNewState & LVIS_SELECTED) != 0 {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.kb_append_next = false;
+                            st.selected_cmd_idx = Some(nmlv.lParam as usize);
+                            sync_keyboard_controls(&mut st);
+                        }
+                    }
+                }
+                0
+            }
+            WM_COMMAND => {
+                let id = wparam & 0xFFFF;
+                let code = ((wparam >> 16) & 0xFFFF) as u32;
+                match id {
+                    ID_CAT_LIST if code == LBN_SELCHANGE => {
+                        let sel = win
+                            .state
+                            .try_borrow()
+                            .ok()
+                            .map(|st| SendMessageW(st.hwnd_cat, LB_GETCURSEL, 0, 0))
+                            .unwrap_or(-1);
                         if sel >= 0 {
-                            st.selected_ctx_item = sel as usize;
-                            sync_ctx_item_vis_combo(st);
+                            show_tab(&win, sel as usize);
                         }
                     }
-                }
-                ID_CTX_ITEM_VIS if code == CBN_SELCHANGE => {
-                    if !st.syncing_ui {
-                        let idx = SendMessageW(st.hwnd_ctx_item_vis, CB_GETCURSEL, 0, 0);
-                        if let Some(slot) = ctx_item_vis_mut(&mut st.cfg, st.selected_ctx_item) {
-                            *slot = idx_to_vis(idx);
-                            mark_dirty(st);
+                    ID_UI_SHORTCUT_OSD => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            sync_osd_opacity_enabled(&st);
+                            mark_dirty(&mut st);
                         }
                     }
-                }
-                ID_FC_COLOR_LIST => {
-                    if code == LBN_SELCHANGE {
-                        let sel = SendMessageW(st.hwnd_fc_color_list, LB_GETCURSEL, 0, 0);
-                        if sel >= 0 {
-                            st.selected_color_item = sel as usize;
-                            sync_color_swatch(st);
-                        }
-                    }
-                }
-                ID_FC_CHOOSE => {
-                    let base_pal = ThemePalette::for_mode(st.dark, st.cfg.highlight_style);
-                    let idx = st.selected_color_item.min(7);
-                    let init_cr = color_slot_get(&st.cfg, idx)
-                        .unwrap_or_else(|| color_slot_default(&base_pal, idx));
-                    let mut cc_buf = st.custom_colors;
-                    if let Some(picked) = open_color_picker(hwnd, init_cr, &mut cc_buf) {
-                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
-                            return 0;
-                        }
-                        let st = &mut *ptr;
-                        st.custom_colors = cc_buf;
-                        if let Some(slot) = color_slot_mut(&mut st.cfg, idx) {
-                            *slot = Some(picked);
-                            sync_color_swatch(st);
-                            mark_dirty(st);
-                        }
-                    }
-                }
-                ID_FC_RESET_ITEM => {
-                    let idx = st.selected_color_item.min(7);
-                    if let Some(slot) = color_slot_mut(&mut st.cfg, idx) {
-                        *slot = None;
-                        sync_color_swatch(st);
-                        mark_dirty(st);
-                    }
-                }
-                ID_FC_RESET_ALL => {
-                    st.cfg.color_list_bg = None;
-                    st.cfg.color_list_fg = None;
-                    st.cfg.color_sel_bg = None;
-                    st.cfg.color_sel_fg = None;
-                    st.cfg.color_hl_bg = None;
-                    st.cfg.color_hl_fg = None;
-                    st.cfg.color_edit_bg = None;
-                    st.cfg.color_edit_fg = None;
-                    sync_color_swatch(st);
-                    mark_dirty(st);
-                }
-                ID_IDX_DB_BROWSE => {
-                    let is_zh = st.is_zh;
-                    if let Some(folder) = pick_folder_with_prompt(
-                        hwnd,
-                        tr(is_zh, "Select folder for Lighthing database:", "选择 Lighthing 索引数据库保存目录："),
-                    ) {
-                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
-                            return 0;
-                        }
-                        let st = &mut *ptr;
-                        let db_file = PathBuf::from(&folder).join("index.lthg").to_string_lossy().into_owned();
-                        SetWindowTextW(st.hwnd_idx_db_loc, wide(&db_file).as_ptr());
-                        mark_dirty(st);
-                    }
-                }
-                ID_IDX_LIVE => {
-                    let chk = SendMessageW(st.hwnd_idx_live, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                    st.cfg.auto_refresh = chk;
-                    if !st.hwnd_ntfs_monitor.is_null() {
-                        SendMessageW(
-                            st.hwnd_ntfs_monitor,
-                            BM_SETCHECK,
-                            if chk { BST_CHECKED } else { BST_UNCHECKED },
-                            0,
-                        );
-                    }
-                    mark_dirty(st);
-                }
-                ID_NTFS_LIST => {
-                    if code == LBN_SELCHANGE {
-                        let sel = SendMessageW(st.hwnd_ntfs_list, LB_GETCURSEL, 0, 0);
-                        if sel >= 0 {
-                            st.selected_ntfs_idx = sel as usize;
-                            let prev = st.syncing_ui;
-                            st.syncing_ui = true;
-                            let inc = st.ntfs_volumes.get(st.selected_ntfs_idx).is_some_and(|v| v.3);
-                            SendMessageW(
-                                st.hwnd_ntfs_include,
-                                BM_SETCHECK,
-                                if inc { BST_CHECKED } else { BST_UNCHECKED },
-                                0,
-                            );
-                            st.syncing_ui = prev;
-                        }
-                    }
-                }
-                ID_NTFS_AUTO | ID_NTFS_INCLUDE => {
-                    if !st.syncing_ui {
-                        apply_ntfs_selection_to_cfg(st);
-                    }
-                }
-                ID_NTFS_MONITOR => {
-                    if !st.syncing_ui {
-                        let chk = SendMessageW(st.hwnd_ntfs_monitor, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                        st.cfg.auto_refresh = chk;
-                        if !st.hwnd_idx_live.is_null() {
-                            SendMessageW(
-                                st.hwnd_idx_live,
-                                BM_SETCHECK,
-                                if chk { BST_CHECKED } else { BST_UNCHECKED },
-                                0,
-                            );
-                        }
-                        mark_dirty(st);
-                    }
-                }
-                ID_FLD_LIST | ID_EFU_LIST | ID_EXCL_FOLDERS_LIST => {}
-                ID_FLD_ADD => {
-                    let is_zh = st.is_zh;
-                    if let Some(folder) = pick_folder_with_prompt(
-                        hwnd,
-                        tr(is_zh, "Select folder to index and monitor:", "选择要纳入索引与监控的目录："),
-                    ) {
-                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
-                            return 0;
-                        }
-                        let st = &mut *ptr;
-                        let existing = read_excl_folders_listbox(st.hwnd_fld_list);
-                        if !existing.iter().any(|x| x.eq_ignore_ascii_case(&folder)) {
-                            let idx = SendMessageW(st.hwnd_fld_list, LB_ADDSTRING, 0, wide(&folder).as_ptr() as LPARAM);
-                            if idx >= 0 {
-                                SendMessageW(st.hwnd_fld_list, LB_SETCURSEL, idx as usize, 0);
-                            }
-                            mark_dirty(st);
-                        }
-                    }
-                }
-                ID_FLD_REM => {
-                    let sel = SendMessageW(st.hwnd_fld_list, LB_GETCURSEL, 0, 0);
-                    if sel >= 0 {
-                        SendMessageW(st.hwnd_fld_list, LB_DELETESTRING, sel as usize, 0);
-                        mark_dirty(st);
-                    }
-                }
-                ID_FLD_RESCAN => {
-                    if st.dirty {
-                        submit_options(st, false);
-                    }
-                    PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_RESCAN_FOLDERS, 0);
-                }
-                ID_EFU_ADD => {
-                    let is_zh = st.is_zh;
-                    if let Some(efu) = pick_efu_file(hwnd, is_zh) {
-                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
-                            return 0;
-                        }
-                        let st = &mut *ptr;
-                        let existing = read_excl_folders_listbox(st.hwnd_efu_list);
-                        if !existing.iter().any(|x| x.eq_ignore_ascii_case(&efu)) {
-                            let idx = SendMessageW(st.hwnd_efu_list, LB_ADDSTRING, 0, wide(&efu).as_ptr() as LPARAM);
-                            if idx >= 0 {
-                                SendMessageW(st.hwnd_efu_list, LB_SETCURSEL, idx as usize, 0);
-                            }
-                            mark_dirty(st);
-                        }
-                    }
-                }
-                ID_EFU_REM => {
-                    let sel = SendMessageW(st.hwnd_efu_list, LB_GETCURSEL, 0, 0);
-                    if sel >= 0 {
-                        SendMessageW(st.hwnd_efu_list, LB_DELETESTRING, sel as usize, 0);
-                        mark_dirty(st);
-                    }
-                }
-                ID_UI_OSD_OPACITY_EDIT if code == EN_CHANGE => {
-                    if !st.syncing_ui {
-                        if let Ok(v) = edit_text(st.hwnd_osd_opacity_edit).trim().parse::<i32>() {
-                            st.syncing_ui = true;
-                            SendMessageW(st.hwnd_osd_slider, TBM_SETPOS, 1, v.clamp(10, 95) as isize);
-                            st.syncing_ui = false;
-                        }
-                        mark_dirty(st);
-                    }
-                }
-                ID_HIST_BTN_OPEN_RUN => {
-                    PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_OPEN_RUN_HIST, 0);
-                }
-                ID_HIST_BTN_CLEAR_SEARCH => {
-                    let msg_txt = tr(st.is_zh, "Clear all saved search history entries?", "确定要清空全部已保存的搜索历史记录吗？");
-                    let title_txt = tr(st.is_zh, "Search History — Lighthing", "搜索历史 — Lighthing");
-                    let owner = st.owner;
-                    if MessageBoxW(hwnd, wide(msg_txt).as_ptr(), wide(title_txt).as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
-                        PostMessageW(owner, WM_OPTIONS_ACTION, OPT_ACT_CLEAR_SEARCH_HIST, 0);
-                    }
-                }
-                ID_IDX_BTN_REBUILD_NTFS => {
-                    PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_REBUILD_NTFS, 0);
-                }
-                ID_IDX_BTN_REBUILD_SCAN => {
-                    PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_REBUILD_SCAN, 0);
-                }
-                ID_IDX_BTN_COMPACT => {
-                    PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_COMPACT, 0);
-                }
-                ID_ADV_BTN_OPEN_INI => {
-                    PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_OPEN_INI, 0);
-                }
-                ID_EXCL_ADD_FOLDER => {
-                    let is_zh = st.is_zh;
-                    if let Some(folder) = pick_exclude_folder(hwnd, is_zh) {
-                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
-                            return 0;
-                        }
-                        let st = &mut *ptr;
-                        let existing = read_excl_folders_listbox(st.hwnd_excl_folders_list);
-                        if !existing.iter().any(|x| x.eq_ignore_ascii_case(&folder)) {
-                            let idx = SendMessageW(st.hwnd_excl_folders_list, LB_ADDSTRING, 0, wide(&folder).as_ptr() as LPARAM);
-                            if idx >= 0 {
-                                SendMessageW(st.hwnd_excl_folders_list, LB_SETCURSEL, idx as usize, 0);
-                            }
-                            mark_dirty(st);
-                        }
-                    }
-                }
-                ID_EXCL_REM_FOLDER => {
-                    let sel = SendMessageW(st.hwnd_excl_folders_list, LB_GETCURSEL, 0, 0);
-                    if sel >= 0 {
-                        SendMessageW(st.hwnd_excl_folders_list, LB_DELETESTRING, sel as usize, 0);
-                        mark_dirty(st);
-                    }
-                }
-                ID_EXCL_ADD_PAT => {
-                    let pat = edit_text(st.hwnd_excl_pat_edit).trim().to_string();
-                    if !pat.is_empty() {
-                        let existing = read_excl_folders_listbox(st.hwnd_excl_folders_list);
-                        if !existing.iter().any(|x| x.eq_ignore_ascii_case(&pat)) {
-                            let idx = SendMessageW(st.hwnd_excl_folders_list, LB_ADDSTRING, 0, wide(&pat).as_ptr() as LPARAM);
-                            if idx >= 0 {
-                                SendMessageW(st.hwnd_excl_folders_list, LB_SETCURSEL, idx as usize, 0);
-                            }
-                            mark_dirty(st);
-                        }
-                        SetWindowTextW(st.hwnd_excl_pat_edit, wide("").as_ptr());
-                    }
-                }
-                ID_KB_TOGGLE_EDIT | ID_KB_SHOW_EDIT | ID_KB_NEW_EDIT if code == EN_SETFOCUS => {
-                    st.active_global_slot = match id {
-                        ID_KB_SHOW_EDIT => 1,
-                        ID_KB_NEW_EDIT => 2,
-                        _ => 0,
-                    };
-                    sync_keyboard_controls(st);
-                }
-                ID_KB_TOGGLE_CLR => {
-                    st.active_global_slot = 0;
-                    st.cfg.global_hotkey = String::from("none");
-                    mark_dirty(st);
-                    sync_keyboard_controls(st);
-                }
-                ID_KB_SHOW_CLR => {
-                    st.active_global_slot = 1;
-                    st.cfg.global_hotkey_show = String::from("none");
-                    mark_dirty(st);
-                    sync_keyboard_controls(st);
-                }
-                ID_KB_NEW_CLR => {
-                    st.active_global_slot = 2;
-                    st.cfg.global_hotkey_new = String::from("none");
-                    mark_dirty(st);
-                    sync_keyboard_controls(st);
-                }
-                ID_KB_MOD_CTRL | ID_KB_MOD_ALT | ID_KB_MOD_SHIFT | ID_KB_MOD_WIN => {
-                    let slot = st.active_global_slot;
-                    let c = SendMessageW(st.hwnd_mod_ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                    let a = SendMessageW(st.hwnd_mod_alt, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                    let s = SendMessageW(st.hwnd_mod_shift, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                    let w = SendMessageW(st.hwnd_mod_win, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                    let vk = KeyChord::parse(global_slot_ref(&st.cfg, slot)).map_or(0xC0, |k| k.vk);
-                    let ch = KeyChord { ctrl: c, alt: a, shift: s, win: w, vk };
-                    global_slot_set(&mut st.cfg, slot, ch.format());
-                    mark_dirty(st);
-                    sync_keyboard_controls(st);
-                }
-                ID_KB_WIN_GRAVE => {
-                    let slot = st.active_global_slot;
-                    global_slot_set(&mut st.cfg, slot, String::from("Win+`"));
-                    mark_dirty(st);
-                    sync_keyboard_controls(st);
-                }
-                ID_KB_FILTER if code == EN_CHANGE => {
-                    populate_command_list(st);
-                }
-                ID_KB_CMD_ADD => {
-                    if st.selected_cmd_idx.is_some() {
-                        st.kb_append_next = true;
-                        st.syncing_ui = true;
-                        SetWindowTextW(
-                            st.hwnd_kb_cmd_edit,
-                            wide(tr(st.is_zh, "<Press shortcut to add...>", "<请按下要追加的快捷键...>")).as_ptr(),
-                        );
-                        st.syncing_ui = false;
-                        SetFocus(st.hwnd_kb_cmd_edit);
-                    }
-                }
-                ID_KB_CMD_CLR => {
-                    st.kb_append_next = false;
-                    let sel = SendMessageW(st.hwnd_kb_list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM);
-                    if sel >= 0 {
-                        if let Some(cmd_idx) = st.selected_cmd_idx {
-                            if let Some(desc) = COMMANDS.get(cmd_idx) {
-                                (desc.set)(&mut st.cfg.shortcuts, String::from("none"));
-                                mark_dirty(st);
-                                sync_keyboard_controls(st);
-                                populate_command_list(st);
+                    ID_CTX_ITEM_LIST => {
+                        if code == LBN_SELCHANGE {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                let sel = SendMessageW(st.hwnd_ctx_item_list, LB_GETCURSEL, 0, 0);
+                                if sel >= 0 {
+                                    st.selected_ctx_item = sel as usize;
+                                    sync_ctx_item_vis_combo(&mut st);
+                                }
                             }
                         }
                     }
-                }
-                ID_KB_CMD_DEF => {
-                    st.kb_append_next = false;
-                    if let Some(cmd_idx) = st.selected_cmd_idx {
-                        if let Some(desc) = COMMANDS.get(cmd_idx) {
-                            let def_sc = ShortcutConfig::default();
-                            let def_val = (desc.get)(&def_sc).to_string();
-                            (desc.set)(&mut st.cfg.shortcuts, def_val);
-                            mark_dirty(st);
-                            sync_keyboard_controls(st);
-                            populate_command_list(st);
+                    ID_CTX_ITEM_VIS if code == CBN_SELCHANGE => {
+                        if !win.syncing_ui.get() {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                let idx = SendMessageW(st.hwnd_ctx_item_vis, CB_GETCURSEL, 0, 0);
+                                let sel_item = st.selected_ctx_item;
+                                if let Some(slot) = ctx_item_vis_mut(&mut st.cfg, sel_item) {
+                                    *slot = idx_to_vis(idx);
+                                    mark_dirty(&mut st);
+                                }
+                            }
                         }
                     }
-                }
-                ID_BTN_IMPORT => {
-                    let is_zh = st.is_zh;
-                    if let Some(p) = pick_settings_import_file(hwnd) {
-                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
-                            return 0;
+                    ID_FC_COLOR_LIST => {
+                        if code == LBN_SELCHANGE {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                let sel = SendMessageW(st.hwnd_fc_color_list, LB_GETCURSEL, 0, 0);
+                                if sel >= 0 {
+                                    st.selected_color_item = sel as usize;
+                                    sync_color_swatch(&mut st);
+                                }
+                            }
                         }
-                        match fs::read_to_string(&p) {
-                            Ok(text) => {
-                                let msg = {
-                                    let st = &mut *ptr;
-                                    let msg = if AppConfig::looks_like_everything_ini(&text) {
-                                        let n = st.cfg.import_everything_ini(&text);
-                                        if st.is_zh {
-                                            format!(
-                                                "已从 Everything.ini 导入 {n} 项兼容配置：\n{}\n\n请点击“应用”或“确定”保存。",
-                                                p.display()
-                                            )
-                                        } else {
-                                            format!(
-                                                "Imported {n} compatible settings from Everything.ini:\n{}\n\nClick Apply or OK to keep.",
-                                                p.display()
-                                            )
+                    }
+                    ID_FC_CHOOSE => {
+                        let prep = win.state.try_borrow().ok().map(|st| {
+                            let base_pal = ThemePalette::for_mode(st.dark, st.cfg.highlight_style);
+                            let idx = st.selected_color_item.min(7);
+                            let init_cr = color_slot_get(&st.cfg, idx)
+                                .unwrap_or_else(|| color_slot_default(&base_pal, idx));
+                            (idx, init_cr, st.custom_colors)
+                        });
+                        if let Some((idx, init_cr, mut cc_buf)) = prep {
+                            if let Some(picked) = open_color_picker(hwnd, init_cr, &mut cc_buf) {
+                                if IsWindow(hwnd) == 0 {
+                                    return 0;
+                                }
+                                if let Ok(mut st) = win.state.try_borrow_mut() {
+                                    st.custom_colors = cc_buf;
+                                    if let Some(slot) = color_slot_mut(&mut st.cfg, idx) {
+                                        *slot = Some(picked);
+                                        sync_color_swatch(&mut st);
+                                        mark_dirty(&mut st);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ID_FC_RESET_ITEM => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            let idx = st.selected_color_item.min(7);
+                            if let Some(slot) = color_slot_mut(&mut st.cfg, idx) {
+                                *slot = None;
+                                sync_color_swatch(&mut st);
+                                mark_dirty(&mut st);
+                            }
+                        }
+                    }
+                    ID_FC_RESET_ALL => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.cfg.color_list_bg = None;
+                            st.cfg.color_list_fg = None;
+                            st.cfg.color_sel_bg = None;
+                            st.cfg.color_sel_fg = None;
+                            st.cfg.color_hl_bg = None;
+                            st.cfg.color_hl_fg = None;
+                            st.cfg.color_edit_bg = None;
+                            st.cfg.color_edit_fg = None;
+                            sync_color_swatch(&mut st);
+                            mark_dirty(&mut st);
+                        }
+                    }
+                    ID_IDX_DB_BROWSE => {
+                        let is_zh = win.state.try_borrow().ok().map(|st| st.is_zh);
+                        if let Some(is_zh) = is_zh {
+                            if let Some(folder) = pick_folder_with_prompt(
+                                hwnd,
+                                tr(is_zh, "Select folder for Lighthing database:", "选择 Lighthing 索引数据库保存目录："),
+                            ) {
+                                if IsWindow(hwnd) == 0 {
+                                    return 0;
+                                }
+                                let db_file = PathBuf::from(&folder).join("index.lthg").to_string_lossy().into_owned();
+                                if let Ok(mut st) = win.state.try_borrow_mut() {
+                                    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                                    SetWindowTextW(st.hwnd_idx_db_loc, wide(&db_file).as_ptr());
+                                    drop(_sync_guard);
+                                    mark_dirty(&mut st);
+                                }
+                            }
+                        }
+                    }
+                    ID_IDX_LIVE => {
+                        if !win.syncing_ui.get() {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                let chk = SendMessageW(st.hwnd_idx_live, BM_GETCHECK, 0, 0)
+                                    == BST_CHECKED as isize;
+                                st.cfg.auto_refresh = chk;
+                                {
+                                    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                                    if !st.hwnd_ntfs_monitor.is_null() {
+                                        SendMessageW(
+                                            st.hwnd_ntfs_monitor,
+                                            BM_SETCHECK,
+                                            if chk { BST_CHECKED } else { BST_UNCHECKED },
+                                            0,
+                                        );
+                                    }
+                                }
+                                mark_dirty(&mut st);
+                            }
+                        }
+                    }
+                    ID_NTFS_LIST => {
+                        if code == LBN_SELCHANGE {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                let sel = SendMessageW(st.hwnd_ntfs_list, LB_GETCURSEL, 0, 0);
+                                if sel >= 0 {
+                                    st.selected_ntfs_idx = sel as usize;
+                                    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                                    let inc = st.ntfs_volumes.get(st.selected_ntfs_idx).is_some_and(|v| v.3);
+                                    SendMessageW(
+                                        st.hwnd_ntfs_include,
+                                        BM_SETCHECK,
+                                        if inc { BST_CHECKED } else { BST_UNCHECKED },
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ID_NTFS_AUTO | ID_NTFS_INCLUDE => {
+                        if !win.syncing_ui.get() {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                apply_ntfs_selection_to_cfg(&mut st);
+                            }
+                        }
+                    }
+                    ID_NTFS_MONITOR => {
+                        if !win.syncing_ui.get() {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                let chk = SendMessageW(st.hwnd_ntfs_monitor, BM_GETCHECK, 0, 0)
+                                    == BST_CHECKED as isize;
+                                st.cfg.auto_refresh = chk;
+                                {
+                                    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                                    if !st.hwnd_idx_live.is_null() {
+                                        SendMessageW(
+                                            st.hwnd_idx_live,
+                                            BM_SETCHECK,
+                                            if chk { BST_CHECKED } else { BST_UNCHECKED },
+                                            0,
+                                        );
+                                    }
+                                }
+                                mark_dirty(&mut st);
+                            }
+                        }
+                    }
+                    ID_FLD_LIST | ID_EFU_LIST | ID_EXCL_FOLDERS_LIST => {}
+                    ID_FLD_ADD => {
+                        let is_zh = win.state.try_borrow().ok().map(|st| st.is_zh);
+                        if let Some(is_zh) = is_zh {
+                            if let Some(folder) = pick_folder_with_prompt(
+                                hwnd,
+                                tr(is_zh, "Select folder to index and monitor:", "选择要纳入索引与监控的目录："),
+                            ) {
+                                if IsWindow(hwnd) == 0 {
+                                    return 0;
+                                }
+                                if let Ok(mut st) = win.state.try_borrow_mut() {
+                                    let existing = read_excl_folders_listbox(st.hwnd_fld_list);
+                                    if !existing.iter().any(|x| x.eq_ignore_ascii_case(&folder)) {
+                                        let idx = SendMessageW(st.hwnd_fld_list, LB_ADDSTRING, 0, wide(&folder).as_ptr() as LPARAM);
+                                        if idx >= 0 {
+                                            SendMessageW(st.hwnd_fld_list, LB_SETCURSEL, idx as usize, 0);
                                         }
-                                    } else {
-                                        st.cfg = AppConfig::load_from(&p);
-                                        if st.is_zh {
-                                            format!(
-                                                "已导入 Lighthing 配置：\n{}\n\n请点击“应用”或“确定”保存。",
-                                                p.display()
-                                            )
-                                        } else {
-                                            format!(
-                                                "Imported Lighthing settings from:\n{}\n\nClick Apply or OK to keep.",
-                                                p.display()
-                                            )
+                                        mark_dirty(&mut st);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ID_FLD_REM => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            let sel = SendMessageW(st.hwnd_fld_list, LB_GETCURSEL, 0, 0);
+                            if sel >= 0 {
+                                SendMessageW(st.hwnd_fld_list, LB_DELETESTRING, sel as usize, 0);
+                                mark_dirty(&mut st);
+                            }
+                        }
+                    }
+                    ID_FLD_RESCAN => {
+                        let owner = if let Ok(mut st) = win.state.try_borrow_mut() {
+                            if st.dirty {
+                                submit_options(&mut st, false);
+                            }
+                            Some(st.owner)
+                        } else {
+                            None
+                        };
+                        if let Some(owner) = owner {
+                            PostMessageW(owner, WM_OPTIONS_ACTION, OPT_ACT_RESCAN_FOLDERS, 0);
+                        }
+                    }
+                    ID_EFU_ADD => {
+                        let is_zh = win.state.try_borrow().ok().map(|st| st.is_zh);
+                        if let Some(is_zh) = is_zh {
+                            if let Some(efu) = pick_efu_file(hwnd, is_zh) {
+                                if IsWindow(hwnd) == 0 {
+                                    return 0;
+                                }
+                                if let Ok(mut st) = win.state.try_borrow_mut() {
+                                    let existing = read_excl_folders_listbox(st.hwnd_efu_list);
+                                    if !existing.iter().any(|x| x.eq_ignore_ascii_case(&efu)) {
+                                        let idx = SendMessageW(st.hwnd_efu_list, LB_ADDSTRING, 0, wide(&efu).as_ptr() as LPARAM);
+                                        if idx >= 0 {
+                                            SendMessageW(st.hwnd_efu_list, LB_SETCURSEL, idx as usize, 0);
                                         }
-                                    };
-                                    st.syncing_ui = true;
-                                    sync_all_controls_from_cfg(st);
-                                    st.syncing_ui = false;
-                                    mark_dirty(st);
-                                    msg
-                                };
-                                MessageBoxW(
-                                    hwnd,
-                                    wide(&msg).as_ptr(),
-                                    wide(tr(is_zh, "Import Settings — Lighthing", "导入配置 — Lighthing")).as_ptr(),
-                                    MB_OK | MB_ICONINFORMATION,
-                                );
+                                        mark_dirty(&mut st);
+                                    }
+                                }
                             }
-                            Err(e) => {
-                                let msg = format!("Failed to read {}:\n{e}", p.display());
-                                MessageBoxW(
-                                    hwnd,
-                                    wide(&msg).as_ptr(),
-                                    wide(tr(is_zh, "Import Settings — Lighthing", "导入配置 — Lighthing")).as_ptr(),
-                                    MB_OK | MB_ICONERROR,
-                                );
+                        }
+                    }
+                    ID_EFU_REM => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            let sel = SendMessageW(st.hwnd_efu_list, LB_GETCURSEL, 0, 0);
+                            if sel >= 0 {
+                                SendMessageW(st.hwnd_efu_list, LB_DELETESTRING, sel as usize, 0);
+                                mark_dirty(&mut st);
+                            }
+                        }
+                    }
+                    ID_UI_OSD_OPACITY_EDIT if code == EN_CHANGE => {
+                        if !win.syncing_ui.get() {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                if let Ok(v) = edit_text(st.hwnd_osd_opacity_edit).trim().parse::<i32>() {
+                                    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                                    SendMessageW(st.hwnd_osd_slider, TBM_SETPOS, 1, v.clamp(10, 95) as isize);
+                                }
+                                mark_dirty(&mut st);
+                            }
+                        }
+                    }
+                    ID_HIST_BTN_OPEN_RUN => {
+                        if let Ok(st) = win.state.try_borrow() {
+                            PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_OPEN_RUN_HIST, 0);
+                        }
+                    }
+                    ID_HIST_BTN_CLEAR_SEARCH => {
+                        let info = win.state.try_borrow().ok().map(|st| {
+                            (
+                                tr(st.is_zh, "Clear all saved search history entries?", "确定要清空全部已保存的搜索历史记录吗？").to_string(),
+                                tr(st.is_zh, "Search History — Lighthing", "搜索历史 — Lighthing").to_string(),
+                                st.owner,
+                            )
+                        });
+                        if let Some((msg_txt, title_txt, owner)) = info {
+                            if MessageBoxW(hwnd, wide(&msg_txt).as_ptr(), wide(&title_txt).as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
+                                PostMessageW(owner, WM_OPTIONS_ACTION, OPT_ACT_CLEAR_SEARCH_HIST, 0);
+                            }
+                        }
+                    }
+                    ID_IDX_BTN_REBUILD_NTFS => {
+                        if let Ok(st) = win.state.try_borrow() {
+                            PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_REBUILD_NTFS, 0);
+                        }
+                    }
+                    ID_IDX_BTN_REBUILD_SCAN => {
+                        if let Ok(st) = win.state.try_borrow() {
+                            PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_REBUILD_SCAN, 0);
+                        }
+                    }
+                    ID_IDX_BTN_COMPACT => {
+                        if let Ok(st) = win.state.try_borrow() {
+                            PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_COMPACT, 0);
+                        }
+                    }
+                    ID_ADV_BTN_OPEN_INI => {
+                        if let Ok(st) = win.state.try_borrow() {
+                            PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_OPEN_INI, 0);
+                        }
+                    }
+                    ID_EXCL_ADD_FOLDER => {
+                        let is_zh = win.state.try_borrow().ok().map(|st| st.is_zh);
+                        if let Some(is_zh) = is_zh {
+                            if let Some(folder) = pick_exclude_folder(hwnd, is_zh) {
+                                if IsWindow(hwnd) == 0 {
+                                    return 0;
+                                }
+                                if let Ok(mut st) = win.state.try_borrow_mut() {
+                                    let existing = read_excl_folders_listbox(st.hwnd_excl_folders_list);
+                                    if !existing.iter().any(|x| x.eq_ignore_ascii_case(&folder)) {
+                                        let idx = SendMessageW(st.hwnd_excl_folders_list, LB_ADDSTRING, 0, wide(&folder).as_ptr() as LPARAM);
+                                        if idx >= 0 {
+                                            SendMessageW(st.hwnd_excl_folders_list, LB_SETCURSEL, idx as usize, 0);
+                                        }
+                                        mark_dirty(&mut st);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ID_EXCL_REM_FOLDER => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            let sel = SendMessageW(st.hwnd_excl_folders_list, LB_GETCURSEL, 0, 0);
+                            if sel >= 0 {
+                                SendMessageW(st.hwnd_excl_folders_list, LB_DELETESTRING, sel as usize, 0);
+                                mark_dirty(&mut st);
+                            }
+                        }
+                    }
+                    ID_EXCL_ADD_PAT => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            let pat = edit_text(st.hwnd_excl_pat_edit).trim().to_string();
+                            if !pat.is_empty() {
+                                let existing = read_excl_folders_listbox(st.hwnd_excl_folders_list);
+                                if !existing.iter().any(|x| x.eq_ignore_ascii_case(&pat)) {
+                                    let idx = SendMessageW(st.hwnd_excl_folders_list, LB_ADDSTRING, 0, wide(&pat).as_ptr() as LPARAM);
+                                    if idx >= 0 {
+                                        SendMessageW(st.hwnd_excl_folders_list, LB_SETCURSEL, idx as usize, 0);
+                                    }
+                                    mark_dirty(&mut st);
+                                }
+                                let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                                SetWindowTextW(st.hwnd_excl_pat_edit, wide("").as_ptr());
+                            }
+                        }
+                    }
+                    ID_KB_TOGGLE_EDIT | ID_KB_SHOW_EDIT | ID_KB_NEW_EDIT if code == EN_SETFOCUS => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.active_global_slot = match id {
+                                ID_KB_SHOW_EDIT => 1,
+                                ID_KB_NEW_EDIT => 2,
+                                _ => 0,
+                            };
+                            sync_keyboard_controls(&mut st);
+                        }
+                    }
+                    ID_KB_TOGGLE_CLR => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.active_global_slot = 0;
+                            st.cfg.global_hotkey = String::from("none");
+                            mark_dirty(&mut st);
+                            sync_keyboard_controls(&mut st);
+                        }
+                    }
+                    ID_KB_SHOW_CLR => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.active_global_slot = 1;
+                            st.cfg.global_hotkey_show = String::from("none");
+                            mark_dirty(&mut st);
+                            sync_keyboard_controls(&mut st);
+                        }
+                    }
+                    ID_KB_NEW_CLR => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.active_global_slot = 2;
+                            st.cfg.global_hotkey_new = String::from("none");
+                            mark_dirty(&mut st);
+                            sync_keyboard_controls(&mut st);
+                        }
+                    }
+                    ID_KB_MOD_CTRL | ID_KB_MOD_ALT | ID_KB_MOD_SHIFT | ID_KB_MOD_WIN => {
+                        if !win.syncing_ui.get() {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                let slot = st.active_global_slot;
+                                let c = SendMessageW(st.hwnd_mod_ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                                let a = SendMessageW(st.hwnd_mod_alt, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                                let s = SendMessageW(st.hwnd_mod_shift, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                                let w = SendMessageW(st.hwnd_mod_win, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                                let vk = KeyChord::parse(global_slot_ref(&st.cfg, slot)).map_or(0xC0, |k| k.vk);
+                                let ch = KeyChord { ctrl: c, alt: a, shift: s, win: w, vk };
+                                global_slot_set(&mut st.cfg, slot, ch.format());
+                                mark_dirty(&mut st);
+                                sync_keyboard_controls(&mut st);
+                            }
+                        }
+                    }
+                    ID_KB_WIN_GRAVE => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            let slot = st.active_global_slot;
+                            global_slot_set(&mut st.cfg, slot, String::from("Win+`"));
+                            mark_dirty(&mut st);
+                            sync_keyboard_controls(&mut st);
+                        }
+                    }
+                    ID_KB_FILTER if code == EN_CHANGE => {
+                        if !win.syncing_ui.get() {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                populate_command_list(&mut st);
+                            }
+                        }
+                    }
+                    ID_KB_CMD_ADD => {
+                        let focus_hwnd = win.state.try_borrow_mut().ok().and_then(|mut st| {
+                            if st.selected_cmd_idx.is_some() {
+                                st.kb_append_next = true;
+                                {
+                                    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                                    SetWindowTextW(
+                                        st.hwnd_kb_cmd_edit,
+                                        wide(tr(st.is_zh, "<Press shortcut to add...>", "<请按下要追加的快捷键...>")).as_ptr(),
+                                    );
+                                }
+                                Some(st.hwnd_kb_cmd_edit)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(h) = focus_hwnd {
+                            SetFocus(h);
+                        }
+                    }
+                    ID_KB_CMD_CLR => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.kb_append_next = false;
+                            let sel = SendMessageW(st.hwnd_kb_list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM);
+                            if sel >= 0 {
+                                if let Some(cmd_idx) = st.selected_cmd_idx {
+                                    if let Some(desc) = COMMANDS.get(cmd_idx) {
+                                        (desc.set)(&mut st.cfg.shortcuts, String::from("none"));
+                                        mark_dirty(&mut st);
+                                        sync_keyboard_controls(&mut st);
+                                        populate_command_list(&mut st);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ID_KB_CMD_DEF => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.kb_append_next = false;
+                            if let Some(cmd_idx) = st.selected_cmd_idx {
+                                if let Some(desc) = COMMANDS.get(cmd_idx) {
+                                    let def_sc = ShortcutConfig::default();
+                                    let def_val = (desc.get)(&def_sc).to_string();
+                                    (desc.set)(&mut st.cfg.shortcuts, def_val);
+                                    mark_dirty(&mut st);
+                                    sync_keyboard_controls(&mut st);
+                                    populate_command_list(&mut st);
+                                }
+                            }
+                        }
+                    }
+                    ID_BTN_IMPORT => {
+                        let is_zh = win.state.try_borrow().ok().map(|st| st.is_zh);
+                        if let Some(is_zh) = is_zh {
+                            if let Some(p) = pick_settings_import_file(hwnd) {
+                                if IsWindow(hwnd) == 0 {
+                                    return 0;
+                                }
+                                match fs::read_to_string(&p) {
+                                    Ok(text) => {
+                                        let msg = win.state.try_borrow_mut().ok().map(|mut st| {
+                                            let msg = if AppConfig::looks_like_everything_ini(&text) {
+                                                let n = st.cfg.import_everything_ini(&text);
+                                                if st.is_zh {
+                                                    format!(
+                                                        "已从 Everything.ini 导入 {n} 项兼容配置：\n{}\n\n请点击“应用”或“确定”保存。",
+                                                        p.display()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Imported {n} compatible settings from Everything.ini:\n{}\n\nClick Apply or OK to keep.",
+                                                        p.display()
+                                                    )
+                                                }
+                                            } else {
+                                                st.cfg = AppConfig::load_from(&p);
+                                                if st.is_zh {
+                                                    format!(
+                                                        "已导入 Lighthing 配置：\n{}\n\n请点击“应用”或“确定”保存。",
+                                                        p.display()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Imported Lighthing settings from:\n{}\n\nClick Apply or OK to keep.",
+                                                        p.display()
+                                                    )
+                                                }
+                                            };
+                                            sync_all_controls_from_cfg(&mut st);
+                                            mark_dirty(&mut st);
+                                            msg
+                                        });
+                                        if let Some(msg) = msg {
+                                            MessageBoxW(
+                                                hwnd,
+                                                wide(&msg).as_ptr(),
+                                                wide(tr(is_zh, "Import Settings — Lighthing", "导入配置 — Lighthing")).as_ptr(),
+                                                MB_OK | MB_ICONINFORMATION,
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Failed to read {}:\n{e}", p.display());
+                                        MessageBoxW(
+                                            hwnd,
+                                            wide(&msg).as_ptr(),
+                                            wide(tr(is_zh, "Import Settings — Lighthing", "导入配置 — Lighthing")).as_ptr(),
+                                            MB_OK | MB_ICONERROR,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ID_BTN_EXPORT => {
+                        let prep = win.state.try_borrow_mut().ok().map(|mut st| {
+                            let is_zh = st.is_zh;
+                            read_controls_into_cfg(&mut st);
+                            (is_zh, st.cfg.clone())
+                        });
+                        if let Some((is_zh, cfg_clone)) = prep {
+                            if let Some(p) = pick_settings_export_file(hwnd) {
+                                if IsWindow(hwnd) == 0 {
+                                    return 0;
+                                }
+                                match cfg_clone.save_to(&p) {
+                                    Ok(()) => {
+                                        let msg = if is_zh {
+                                            format!("已导出 Lighthing 配置到：\n{}", p.display())
+                                        } else {
+                                            format!("Exported Lighthing settings to:\n{}", p.display())
+                                        };
+                                        MessageBoxW(
+                                            hwnd,
+                                            wide(&msg).as_ptr(),
+                                            wide(tr(is_zh, "Export Settings — Lighthing", "导出配置 — Lighthing")).as_ptr(),
+                                            MB_OK | MB_ICONINFORMATION,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Failed to export {}:\n{e}", p.display());
+                                        MessageBoxW(
+                                            hwnd,
+                                            wide(&msg).as_ptr(),
+                                            wide(tr(is_zh, "Export Settings — Lighthing", "导出配置 — Lighthing")).as_ptr(),
+                                            MB_OK | MB_ICONERROR,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ID_BTN_DEFAULTS => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.cfg = AppConfig::default();
+                            st.run_at_startup = false;
+                            st.folder_context_menu = false;
+                            st.start_menu_shortcut = false;
+                            st.desktop_shortcut = false;
+                            mark_dirty(&mut st);
+                            sync_all_controls_from_cfg(&mut st);
+                        }
+                    }
+                    ID_BTN_APPLY => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            submit_options(&mut st, false);
+                        }
+                    }
+                    ID_BTN_OK => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            submit_options(&mut st, true);
+                        }
+                        DestroyWindow(hwnd);
+                    }
+                    ID_BTN_CANCEL => {
+                        DestroyWindow(hwnd);
+                    }
+                    _ => {
+                        if !win.syncing_ui.get() && (code == CBN_SELCHANGE || code == EN_CHANGE || code == 0) {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                mark_dirty(&mut st);
                             }
                         }
                     }
                 }
-                ID_BTN_EXPORT => {
-                    let is_zh = st.is_zh;
-                    read_controls_into_cfg(st);
-                    let cfg_clone = st.cfg.clone();
-                    if let Some(p) = pick_settings_export_file(hwnd) {
-                        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
-                            return 0;
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_NCDESTROY => {
+                unregister_modeless_hwnd(hwnd);
+                drop(win);
+                if let Some(taken) = take_window_rc::<OptionsWindow>(hwnd) {
+                    let cleanup_info = taken.state.try_borrow().ok().map(|st| {
+                        (
+                            st.closed_via_ok,
+                            st.owner,
+                            [
+                                st.hwnd_hk_toggle,
+                                st.hwnd_hk_show,
+                                st.hwnd_hk_new,
+                                st.hwnd_kb_cmd_edit,
+                            ],
+                        )
+                    });
+                    if let Some((closed_via_ok, owner, hk_edits)) = cleanup_info {
+                        if !closed_via_ok {
+                            PostMessageW(owner, WM_OPTIONS_APPLIED, 0, 0);
                         }
-                        match cfg_clone.save_to(&p) {
-                            Ok(()) => {
-                                let msg = if is_zh {
-                                    format!("已导出 Lighthing 配置到：\n{}", p.display())
-                                } else {
-                                    format!("Exported Lighthing settings to:\n{}", p.display())
-                                };
-                                MessageBoxW(
-                                    hwnd,
-                                    wide(&msg).as_ptr(),
-                                    wide(tr(is_zh, "Export Settings — Lighthing", "导出配置 — Lighthing")).as_ptr(),
-                                    MB_OK | MB_ICONINFORMATION,
-                                );
-                            }
-                            Err(e) => {
-                                let msg = format!("Failed to export {}:\n{e}", p.display());
-                                MessageBoxW(
-                                    hwnd,
-                                    wide(&msg).as_ptr(),
-                                    wide(tr(is_zh, "Export Settings — Lighthing", "导出配置 — Lighthing")).as_ptr(),
-                                    MB_OK | MB_ICONERROR,
-                                );
+                        for h_ed in hk_edits {
+                            if !h_ed.is_null() {
+                                unregister_hotkey_capture_edit(h_ed);
                             }
                         }
                     }
+                    drop(taken);
                 }
-                ID_BTN_DEFAULTS => {
-                    st.cfg = AppConfig::default();
-                    st.run_at_startup = false;
-                    st.folder_context_menu = false;
-                    st.start_menu_shortcut = false;
-                    st.desktop_shortcut = false;
-                    mark_dirty(st);
-                    sync_all_controls_from_cfg(st);
-                }
-                ID_BTN_APPLY => {
-                    submit_options(st, false);
-                }
-                ID_BTN_OK => {
-                    submit_options(st, true);
-                    DestroyWindow(hwnd);
-                }
-                ID_BTN_CANCEL => {
-                    DestroyWindow(hwnd);
-                }
-                _ => {
-                    if code == CBN_SELCHANGE || code == EN_CHANGE || code == 0 {
-                        mark_dirty(st);
-                    }
-                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            0
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        WM_CLOSE => {
-            DestroyWindow(hwnd);
-            0
-        }
-        WM_NCDESTROY => {
-            unregister_modeless_hwnd(hwnd);
-            if !st.closed_via_ok {
-                PostMessageW(st.owner, WM_OPTIONS_APPLIED, 0, 0);
-            }
-            for h_ed in [
-                st.hwnd_hk_toggle,
-                st.hwnd_hk_show,
-                st.hwnd_hk_new,
-                st.hwnd_kb_cmd_edit,
-            ] {
-                if !h_ed.is_null() {
-                    unregister_hotkey_capture_edit(h_ed);
-                }
-            }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    }))
+    .unwrap_or(0)
 }
 
 use windows_sys::Win32::Foundation::RECT as RECT_ALIAS;
@@ -3811,9 +4085,8 @@ pub fn open_options_window(
 ) {
     if let Some(existing) = find_existing_dialog("options") {
         unsafe {
-            let st_ptr = GetWindowLongPtrW(existing, GWLP_USERDATA) as *mut OptionsState;
-            if !st_ptr.is_null() {
-                show_tab(&mut *st_ptr, initial_tab as usize);
+            if let Some(win) = clone_window_rc::<OptionsWindow>(existing) {
+                show_tab(&win, initial_tab as usize);
             }
             ShowWindow(existing, SW_SHOW);
             SetForegroundWindow(existing);
@@ -3871,168 +4144,175 @@ pub fn open_options_window(
     let start_menu_shortcut = is_start_menu_shortcut_installed();
     let desktop_shortcut = is_desktop_shortcut_installed();
 
-    let mut init_state = Some(Box::new(OptionsState {
-        owner: parent,
-        hwnd: null_mut(),
-        dark,
-        is_zh,
-        pal,
-        font: null_mut(),
-        font_bold: null_mut(),
-        brush_bg: unsafe { CreateSolidBrush(pal.win_bg) },
-        brush_edit: unsafe { CreateSolidBrush(pal.edit_bg) },
-        cfg: cfg.clone(),
-        run_at_startup,
-        orig_run_at_startup: run_at_startup,
-        folder_context_menu,
-        orig_folder_context_menu: folder_context_menu,
-        start_menu_shortcut,
-        orig_start_menu_shortcut: start_menu_shortcut,
-        desktop_shortcut,
-        orig_desktop_shortcut: desktop_shortcut,
-        active_tab: initial_tab as usize,
-        active_global_slot: 0,
-        selected_cmd_idx: Some(0),
-        selected_ctx_item: 0,
-        selected_color_item: 0,
-        selected_ntfs_idx: 0,
-        kb_append_next: false,
-        ntfs_volumes: Vec::new(),
-        ntfs_volumes_loaded: false,
-        custom_colors: [0x00FF_FFFF; 16],
-        brush_swatch: null_mut(),
-        dirty: false,
-        syncing_ui: false,
-        closed_via_ok: false,
-        tab_titles,
-        hwnd_cat: null_mut(),
-        hwnd_page_title: null_mut(),
-        hwnd_apply: null_mut(),
-        page_ctrls: Default::default(),
-        page_created: [false; NUM_PAGES],
-        prev_shown_tab: None,
-        layout_dpi: 96,
-        layout_px: 0,
-        layout_pw: 0,
-        layout_top_y: 0,
-        layout_body_h: 0,
-        layout_pad: 0,
-        hwnd_lang: null_mut(),
-        hwnd_quick_mode: null_mut(),
-        hwnd_startup: null_mut(),
-        hwnd_ime: null_mut(),
-        hwnd_pinyin: null_mut(),
-        hwnd_quick_col: null_mut(),
-        hwnd_auto_update: null_mut(),
-        hwnd_run_admin: null_mut(),
-        hwnd_folder_ctx: null_mut(),
-        hwnd_start_menu_lnk: null_mut(),
-        hwnd_desktop_lnk: null_mut(),
-        hwnd_theme: null_mut(),
-        hwnd_hl: null_mut(),
-        hwnd_sb: null_mut(),
-        hwnd_ontop: null_mut(),
-        hwnd_filter_pos: null_mut(),
-        hwnd_filter_ind: null_mut(),
-        hwnd_menu_bar: null_mut(),
-        hwnd_status_bar: null_mut(),
-        hwnd_shortcut_osd: null_mut(),
-        hwnd_osd_slider: null_mut(),
-        hwnd_osd_opacity_edit: null_mut(),
-        hwnd_ui_run_bg: null_mut(),
-        hwnd_ui_tray_icon: null_mut(),
-        hwnd_ui_single_tray: null_mut(),
-        hwnd_ui_new_win_tray: null_mut(),
-        hwnd_home_case: null_mut(),
-        hwnd_home_whole: null_mut(),
-        hwnd_home_path: null_mut(),
-        hwnd_home_regex: null_mut(),
-        hwnd_home_pinyin: null_mut(),
-        hwnd_home_filter: null_mut(),
-        hwnd_home_sort: null_mut(),
-        hwnd_home_search: null_mut(),
-        hwnd_home_boost_hist: null_mut(),
-        hwnd_src_as_type: null_mut(),
-        hwnd_src_delay: null_mut(),
-        hwnd_src_sel_click: null_mut(),
-        hwnd_src_focus_act: null_mut(),
-        hwnd_src_whole_wc: null_mut(),
-        hwnd_src_lit_ops: null_mut(),
-        hwnd_src_slashes: null_mut(),
-        hwnd_src_date_kw: null_mut(),
-        hwnd_src_op_prec: null_mut(),
-        hwnd_scroll: null_mut(),
-        hwnd_future_mtime: null_mut(),
-        hwnd_close_exec: null_mut(),
-        hwnd_enter_top: null_mut(),
-        hwnd_quote_path: null_mut(),
-        hwnd_folders_first: null_mut(),
-        hwnd_res_hide_empty: null_mut(),
-        hwnd_res_clear_sel: null_mut(),
-        hwnd_res_dbl_path: null_mut(),
-        hwnd_res_ren_skip_ext: null_mut(),
-        hwnd_res_date_desc: null_mut(),
-        hwnd_res_size_desc: null_mut(),
-        hwnd_res_full_row: null_mut(),
-        hwnd_fc_font_family: null_mut(),
-        hwnd_font_size: null_mut(),
-        hwnd_fc_color_list: null_mut(),
-        hwnd_fc_swatch: null_mut(),
-        hwnd_fc_hex: null_mut(),
-        hwnd_prv_show: null_mut(),
-        hwnd_prv_dock: null_mut(),
-        hwnd_prv_shell: null_mut(),
-        hwnd_prv_fit: null_mut(),
-        hwnd_prv_wrap: null_mut(),
-        hwnd_prv_hover: null_mut(),
-        hwnd_prv_width: null_mut(),
-        hwnd_prv_height: null_mut(),
-        hwnd_prv_maxkb: null_mut(),
-        hwnd_ctx_mode: null_mut(),
-        hwnd_ctx_warmup: null_mut(),
-        hwnd_ctx_terminal: null_mut(),
-        hwnd_ctx_item_list: null_mut(),
-        hwnd_ctx_item_vis: null_mut(),
-        hwnd_hk_toggle: null_mut(),
-        hwnd_hk_show: null_mut(),
-        hwnd_hk_new: null_mut(),
-        hwnd_mod_ctrl: null_mut(),
-        hwnd_mod_alt: null_mut(),
-        hwnd_mod_shift: null_mut(),
-        hwnd_mod_win: null_mut(),
-        hwnd_kb_filter: null_mut(),
-        hwnd_kb_list: null_mut(),
-        hwnd_kb_cmd_edit: null_mut(),
-        hwnd_hist_enable_run: null_mut(),
-        hwnd_hist_enable_search: null_mut(),
-        hwnd_hist_max_search: null_mut(),
-        hwnd_idx_mode: null_mut(),
-        hwnd_idx_live: null_mut(),
-        hwnd_idx_drives: null_mut(),
-        hwnd_idx_db_loc: null_mut(),
-        hwnd_ntfs_auto: null_mut(),
-        hwnd_ntfs_list: null_mut(),
-        hwnd_ntfs_include: null_mut(),
-        hwnd_ntfs_monitor: null_mut(),
-        hwnd_fld_list: null_mut(),
-        hwnd_fld_interval: null_mut(),
-        hwnd_efu_list: null_mut(),
-        hwnd_excl_en: null_mut(),
-        hwnd_excl_hidden: null_mut(),
-        hwnd_excl_folders_list: null_mut(),
-        hwnd_excl_pat_edit: null_mut(),
-        hwnd_excl_include_only: null_mut(),
-        hwnd_excl_files: null_mut(),
-        hwnd_adv_burst_en: null_mut(),
-        hwnd_adv_track_size: null_mut(),
-        hwnd_adv_coalesce: null_mut(),
-        hwnd_adv_burst_ops: null_mut(),
-        hwnd_adv_burst_settle: null_mut(),
-        hwnd_adv_burst_max: null_mut(),
-        hwnd_adv_mod_ms: null_mut(),
-        hwnd_adv_cpu_throttle: null_mut(),
-        hwnd_adv_cpu_defer: null_mut(),
-        hwnd_adv_idle_compact: null_mut(),
+    let chrome = Rc::new(Cell::new(OptionsChrome::empty()));
+    let syncing_ui = Rc::new(Cell::new(false));
+    let mut init_win = Some(Rc::new(OptionsWindow {
+        chrome: Rc::clone(&chrome),
+        syncing_ui: Rc::clone(&syncing_ui),
+        state: RefCell::new(OptionsState {
+            owner: parent,
+            hwnd: null_mut(),
+            dark,
+            is_zh,
+            pal,
+            chrome,
+            syncing_ui,
+            font: null_mut(),
+            font_bold: null_mut(),
+            brush_bg: unsafe { CreateSolidBrush(pal.win_bg) },
+            brush_edit: unsafe { CreateSolidBrush(pal.edit_bg) },
+            cfg: cfg.clone(),
+            run_at_startup,
+            orig_run_at_startup: run_at_startup,
+            folder_context_menu,
+            orig_folder_context_menu: folder_context_menu,
+            start_menu_shortcut,
+            orig_start_menu_shortcut: start_menu_shortcut,
+            desktop_shortcut,
+            orig_desktop_shortcut: desktop_shortcut,
+            active_tab: initial_tab as usize,
+            active_global_slot: 0,
+            selected_cmd_idx: Some(0),
+            selected_ctx_item: 0,
+            selected_color_item: 0,
+            selected_ntfs_idx: 0,
+            kb_append_next: false,
+            ntfs_volumes: Vec::new(),
+            ntfs_volumes_loaded: false,
+            custom_colors: [0x00FF_FFFF; 16],
+            brush_swatch: null_mut(),
+            dirty: false,
+            closed_via_ok: false,
+            tab_titles,
+            hwnd_cat: null_mut(),
+            hwnd_page_title: null_mut(),
+            hwnd_apply: null_mut(),
+            page_ctrls: Default::default(),
+            page_created: [false; NUM_PAGES],
+            prev_shown_tab: None,
+            layout_dpi: 96,
+            layout_px: 0,
+            layout_pw: 0,
+            layout_top_y: 0,
+            layout_body_h: 0,
+            layout_pad: 0,
+            hwnd_lang: null_mut(),
+            hwnd_quick_mode: null_mut(),
+            hwnd_startup: null_mut(),
+            hwnd_ime: null_mut(),
+            hwnd_pinyin: null_mut(),
+            hwnd_quick_col: null_mut(),
+            hwnd_auto_update: null_mut(),
+            hwnd_run_admin: null_mut(),
+            hwnd_folder_ctx: null_mut(),
+            hwnd_start_menu_lnk: null_mut(),
+            hwnd_desktop_lnk: null_mut(),
+            hwnd_theme: null_mut(),
+            hwnd_hl: null_mut(),
+            hwnd_sb: null_mut(),
+            hwnd_ontop: null_mut(),
+            hwnd_filter_pos: null_mut(),
+            hwnd_filter_ind: null_mut(),
+            hwnd_menu_bar: null_mut(),
+            hwnd_status_bar: null_mut(),
+            hwnd_shortcut_osd: null_mut(),
+            hwnd_osd_slider: null_mut(),
+            hwnd_osd_opacity_edit: null_mut(),
+            hwnd_ui_run_bg: null_mut(),
+            hwnd_ui_tray_icon: null_mut(),
+            hwnd_ui_single_tray: null_mut(),
+            hwnd_ui_new_win_tray: null_mut(),
+            hwnd_home_case: null_mut(),
+            hwnd_home_whole: null_mut(),
+            hwnd_home_path: null_mut(),
+            hwnd_home_regex: null_mut(),
+            hwnd_home_pinyin: null_mut(),
+            hwnd_home_filter: null_mut(),
+            hwnd_home_sort: null_mut(),
+            hwnd_home_search: null_mut(),
+            hwnd_home_boost_hist: null_mut(),
+            hwnd_src_as_type: null_mut(),
+            hwnd_src_delay: null_mut(),
+            hwnd_src_sel_click: null_mut(),
+            hwnd_src_focus_act: null_mut(),
+            hwnd_src_whole_wc: null_mut(),
+            hwnd_src_lit_ops: null_mut(),
+            hwnd_src_slashes: null_mut(),
+            hwnd_src_date_kw: null_mut(),
+            hwnd_src_op_prec: null_mut(),
+            hwnd_scroll: null_mut(),
+            hwnd_future_mtime: null_mut(),
+            hwnd_close_exec: null_mut(),
+            hwnd_enter_top: null_mut(),
+            hwnd_quote_path: null_mut(),
+            hwnd_folders_first: null_mut(),
+            hwnd_res_hide_empty: null_mut(),
+            hwnd_res_clear_sel: null_mut(),
+            hwnd_res_dbl_path: null_mut(),
+            hwnd_res_ren_skip_ext: null_mut(),
+            hwnd_res_date_desc: null_mut(),
+            hwnd_res_size_desc: null_mut(),
+            hwnd_res_full_row: null_mut(),
+            hwnd_fc_font_family: null_mut(),
+            hwnd_font_size: null_mut(),
+            hwnd_fc_color_list: null_mut(),
+            hwnd_fc_swatch: null_mut(),
+            hwnd_fc_hex: null_mut(),
+            hwnd_prv_show: null_mut(),
+            hwnd_prv_dock: null_mut(),
+            hwnd_prv_shell: null_mut(),
+            hwnd_prv_fit: null_mut(),
+            hwnd_prv_wrap: null_mut(),
+            hwnd_prv_hover: null_mut(),
+            hwnd_prv_width: null_mut(),
+            hwnd_prv_height: null_mut(),
+            hwnd_prv_maxkb: null_mut(),
+            hwnd_ctx_mode: null_mut(),
+            hwnd_ctx_warmup: null_mut(),
+            hwnd_ctx_terminal: null_mut(),
+            hwnd_ctx_item_list: null_mut(),
+            hwnd_ctx_item_vis: null_mut(),
+            hwnd_hk_toggle: null_mut(),
+            hwnd_hk_show: null_mut(),
+            hwnd_hk_new: null_mut(),
+            hwnd_mod_ctrl: null_mut(),
+            hwnd_mod_alt: null_mut(),
+            hwnd_mod_shift: null_mut(),
+            hwnd_mod_win: null_mut(),
+            hwnd_kb_filter: null_mut(),
+            hwnd_kb_list: null_mut(),
+            hwnd_kb_cmd_edit: null_mut(),
+            hwnd_hist_enable_run: null_mut(),
+            hwnd_hist_enable_search: null_mut(),
+            hwnd_hist_max_search: null_mut(),
+            hwnd_idx_mode: null_mut(),
+            hwnd_idx_live: null_mut(),
+            hwnd_idx_drives: null_mut(),
+            hwnd_idx_db_loc: null_mut(),
+            hwnd_ntfs_auto: null_mut(),
+            hwnd_ntfs_list: null_mut(),
+            hwnd_ntfs_include: null_mut(),
+            hwnd_ntfs_monitor: null_mut(),
+            hwnd_fld_list: null_mut(),
+            hwnd_fld_interval: null_mut(),
+            hwnd_efu_list: null_mut(),
+            hwnd_excl_en: null_mut(),
+            hwnd_excl_hidden: null_mut(),
+            hwnd_excl_folders_list: null_mut(),
+            hwnd_excl_pat_edit: null_mut(),
+            hwnd_excl_include_only: null_mut(),
+            hwnd_excl_files: null_mut(),
+            hwnd_adv_burst_en: null_mut(),
+            hwnd_adv_track_size: null_mut(),
+            hwnd_adv_coalesce: null_mut(),
+            hwnd_adv_burst_ops: null_mut(),
+            hwnd_adv_burst_settle: null_mut(),
+            hwnd_adv_burst_max: null_mut(),
+            hwnd_adv_mod_ms: null_mut(),
+            hwnd_adv_cpu_throttle: null_mut(),
+            hwnd_adv_cpu_defer: null_mut(),
+            hwnd_adv_idle_compact: null_mut(),
+        }),
     }));
 
     unsafe {
@@ -4048,10 +4328,10 @@ pub fn open_options_window(
             parent,
             null_mut(),
             hinst,
-            (&mut init_state as *mut Option<Box<OptionsState>>) as *const _,
+            (&mut init_win as *mut Option<Rc<OptionsWindow>>) as *const _,
         );
         if hwnd.is_null() {
-            drop(init_state);
+            drop(init_win);
             return;
         }
         register_modeless_hwnd("options", hwnd);
