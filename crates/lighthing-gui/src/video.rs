@@ -1612,7 +1612,7 @@ fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>, alive: Arc<Atomi
                 VideoCmd::Close => {
                     session = None;
                     unsafe {
-                        CoFreeUnusedLibrariesEx(0, 0);
+                        CoFreeUnusedLibrariesEx(10_000, 0);
                     }
                     lighthing_core::trim_process_heap();
                 }
@@ -1784,7 +1784,7 @@ fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>, alive: Arc<Atomi
     }
     if co_ok {
         unsafe {
-            CoFreeUnusedLibrariesEx(0, 0);
+            CoFreeUnusedLibrariesEx(10_000, 0);
             CoUninitialize();
         }
     }

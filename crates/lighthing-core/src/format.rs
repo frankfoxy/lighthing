@@ -12,8 +12,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, GetProcessHeap, GetProcessHeaps, HeapCompact, MapViewOfFile,
-    UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
+    CreateFileMappingW, GetProcessHeap, HeapCompact, MapViewOfFile, UnmapViewOfFile,
+    FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
@@ -867,34 +867,20 @@ impl ProcessMem {
     }
 }
 
-/// Coalesces free blocks across all NT heaps owned by the current process (including
-/// secondary private heaps created by Media Foundation, COM decoders, UCRT, and GDI+)
-/// and returns decommittable pages back to the OS.
+/// Coalesces free blocks in the default serialized Windows NT process heap and
+/// returns decommittable pages back to the OS.
+///
+/// Intentionally avoids `GetProcessHeaps()` + `HeapCompact()` on foreign private
+/// heaps owned by COM/IME/shell DLLs: third-party heaps created with
+/// `HEAP_NO_SERIALIZE` or destroyed concurrently by their owning DLL can trigger
+/// `STATUS_HEAP_CORRUPTION` (`0xc0000374`) if compacted from another thread.
+/// Physical pages held by secondary heaps are reclaimed safely at the kernel
+/// memory-manager level via [`trim_working_set`].
 pub fn trim_process_heap() {
     unsafe {
-        let mut stack_heaps: [HANDLE; 64] = [null_mut(); 64];
-        let count = GetProcessHeaps(stack_heaps.len() as u32, stack_heaps.as_mut_ptr()) as usize;
-        if count == 0 {
-            let h = GetProcessHeap();
-            if !h.is_null() {
-                let _ = HeapCompact(h, 0);
-            }
-            return;
-        }
-        if count <= stack_heaps.len() {
-            for &h in &stack_heaps[..count] {
-                if !h.is_null() {
-                    let _ = HeapCompact(h, 0);
-                }
-            }
-        } else {
-            let mut heap_buf = vec![null_mut(); count];
-            let got = GetProcessHeaps(count as u32, heap_buf.as_mut_ptr()) as usize;
-            for &h in &heap_buf[..got.min(heap_buf.len())] {
-                if !h.is_null() {
-                    let _ = HeapCompact(h, 0);
-                }
-            }
+        let h = GetProcessHeap();
+        if !h.is_null() {
+            let _ = HeapCompact(h, 0);
         }
     }
 }
@@ -973,6 +959,14 @@ pub fn read_u16_slice_copy(src: &[u8]) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::thread;
+    use windows_sys::Win32::System::Memory::{
+        HeapAlloc, HeapCreate, HeapDestroy, HeapFree, HEAP_NO_SERIALIZE,
+    };
 
     #[test]
     fn crc32c_and_cmp_ascii_ci_only_basics() {
@@ -980,5 +974,61 @@ mod tests {
         assert_eq!(cmp_ascii_ci_only(b"Foo", b"foo"), std::cmp::Ordering::Equal);
         assert_eq!(cmp_ascii_ci_only(b"abc", b"abd"), std::cmp::Ordering::Less);
         assert_eq!(cmp_ascii_ci_only(b"abcd", b"abc"), std::cmp::Ordering::Greater);
+    }
+
+    #[test]
+    fn trim_process_heap_safe_with_concurrent_no_serialize_private_heap() {
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let stop_no_ser = Arc::clone(&stop);
+        let t_no_ser = thread::spawn(move || unsafe {
+            let heap = HeapCreate(HEAP_NO_SERIALIZE, 0, 0);
+            assert!(!heap.is_null());
+            let sizes = [32usize, 128, 1024, 8192, 65536];
+            let mut i = 0usize;
+            while !stop_no_ser.load(Ordering::Relaxed) {
+                let sz = sizes[i % sizes.len()];
+                let ptr = HeapAlloc(heap, HEAP_NO_SERIALIZE, sz);
+                if !ptr.is_null() {
+                    std::ptr::write_bytes(ptr as *mut u8, 0xA5, sz.min(64));
+                    let ok = HeapFree(heap, HEAP_NO_SERIALIZE, ptr);
+                    assert_ne!(ok, 0);
+                }
+                i = i.wrapping_add(1);
+            }
+            let ok = HeapDestroy(heap);
+            assert_ne!(ok, 0);
+        });
+
+        let stop_churn = Arc::clone(&stop);
+        let t_churn = thread::spawn(move || unsafe {
+            while !stop_churn.load(Ordering::Relaxed) {
+                let heap = HeapCreate(HEAP_NO_SERIALIZE, 0, 0);
+                if !heap.is_null() {
+                    let ptr = HeapAlloc(heap, HEAP_NO_SERIALIZE, 256);
+                    if !ptr.is_null() {
+                        let _ = HeapFree(heap, HEAP_NO_SERIALIZE, ptr);
+                    }
+                    let _ = HeapDestroy(heap);
+                }
+            }
+        });
+
+        let trimmers: Vec<_> = (0..2)
+            .map(|_| {
+                thread::spawn(|| {
+                    for _ in 0..200 {
+                        trim_process_heap();
+                    }
+                })
+            })
+            .collect();
+
+        for h in trimmers {
+            h.join().expect("trim_process_heap thread panicked");
+        }
+        stop.store(true, Ordering::Release);
+        t_no_ser.join().expect("no-serialize heap worker panicked");
+        t_churn.join().expect("short-lived heap churn worker panicked");
     }
 }

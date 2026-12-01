@@ -1738,7 +1738,7 @@ fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<P
                     Ok(m) => m,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         unsafe {
-                            CoFreeUnusedLibrariesEx(0, 0);
+                            CoFreeUnusedLibrariesEx(10_000, 0);
                         }
                         lighthing_core::trim_process_heap();
                         needs_reclaim = false;
@@ -1773,7 +1773,7 @@ fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<P
 
             if do_reclaim && latest_req.is_none() {
                 unsafe {
-                    CoFreeUnusedLibrariesEx(0, 0);
+                    CoFreeUnusedLibrariesEx(10_000, 0);
                 }
                 lighthing_core::trim_process_heap();
                 needs_reclaim = false;
@@ -1803,7 +1803,7 @@ fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<P
             }
         }
         unsafe {
-            CoFreeUnusedLibrariesEx(0, 0);
+            CoFreeUnusedLibrariesEx(10_000, 0);
             CoUninitialize();
         }
     });
@@ -5272,7 +5272,6 @@ impl PreviewPane {
             let st = &mut *self.state_ptr;
             st.video_ctrl.shutdown();
             let _ = st.tx.send(PreviewWorkerMsg::Reclaim);
-            CoFreeUnusedLibrariesEx(0, 0);
         }
     }
 
@@ -5294,7 +5293,6 @@ impl PreviewPane {
                 }
             }
             let _ = st.tx.send(PreviewWorkerMsg::Reclaim);
-            CoFreeUnusedLibrariesEx(0, 0);
         }
     }
 
@@ -5430,7 +5428,6 @@ impl PreviewPane {
                     }));
                 }
                 VideoEvent::WorkerStopped => {
-                    CoFreeUnusedLibrariesEx(0, 0);
                     lighthing_core::trim_process_heap();
                 }
             }

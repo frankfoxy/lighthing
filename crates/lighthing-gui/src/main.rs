@@ -54,7 +54,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::Com::CoFreeUnusedLibrariesEx;
 use windows_sys::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
@@ -3240,9 +3239,6 @@ fn perform_idle_reclaim(st: &mut GuiState, aggressive: bool) {
         }
     }
     st.snap.clear_cache();
-    unsafe {
-        CoFreeUnusedLibrariesEx(0, 0);
-    }
     trim_process_memory(hidden_or_min || !st.window_active);
     if !hidden_or_min {
         update_status_bar(st);
@@ -3259,9 +3255,6 @@ fn hide_main_window(st: &mut GuiState) {
         p.unload_and_shutdown();
     }
     st.snap.clear_cache();
-    unsafe {
-        CoFreeUnusedLibrariesEx(0, 0);
-    }
     trim_process_memory(true);
     unsafe {
         let _ = SetTimer(st.hwnd_main, TIMER_IDLE_RECLAIM, 800, None);
@@ -3471,7 +3464,6 @@ fn set_preview_panel_visible(st: &mut GuiState, show: bool) {
             p.unload_and_shutdown();
         }
         unsafe {
-            CoFreeUnusedLibrariesEx(0, 0);
             let _ = SetTimer(st.hwnd_main, TIMER_IDLE_RECLAIM, 600, None);
         }
         trim_process_heap();
@@ -8081,7 +8073,6 @@ unsafe extern "system" fn wnd_proc(
                         p.unload_and_shutdown();
                     }
                     st.snap.clear_cache();
-                    CoFreeUnusedLibrariesEx(0, 0);
                     trim_process_memory(true);
                     let _ = SetTimer(hwnd, TIMER_IDLE_RECLAIM, 800, None);
                     return 0;
