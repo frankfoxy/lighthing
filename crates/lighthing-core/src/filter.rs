@@ -1,5 +1,24 @@
 use serde::{Deserialize, Serialize};
 
+/// Default internal Git subdirectories excluded from indexing/watching.
+/// Intentionally excludes only Git's machine-managed internal storage/temp subdirs
+/// rather than `.git` as a whole, so custom files or folders placed directly inside `.git`
+/// (as well as `.git\config`, `.git\hooks`, `.git\info`) remain searchable.
+pub const DEFAULT_EXCLUDE_FOLDERS: &[&str] = &[
+    r".git\objects",
+    r".git\logs",
+    r".git\refs",
+    r".git\lfs\objects",
+    r".git\lfs\tmp",
+];
+
+pub fn default_exclude_folders() -> Vec<String> {
+    DEFAULT_EXCLUDE_FOLDERS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExcludeConfig {
@@ -16,7 +35,7 @@ impl Default for ExcludeConfig {
             enable_exclude: true,
             exclude_hidden_and_system: false,
             exclude_files: String::from("*.lnk;~$*"),
-            exclude_folders: Vec::new(),
+            exclude_folders: default_exclude_folders(),
             include_only_files: String::new(),
         }
     }
@@ -25,6 +44,7 @@ impl Default for ExcludeConfig {
 #[derive(Clone, Debug)]
 enum FolderPattern {
     Segment(Vec<u8>),
+    Subpath(Vec<u8>),
     Prefix(Vec<u8>),
 }
 
@@ -87,6 +107,27 @@ pub fn glob_match_ci(pattern_lower: &[u8], text: &[u8]) -> bool {
     pi == pattern_lower.len()
 }
 
+#[inline]
+fn contains_subpath_ci(path: &[u8], sub_lower: &[u8]) -> bool {
+    if sub_lower.is_empty() || path.len() < sub_lower.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + sub_lower.len() <= path.len() {
+        if (i == 0 || path[i - 1] == b'\\')
+            && (i + sub_lower.len() == path.len() || path[i + sub_lower.len()] == b'\\')
+            && path[i..i + sub_lower.len()].eq_ignore_ascii_case(sub_lower)
+        {
+            return true;
+        }
+        match memchr::memchr(b'\\', &path[i..]) {
+            Some(rel) => i += rel + 1,
+            None => break,
+        }
+    }
+    false
+}
+
 impl CompiledExclude {
     pub fn from_config(cfg: &ExcludeConfig) -> Self {
         if !cfg.enable_exclude {
@@ -100,7 +141,25 @@ impl CompiledExclude {
             }
             let norm = trimmed.replace('/', "\\").as_bytes().to_ascii_lowercase();
             if norm.contains(&b'\\') || norm.contains(&b':') {
-                folder_patterns.push(FolderPattern::Prefix(norm));
+                if !norm.contains(&b':')
+                    && !norm.starts_with(b"\\\\")
+                    && !norm.contains(&b'*')
+                    && !norm.contains(&b'?')
+                {
+                    let mut sub = norm.as_slice();
+                    while sub.first() == Some(&b'\\') {
+                        sub = &sub[1..];
+                    }
+                    if !sub.is_empty() {
+                        if sub.contains(&b'\\') {
+                            folder_patterns.push(FolderPattern::Subpath(sub.to_vec()));
+                        } else {
+                            folder_patterns.push(FolderPattern::Segment(sub.to_vec()));
+                        }
+                    }
+                } else {
+                    folder_patterns.push(FolderPattern::Prefix(norm));
+                }
             } else {
                 folder_patterns.push(FolderPattern::Segment(norm));
             }
@@ -136,6 +195,11 @@ impl CompiledExclude {
                         return true;
                     }
                 }
+                FolderPattern::Subpath(sub) => {
+                    if contains_subpath_ci(full_b, sub) {
+                        return true;
+                    }
+                }
                 FolderPattern::Prefix(pref) => {
                     if full_b.len() >= pref.len()
                         && full_b[..pref.len()].eq_ignore_ascii_case(pref)
@@ -144,6 +208,44 @@ impl CompiledExclude {
                         return true;
                     }
                     if glob_match_ci(pref, full_b) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `full_path` lies underneath an excluded folder rule (checking its parent path).
+    #[inline]
+    pub fn is_under_excluded_folder(&self, full_path: &str) -> bool {
+        if !self.enabled || self.folder_patterns.is_empty() {
+            return false;
+        }
+        let clean = trim_trailing_seps(full_path);
+        let Some(pos) = clean.rfind('\\') else {
+            return false;
+        };
+        let parent = &clean[..pos];
+        let pb = parent.as_bytes();
+        for pat in &self.folder_patterns {
+            match pat {
+                FolderPattern::Segment(seg) => {
+                    if parent.split('\\').any(|s| glob_match_ci(seg, s.as_bytes())) {
+                        return true;
+                    }
+                }
+                FolderPattern::Subpath(sub) => {
+                    if contains_subpath_ci(pb, sub) {
+                        return true;
+                    }
+                }
+                FolderPattern::Prefix(pref) => {
+                    if (pb.len() >= pref.len()
+                        && pb[..pref.len()].eq_ignore_ascii_case(pref)
+                        && (pb.len() == pref.len() || pb[pref.len()] == b'\\'))
+                        || glob_match_ci(pref, pb)
+                    {
                         return true;
                     }
                 }
@@ -190,6 +292,11 @@ impl CompiledExclude {
                     match pat {
                         FolderPattern::Segment(seg) => {
                             if parent.split('\\').any(|s| glob_match_ci(seg, s.as_bytes())) {
+                                return false;
+                            }
+                        }
+                        FolderPattern::Subpath(sub) => {
+                            if contains_subpath_ci(parent.as_bytes(), sub) {
                                 return false;
                             }
                         }
@@ -263,5 +370,56 @@ mod tests {
         assert!(inc.allows_entry(r"D:\src\main.rs", "main.rs", false, false));
         assert!(!inc.allows_entry(r"D:\src\readme.md", "readme.md", false, false));
         assert!(inc.allows_entry(r"D:\src", "src", true, false));
+    }
+
+    #[test]
+    fn default_git_subpath_excludes_preserve_git_root_and_custom_dirs() {
+        let def = ExcludeConfig::default();
+        for expected in [
+            r".git\objects",
+            r".git\logs",
+            r".git\refs",
+            r".git\lfs\objects",
+            r".git\lfs\tmp",
+        ] {
+            assert!(
+                def.exclude_folders.iter().any(|s| s == expected),
+                "missing default exclude {expected}"
+            );
+        }
+
+        let comp = CompiledExclude::from_config(&def);
+
+        // Internal Git machine storage/temp subdirs & descendants must be excluded (case-insensitive)
+        assert!(!comp.allows_dir_descent(r"D:\repo\.git\objects", "objects", false));
+        assert!(!comp.allows_entry(r"D:\repo\.git\objects\ab\cdef", "cdef", false, false));
+        assert!(!comp.allows_dir_descent(r"D:\repo\.git\logs", "logs", false));
+        assert!(!comp.allows_entry(r"D:\repo\.git\logs\HEAD", "HEAD", false, false));
+        assert!(!comp.allows_dir_descent(r"D:\repo\.git\refs", "refs", false));
+        assert!(!comp.allows_entry(r"D:\repo\.git\refs\heads\main", "main", false, false));
+        assert!(!comp.allows_dir_descent(r"D:\repo\.git\lfs\objects", "objects", false));
+        assert!(!comp.allows_entry(r"D:\repo\.git\lfs\objects\12\34\hash", "hash", false, false));
+        assert!(!comp.allows_dir_descent(r"D:\repo\.GIT\LFS\TMP", "TMP", false));
+        assert!(!comp.allows_entry(r"D:\repo\.GIT\LFS\TMP\blob.tmp", "blob.tmp", false, false));
+
+        assert!(comp.is_under_excluded_folder(r"D:\repo\.git\objects\ab\cdef"));
+        assert!(comp.is_under_excluded_folder(r"D:\repo\.GIT\LFS\TMP\blob.tmp"));
+
+        // .git root itself and custom files/folders under .git must remain allowed!
+        assert!(comp.allows_dir_descent(r"D:\repo\.git", ".git", false));
+        assert!(comp.allows_entry(r"D:\repo\.git", ".git", true, false));
+        assert!(comp.allows_entry(r"D:\repo\.git\config", "config", false, false));
+        assert!(comp.allows_entry(r"D:\repo\.git\my_notes.txt", "my_notes.txt", false, false));
+        assert!(comp.allows_dir_descent(r"D:\repo\.git\custom_dir", "custom_dir", false));
+        assert!(comp.allows_entry(r"D:\repo\.git\custom_dir\file.bin", "file.bin", false, false));
+        assert!(comp.allows_entry(r"D:\repo\.git\hooks\pre-commit", "pre-commit", false, false));
+        assert!(comp.allows_entry(r"D:\repo\.git\info\exclude", "exclude", false, false));
+        assert!(comp.allows_entry(r"D:\repo\.git\objects_backup\a.txt", "a.txt", false, false));
+        assert!(comp.allows_entry(r"D:\repo\not.git\objects\b.txt", "b.txt", false, false));
+
+        assert!(!comp.is_under_excluded_folder(r"D:\repo\.git\my_notes.txt"));
+        assert!(!comp.is_under_excluded_folder(r"D:\repo\.git\custom_dir\file.bin"));
+        assert!(!comp.is_under_excluded_folder(r"D:\repo\.git\objects_backup\a.txt"));
+        assert!(!comp.is_under_excluded_folder(r"D:\repo\not.git\objects\b.txt"));
     }
 }

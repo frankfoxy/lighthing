@@ -196,6 +196,8 @@ impl SyncThrottleConfig {
     }
 }
 
+const CURRENT_EXCLUDE_DEFAULTS_V: u32 = 1;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -262,6 +264,7 @@ pub struct AppConfig {
     pub shortcuts: ShortcutConfig,
     pub sync_throttle: SyncThrottleConfig,
     pub exclude: ExcludeConfig,
+    pub exclude_defaults_v: u32,
     // Stage 2: UI / Tray
     pub run_in_background: bool,
     pub show_tray_icon: bool,
@@ -754,6 +757,7 @@ impl Default for AppConfig {
             shortcuts: ShortcutConfig::default(),
             sync_throttle: SyncThrottleConfig::default(),
             exclude: ExcludeConfig::default(),
+            exclude_defaults_v: CURRENT_EXCLUDE_DEFAULTS_V,
             run_in_background: true,
             show_tray_icon: true,
             single_click_tray: true,
@@ -840,7 +844,11 @@ impl AppConfig {
     pub fn load() -> Self {
         let ini = Self::ini_path();
         if ini.exists() {
-            return Self::load_from(&ini);
+            let (cfg, migrated) = Self::load_from_with_migrated(&ini);
+            if migrated {
+                let _ = cfg.save_to(&ini);
+            }
+            return cfg;
         }
         let legacy = Self::legacy_json_path();
         if legacy.exists() {
@@ -858,20 +866,31 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
+        Self::load_from_with_migrated(path).0
+    }
+
+    fn load_from_with_migrated(path: &Path) -> (Self, bool) {
         let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
+            return (Self::default(), false);
         };
         let trimmed = text.trim_start_matches('\u{feff}').trim_start();
         if trimmed.starts_with('{') {
-            return serde_json::from_str(trimmed).unwrap_or_default();
+            return (serde_json::from_str(trimmed).unwrap_or_default(), false);
         }
-        Self::from_ini(&text)
+        Self::from_ini_with_migrated(&text)
     }
 
+    #[allow(dead_code)]
     pub fn from_ini(text: &str) -> Self {
+        Self::from_ini_with_migrated(text).0
+    }
+
+    fn from_ini_with_migrated(text: &str) -> (Self, bool) {
         let mut cfg = Self::default();
         let mut section = String::from("general");
         let text = text.trim_start_matches('\u{feff}');
+        let mut saw_exclude_folders = false;
+        let mut saw_exclude_defaults_v = false;
 
         for raw_line in text.lines() {
             let line = raw_line.trim();
@@ -894,11 +913,33 @@ impl AppConfig {
                 }
                 "shortcuts" => cfg.apply_shortcut_kv(&key, val),
                 "syncthrottle" | "sync_throttle" => cfg.apply_throttle_kv(&key, val),
-                "exclude" => cfg.apply_exclude_kv(&key, val),
+                "exclude" => {
+                    cfg.apply_exclude_kv(
+                        &key,
+                        val,
+                        &mut saw_exclude_folders,
+                        &mut saw_exclude_defaults_v,
+                    );
+                }
                 _ => {}
             }
         }
-        cfg
+        let mut migrated = false;
+        if saw_exclude_folders && !saw_exclude_defaults_v {
+            for &def_dir in lighthing_core::DEFAULT_EXCLUDE_FOLDERS {
+                if !cfg
+                    .exclude
+                    .exclude_folders
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(def_dir))
+                {
+                    cfg.exclude.exclude_folders.push(def_dir.to_string());
+                }
+            }
+            cfg.exclude_defaults_v = CURRENT_EXCLUDE_DEFAULTS_V;
+            migrated = true;
+        }
+        (cfg, migrated)
     }
 
     fn apply_general_kv(&mut self, key: &str, val: &str) {
@@ -1537,7 +1578,13 @@ impl AppConfig {
         }
     }
 
-    fn apply_exclude_kv(&mut self, key: &str, val: &str) {
+    fn apply_exclude_kv(
+        &mut self,
+        key: &str,
+        val: &str,
+        saw_exclude_folders: &mut bool,
+        saw_exclude_defaults_v: &mut bool,
+    ) {
         let e = &mut self.exclude;
         match key {
             "enable_exclude" => {
@@ -1552,6 +1599,7 @@ impl AppConfig {
             }
             "exclude_files" => e.exclude_files = val.trim().to_string(),
             "exclude_folders" => {
+                *saw_exclude_folders = true;
                 e.exclude_folders = val
                     .split(['|', ';'])
                     .map(str::trim)
@@ -1560,6 +1608,12 @@ impl AppConfig {
                     .collect();
             }
             "include_only_files" => e.include_only_files = val.trim().to_string(),
+            "exclude_defaults_v" => {
+                if let Ok(v) = val.trim().parse::<u32>() {
+                    *saw_exclude_defaults_v = true;
+                    self.exclude_defaults_v = v;
+                }
+            }
             _ => {}
         }
     }
@@ -1834,6 +1888,7 @@ exclude_hidden_and_system = {}
 exclude_files = {}
 exclude_folders = {exclude_folders_joined}
 include_only_files = {}
+exclude_defaults_v = {}
 
 [Home]
 home_match_case = {h_mc}
@@ -1994,6 +2049,7 @@ ctx_vis_set_run_count = {cv_rc}
             ex.exclude_hidden_and_system,
             ex.exclude_files,
             ex.include_only_files,
+            self.exclude_defaults_v,
         )
     }
 
@@ -2850,5 +2906,33 @@ mod tests {
         assert_eq!(cfg.exclude.exclude_folders, vec![r"C:\Temp", r"D:\Cache"]);
         assert_eq!(cfg.window_width, 1040);
         assert_eq!(cfg.window_height, 630);
+    }
+
+    #[test]
+    fn exclude_defaults_v1_migration_preserves_user_choices() {
+        // 1. Legacy pre-v1 INI with empty exclude_folders gets seeded with the 5 .git subdirs
+        let legacy_empty = "[Exclude]\nexclude_folders = \n";
+        let (cfg1, mig1) = AppConfig::from_ini_with_migrated(legacy_empty);
+        assert!(mig1);
+        assert_eq!(cfg1.exclude_defaults_v, 1);
+        for d in lighthing_core::DEFAULT_EXCLUDE_FOLDERS {
+            assert!(cfg1.exclude.exclude_folders.iter().any(|x| x == d));
+        }
+
+        // 2. Legacy pre-v1 INI with user folders keeps user entry and appends missing defaults once
+        let legacy_custom = "[Exclude]\nexclude_folders = D:\\Cache|.git\\LOGS\n";
+        let (cfg2, mig2) = AppConfig::from_ini_with_migrated(legacy_custom);
+        assert!(mig2);
+        assert_eq!(cfg2.exclude_defaults_v, 1);
+        assert_eq!(cfg2.exclude.exclude_folders[0], r"D:\Cache");
+        assert_eq!(cfg2.exclude.exclude_folders[1], r".git\LOGS");
+        assert_eq!(cfg2.exclude.exclude_folders.len(), 6);
+
+        // 3. v1 INI where user intentionally cleared exclude_folders stays empty
+        let v1_cleared = "[Exclude]\nexclude_folders = \nexclude_defaults_v = 1\n";
+        let (cfg3, mig3) = AppConfig::from_ini_with_migrated(v1_cleared);
+        assert!(!mig3);
+        assert_eq!(cfg3.exclude_defaults_v, 1);
+        assert!(cfg3.exclude.exclude_folders.is_empty());
     }
 }

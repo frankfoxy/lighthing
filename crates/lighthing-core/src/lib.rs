@@ -18,10 +18,10 @@ pub use engine::{
     HybridEngine, PreparedInRam, SearchHit, SearchStats, StorageMode, VirtualBacking,
     VirtualSearchResult, DELTA_BIT,
 };
-pub use filter::{CompiledExclude, ExcludeConfig};
+pub use filter::{default_exclude_folders, CompiledExclude, ExcludeConfig, DEFAULT_EXCLUDE_FOLDERS};
 pub use format::{
-    crc32c, trim_process_heap, trim_process_memory, trim_working_set, DirTable, ExtTable,
-    FileHeader, ProcessMem,
+    crc32c, register_heap_trim_hook, trim_process_heap, trim_process_heap_thorough,
+    trim_process_memory, trim_working_set, DirTable, ExtTable, FileHeader, ProcessMem,
 };
 pub use overlay::{DeltaEntry, DeltaOverlay, DeltaSnapshot, SharedOverlay};
 pub use pinyin::{find_pinyin_byte_spans, matches_pinyin};

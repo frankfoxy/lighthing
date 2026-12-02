@@ -18,6 +18,15 @@ mod ui_draw;
 mod updater;
 mod video;
 
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn collect_mimalloc_heap() {
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
+}
+
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -30,10 +39,11 @@ use std::thread;
 
 use lighthing_core::{
     configure_desktop_thread_pool, find_date_filter_spans, local_utc_offset_sec,
-    matches_path_query_lazy, strip_date_filter_tokens, trim_process_heap, trim_process_memory,
-    CompiledExclude, CompiledPathMatcher, DeltaOverlay, DeltaSnapshot, FutureMtimeMode, HybridEngine,
-    IndexBuilder, IndexWal, ProcessMem, SearchHit, SearchOptions, SharedOverlay, SortKey,
-    StorageMode, VirtualBacking, VirtualSearchResult, WholeMatchMode, DELTA_BIT,
+    matches_path_query_lazy, register_heap_trim_hook, strip_date_filter_tokens, trim_process_heap,
+    trim_process_heap_thorough, trim_process_memory, CompiledExclude, CompiledPathMatcher,
+    DeltaOverlay, DeltaSnapshot, FutureMtimeMode, HybridEngine, IndexBuilder, IndexWal, ProcessMem,
+    SearchHit, SearchOptions, SharedOverlay, SortKey, StorageMode, VirtualBacking,
+    VirtualSearchResult, WholeMatchMode, DELTA_BIT,
 };
 use lighthing_ipc::{IpcServer, DEFAULT_PIPE_NAME};
 use lighthing_ntfs::{
@@ -1534,7 +1544,7 @@ fn start_compact_job_ex(st: &mut GuiState, silent: bool) {
                     .map_err(|e| e.to_string())?;
             }
             let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
-            trim_process_heap();
+            trim_process_heap_thorough();
             Ok(n)
         })();
         perf.log_compact(
@@ -1649,7 +1659,9 @@ fn launch_confirmed_scan_rebuild_job(st: &mut GuiState) {
             .map_err(|e| e.to_string())?;
             let tmp = target_path.with_extension("lthg.tmp");
             IndexBuilder::build(entries, &tmp).map_err(|e| e.to_string())?;
-            finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
+            let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
+            trim_process_heap_thorough();
+            Ok(n)
         })();
         drop(_busy_guard);
         post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, false);
@@ -1756,7 +1768,9 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
                     }
                 }
                 IndexBuilder::build(all_entries, &tmp).map_err(|e| e.to_string())?;
-                finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
+                let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
+                trim_process_heap_thorough();
+                Ok(n)
             } else {
                 let cli_exe = std::env::current_exe()
                     .ok()
@@ -1826,7 +1840,9 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
                 if exit_code != 0 || !tmp.is_file() {
                     return Err(format!("lighthing-cli index-ntfs exited with code {exit_code}"));
                 }
-                finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)
+                let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
+                trim_process_heap_thorough();
+                Ok(n)
             }
         })();
         drop(_busy_guard);
@@ -3433,6 +3449,17 @@ fn auto_fit_path_column(st: &GuiState) {
     }
 }
 
+fn sync_stale_overlay_snap_while_hidden(st: &mut GuiState, latest: Arc<DeltaSnapshot>) {
+    if !Arc::ptr_eq(&st.snap.overlay_snap, &latest)
+        && st.snap.overlay_snap.mutation_seq() != latest.mutation_seq()
+    {
+        st.snap.overlay_snap = latest;
+        st.snap.prune_deleted_rows();
+        st.snap.clear_cache();
+        st.sync_refresh_deferred = true;
+    }
+}
+
 fn perform_idle_reclaim(st: &mut GuiState, aggressive: bool) {
     let hidden_or_min = unsafe { IsWindowVisible(st.hwnd_main) == 0 || IsIconic(st.hwnd_main) != 0 };
     if let Some(p) = st.preview.as_mut() {
@@ -3445,6 +3472,10 @@ fn perform_idle_reclaim(st: &mut GuiState, aggressive: bool) {
         } else {
             p.reclaim_idle(!st.cfg.show_preview_panel);
         }
+    }
+    if hidden_or_min {
+        let ov_snap = st.overlay.snapshot();
+        sync_stale_overlay_snap_while_hidden(st, ov_snap);
     }
     st.snap.clear_cache();
     trim_process_memory(hidden_or_min || !st.window_active);
@@ -9061,6 +9092,9 @@ unsafe fn wnd_proc_inner(
                     if let Some(live) = &st.live_sync {
                         let s = live.snapshot();
                         let ov_snap = st.overlay.snapshot();
+                        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                            sync_stale_overlay_snap_while_hidden(&mut st, Arc::clone(&ov_snap));
+                        }
                         let wal_bytes = st.wal.lock().map(|w| w.file_bytes()).unwrap_or(0);
                         let priv_mib = ProcessMem::current().private_mib();
                         st.perf.log_sync_sample(
@@ -9136,6 +9170,9 @@ unsafe fn wnd_proc_inner(
                     live.set_busy_phase(None);
                 }
                 if outcome.ok.is_ok() {
+                    if let Some(live) = &st.live_sync {
+                        live.notify_base_swapped();
+                    }
                     st.index_path = outcome.target_path.clone();
                     st.loaded_efu_paths.clear();
                     if !st.cfg.file_lists.is_empty() {
@@ -10918,6 +10955,7 @@ unsafe fn activate_window(hwnd: HWND) {
 }
 
 fn main() {
+    register_heap_trim_hook(collect_mimalloc_heap);
     enable_dpi_awareness();
     configure_desktop_thread_pool();
     updater::cleanup_old_update_backup();
@@ -11344,7 +11382,7 @@ fn main() {
                     eng.apply_mode_switch(req.mode, prep);
                 }
                 if req.mode != StorageMode::InMemory {
-                    trim_process_heap();
+                    trim_process_heap_thorough();
                 }
             }
 

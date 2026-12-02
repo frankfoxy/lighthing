@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::ptr::{copy_nonoverlapping, null_mut};
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
@@ -1005,6 +1006,21 @@ impl ProcessMem {
     }
 }
 
+static HEAP_TRIM_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Registers an allocator-specific thread-local reclaim callback (e.g. `mi_collect(true)`)
+/// invoked by [`trim_process_heap`] and [`trim_process_heap_thorough`].
+pub fn register_heap_trim_hook(hook: fn()) {
+    let _ = HEAP_TRIM_HOOK.set(hook);
+}
+
+#[inline]
+fn run_heap_trim_hook() {
+    if let Some(hook) = HEAP_TRIM_HOOK.get() {
+        hook();
+    }
+}
+
 /// Coalesces free blocks in the default serialized Windows NT process heap and
 /// returns decommittable pages back to the OS.
 ///
@@ -1015,12 +1031,23 @@ impl ProcessMem {
 /// Physical pages held by secondary heaps are reclaimed safely at the kernel
 /// memory-manager level via [`trim_working_set`].
 pub fn trim_process_heap() {
+    run_heap_trim_hook();
     unsafe {
         let h = GetProcessHeap();
         if !h.is_null() {
             let _ = HeapCompact(h, 0);
         }
     }
+}
+
+/// Reclaims allocator pages on the calling thread AND across all persistent Rayon
+/// worker threads, then compacts the default Windows NT process heap.
+/// Intended for background jobs (e.g. after compaction/rebuild), not the UI thread.
+pub fn trim_process_heap_thorough() {
+    if HEAP_TRIM_HOOK.get().is_some() {
+        rayon::broadcast(|_| run_heap_trim_hook());
+    }
+    trim_process_heap();
 }
 
 /// Asks Windows to trim unreferenced working-set pages for this process when idle/hidden.
@@ -1207,5 +1234,11 @@ mod tests {
         assert_eq!(dt.dir_name(0), "");
         assert_eq!(dt.dir_name(1), "");
         assert_eq!(dt.dir_name(999), "");
+    }
+
+    #[test]
+    fn trim_process_heap_and_thorough_do_not_panic() {
+        trim_process_heap();
+        trim_process_heap_thorough();
     }
 }

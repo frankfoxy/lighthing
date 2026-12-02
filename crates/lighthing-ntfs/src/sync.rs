@@ -183,14 +183,29 @@ struct PendingModify {
     last_seen: Instant,
 }
 
+#[inline]
+fn path_key_hash128(s: &str) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x8422_2325_cbf2_9ce4u64 ^ 0x9e37_79b9_7f4a_7c15u64;
+    for &b in s.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = (h2 ^ (b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .rotate_left(13)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    (h1, h2)
+}
+
 /// Core batching, mutation-rate burst cooldown, and per-file modify-debounce state machine
 /// (separated cleanly from Win32 handles so unit tests verify every transition deterministically).
 struct SyncCoordinatorCore {
     policy: SyncThrottlePolicy,
     ignore_prefix: Option<String>,
+    filter: CompiledExclude,
     struct_pending: HashMap<String, (String, StructAction)>,
     modify_pending: HashMap<String, PendingModify>,
-    flushed_live_keys: HashSet<String>,
+    flushed_live_keys: HashSet<(u64, u64)>,
     struct_rate_window: VecDeque<Instant>,
     modify_rate_window: VecDeque<Instant>,
     last_struct_flush: Instant,
@@ -210,13 +225,19 @@ struct FlushedOp {
 }
 
 impl SyncCoordinatorCore {
-    fn new(policy: SyncThrottlePolicy, ignore_dir: Option<&Path>, now: Instant) -> Self {
+    fn new(
+        policy: SyncThrottlePolicy,
+        ignore_dir: Option<&Path>,
+        filter: CompiledExclude,
+        now: Instant,
+    ) -> Self {
         let ignore_prefix = ignore_dir.map(|p| {
             normalize_win_path(&p.to_string_lossy()).to_lowercase()
         });
         Self {
             policy,
             ignore_prefix,
+            filter,
             struct_pending: HashMap::new(),
             modify_pending: HashMap::new(),
             flushed_live_keys: HashSet::new(),
@@ -229,6 +250,21 @@ impl SyncCoordinatorCore {
             events_processed: 0,
             coalesced_saved: 0,
             overflow_count: 0,
+        }
+    }
+
+    fn reset_after_base_swap(&mut self) {
+        self.flushed_live_keys.clear();
+        self.flushed_live_keys.shrink_to_fit();
+        self.maybe_shrink_pending();
+    }
+
+    fn maybe_shrink_pending(&mut self) {
+        if self.struct_pending.is_empty() && self.struct_pending.capacity() > 1024 {
+            self.struct_pending.shrink_to_fit();
+        }
+        if self.modify_pending.is_empty() && self.modify_pending.capacity() > 1024 {
+            self.modify_pending.shrink_to_fit();
         }
     }
 
@@ -268,6 +304,9 @@ impl SyncCoordinatorCore {
         }
         let key = clean.to_lowercase();
         if self.is_ignored_path(&key) {
+            return;
+        }
+        if ev.kind != FsChangeKind::Overflow && self.filter.is_under_excluded_folder(&clean) {
             return;
         }
 
@@ -313,8 +352,8 @@ impl SyncCoordinatorCore {
                     };
                     self.coalesced_saved += 1;
                 } else if self.struct_pending.len() < MAX_PENDING_PATHS {
-                    let fresh_create =
-                        ev.kind == FsChangeKind::Added && !self.flushed_live_keys.contains(&key);
+                    let fresh_create = ev.kind == FsChangeKind::Added
+                        && !self.flushed_live_keys.contains(&path_key_hash128(&key));
                     self.struct_pending.insert(
                         key,
                         (
@@ -421,14 +460,16 @@ impl SyncCoordinatorCore {
         };
 
         let mut flushed = Vec::new();
+        let mut did_flush = false;
         if !self.struct_pending.is_empty()
             && now.duration_since(self.last_struct_flush) >= struct_interval
         {
+            did_flush = true;
             for (key, (path, act)) in self.struct_pending.drain() {
                 match act {
                     StructAction::Upsert { is_renamed_new, .. } => {
                         if self.flushed_live_keys.len() < 65_536 {
-                            self.flushed_live_keys.insert(key);
+                            self.flushed_live_keys.insert(path_key_hash128(&key));
                         }
                         flushed.push(FlushedOp {
                             full_path: path,
@@ -437,7 +478,7 @@ impl SyncCoordinatorCore {
                         });
                     }
                     StructAction::Remove => {
-                        self.flushed_live_keys.remove(&key);
+                        self.flushed_live_keys.remove(&path_key_hash128(&key));
                         flushed.push(FlushedOp {
                             full_path: path,
                             is_remove: true,
@@ -463,6 +504,9 @@ impl SyncCoordinatorCore {
                 }
             })
             .collect();
+        if !ready_keys.is_empty() {
+            did_flush = true;
+        }
         for k in ready_keys {
             if let Some(pm) = self.modify_pending.remove(&k) {
                 flushed.push(FlushedOp {
@@ -472,6 +516,9 @@ impl SyncCoordinatorCore {
                 });
             }
         }
+        if did_flush {
+            self.maybe_shrink_pending();
+        }
 
         (phase, flushed)
     }
@@ -480,6 +527,7 @@ impl SyncCoordinatorCore {
 pub struct LiveSyncHandle {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    reset_live_keys_flag: Arc<AtomicBool>,
     busy_override: Arc<RwLock<Option<SyncPhase>>>,
     rebuild_scanned: Arc<AtomicU64>,
     snapshot: Arc<RwLock<SyncSnapshot>>,
@@ -540,6 +588,7 @@ impl LiveSyncHandle {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let paused_flag = Arc::new(AtomicBool::new(false));
+        let reset_live_keys_flag = Arc::new(AtomicBool::new(false));
         let busy_override = Arc::new(RwLock::new(None));
         let rebuild_scanned = Arc::new(AtomicU64::new(0));
         let recent_changes = Arc::new(Mutex::new((Vec::new(), false)));
@@ -554,6 +603,7 @@ impl LiveSyncHandle {
 
         let stop_bg = Arc::clone(&stop_flag);
         let pause_bg = Arc::clone(&paused_flag);
+        let reset_keys_bg = Arc::clone(&reset_live_keys_flag);
         let busy_bg = Arc::clone(&busy_override);
         let scanned_bg = Arc::clone(&rebuild_scanned);
         let snap_bg = Arc::clone(&snapshot);
@@ -565,6 +615,7 @@ impl LiveSyncHandle {
                 rx,
                 stop_bg,
                 pause_bg,
+                reset_keys_bg,
                 busy_bg,
                 scanned_bg,
                 snap_bg,
@@ -583,6 +634,7 @@ impl LiveSyncHandle {
         Ok(Self {
             stop_flag,
             paused_flag,
+            reset_live_keys_flag,
             busy_override,
             rebuild_scanned,
             snapshot,
@@ -609,6 +661,12 @@ impl LiveSyncHandle {
 
     pub fn is_paused(&self) -> bool {
         self.paused_flag.load(Ordering::Relaxed)
+    }
+
+    /// Signals the background sync coordinator to clear its live key cache and
+    /// compact any high-water pending hash tables after a base index hot-swap.
+    pub fn notify_base_swapped(&self) {
+        self.reset_live_keys_flag.store(true, Ordering::Release);
     }
 
     pub fn set_busy_phase(&self, phase: Option<SyncPhase>) {
@@ -650,6 +708,7 @@ fn run_coordinator_loop(
     rx: Receiver<FsChangeEvent>,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    reset_live_keys_flag: Arc<AtomicBool>,
     busy_override: Arc<RwLock<Option<SyncPhase>>>,
     rebuild_scanned: Arc<AtomicU64>,
     snapshot: Arc<RwLock<SyncSnapshot>>,
@@ -667,7 +726,7 @@ fn run_coordinator_loop(
         let _ = SetThreadPriority(GetCurrentThread(), -1);
     }
     let start_now = Instant::now();
-    let mut core = SyncCoordinatorCore::new(policy, ignore_dir.as_deref(), start_now);
+    let mut core = SyncCoordinatorCore::new(policy, ignore_dir.as_deref(), filter.clone(), start_now);
     let mut cpu_sampler = CpuSampler::new();
     let mut last_cpu_tick = start_now;
     let mut cpu_pct = 0u8;
@@ -677,6 +736,10 @@ fn run_coordinator_loop(
     let mut first_pub = true;
 
     while !stop_flag.load(Ordering::Relaxed) {
+        if reset_live_keys_flag.swap(false, Ordering::AcqRel) {
+            core.reset_after_base_swap();
+            lighthing_core::trim_process_heap();
+        }
         let had_events = match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(first) => {
                 let now = Instant::now();
@@ -1181,7 +1244,7 @@ mod tests {
             cpu_defer_pct: 75,
             idle_compact_secs: 30,
         };
-        let mut core = SyncCoordinatorCore::new(policy, None, t0);
+        let mut core = SyncCoordinatorCore::new(policy, None, CompiledExclude::default(), t0);
 
         // 1. Storm of 60 temp files: Added -> Modified -> Removed coalesced cleanly in RAM!
         for i in 0..60 {
@@ -1276,7 +1339,7 @@ mod tests {
             enable_frn_coalescing: true,
             ..Default::default()
         };
-        let mut core = SyncCoordinatorCore::new(policy, None, t0);
+        let mut core = SyncCoordinatorCore::new(policy, None, CompiledExclude::default(), t0);
 
         // 1. Remove -> Added -> Removed within 250ms must NOT swallow the final Remove
         let lock_a = r"G:\ClaudeDesktop\OfficialCodeConfig\plugins\store\foo.json.lock";
@@ -1474,5 +1537,77 @@ mod tests {
         drop(ov);
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_after_base_swap_and_git_subdir_ingest_filter() {
+        let t0 = Instant::now();
+        let policy = SyncThrottlePolicy::default();
+        let filter = CompiledExclude::from_config(&ExcludeConfig::default());
+        let mut core = SyncCoordinatorCore::new(policy, None, filter, t0);
+
+        // High-churn Git internal temp/objects bursts must be dropped at ingest
+        for i in 0..300 {
+            core.ingest(
+                FsChangeEvent {
+                    full_path: format!(r"D:\repo\.git\lfs\tmp\blob_{i}.tmp"),
+                    kind: FsChangeKind::Added,
+                },
+                t0,
+            );
+            core.ingest(
+                FsChangeEvent {
+                    full_path: format!(r"D:\repo\.git\objects\ab\obj_{i}"),
+                    kind: FsChangeKind::Modified,
+                },
+                t0,
+            );
+        }
+        assert_eq!(core.struct_pending.len(), 0);
+        assert_eq!(core.modify_pending.len(), 0);
+
+        // User files/folders directly under .git MUST still be ingested
+        core.ingest(
+            FsChangeEvent {
+                full_path: r"D:\repo\.git\my_notes.txt".into(),
+                kind: FsChangeKind::Added,
+            },
+            t0,
+        );
+        core.ingest(
+            FsChangeEvent {
+                full_path: r"D:\repo\.git\custom\foo.txt".into(),
+                kind: FsChangeKind::Added,
+            },
+            t0,
+        );
+        let (phase, ops) =
+            core.evaluate_phase_and_flush(t0 + Duration::from_millis(300), 10, false, false);
+        assert_eq!(phase, SyncPhase::Live);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(core.flushed_live_keys.len(), 2);
+
+        // Verify pending maps shrink after high-water burst & reset_after_base_swap clears keys
+        let t1 = t0 + Duration::from_secs(1);
+        for i in 0..2000 {
+            core.ingest(
+                FsChangeEvent {
+                    full_path: format!(r"D:\work\f_{i}.txt"),
+                    kind: FsChangeKind::Added,
+                },
+                t1,
+            );
+        }
+        assert!(core.struct_pending.capacity() > 1024);
+        let (_, ops2) =
+            core.evaluate_phase_and_flush(t1 + Duration::from_secs(40), 10, false, false);
+        assert_eq!(ops2.len(), 2000);
+        assert!(core.struct_pending.is_empty());
+        assert!(core.struct_pending.capacity() <= 1024);
+        assert!(!core.flushed_live_keys.is_empty());
+
+        core.reset_after_base_swap();
+        assert!(core.flushed_live_keys.is_empty());
+        assert_eq!(core.flushed_live_keys.capacity(), 0);
     }
 }
