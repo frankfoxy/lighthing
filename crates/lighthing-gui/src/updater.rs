@@ -12,7 +12,7 @@ use std::sync::{Arc, Once};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, HBRUSH, HFONT,
+    CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT,
 };
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
@@ -31,7 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowTextW, ShowWindow, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW,
     CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW, SW_SHOW,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_NCDESTROY, WM_SIZE, WNDCLASSEXW, WS_BORDER,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_ERASEBKGND, WM_NCDESTROY, WM_SIZE, WNDCLASSEXW,
+    WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP,
     WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
@@ -1458,6 +1459,17 @@ unsafe extern "system" fn update_dlg_proc(
                     mmi.ptMinTrackSize.y = scale(360, dpi);
                 }
                 0
+            }
+            WM_ERASEBKGND => {
+                if let Ok(st) = rc.try_borrow() {
+                    if !st.brush_bg.is_null() {
+                        let mut rc_client: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut rc_client);
+                        FillRect(wparam as HDC, &rc_client, st.brush_bg);
+                        return 1;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CTLCOLORDLG => {
                 if let Ok(st) = rc.try_borrow() {

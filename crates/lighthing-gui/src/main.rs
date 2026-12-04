@@ -21,6 +21,31 @@ mod video;
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// Exact `mi_option_e` indices for bundled mimalloc v3 (libmimalloc-sys 0.1.49).
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+const MI_OPTION_ARENA_PURGE_MULT: libmimalloc_sys::mi_option_t = 24;
+const MI_OPTION_PAGE_RECLAIM_ON_FREE: libmimalloc_sys::mi_option_t = 35;
+const MI_OPTION_PAGE_FULL_RETAIN: libmimalloc_sys::mi_option_t = 36;
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
+const MI_OPTION_ARENA_MAX_OBJECT_SIZE: libmimalloc_sys::mi_option_t = 45;
+
+fn configure_mimalloc_for_desktop() {
+    unsafe {
+        // Decommit freed arena pages immediately instead of mimalloc v3's 1000ms server default.
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_PURGE_MULT, 1);
+        // Commit medium (512 KiB) & large (4 MiB) pages on demand in 64 KiB slices
+        // rather than eagerly committing 4 MiB per size class per Rayon worker thread.
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        // Do not retain empty pages per size class per thread; allow cross-thread reclamation.
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_FULL_RETAIN, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_RECLAIM_ON_FREE, 1);
+        // Route objects > 512 KiB directly to OS VirtualAlloc/VirtualFree (0ms decommit),
+        // matching Windows NT Heap's large-block behavior for transient search/compact Vecs.
+        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_MAX_OBJECT_SIZE, 512);
+    }
+}
+
 fn collect_mimalloc_heap() {
     unsafe {
         libmimalloc_sys::mi_collect(true);
@@ -110,30 +135,32 @@ use windows_sys::Win32::UI::Shell::{
     SetWindowSubclass, ShellExecuteExW, BROWSEINFOW, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CallNextHookEx, CheckMenuItem, CheckMenuRadioItem, CreateMenu,
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EndMenu, FindWindowW, GetAncestor, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMenuItemCount, GetMenuItemInfoW, GetMessageW, GetParent, GetSubMenu,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, InsertMenuItemW, IsIconic,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow,
-    TrackPopupMenu, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint,
-    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA,
-    HHOOK, HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE,
-    IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MENUITEMINFOW, MFT_RIGHTJUSTIFY,
+    AppendMenuW, BeginDeferWindowPos, BringWindowToTop, CallNextHookEx, CheckMenuItem,
+    CheckMenuRadioItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DeferWindowPos, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndDeferWindowPos,
+    EndMenu, FindWindowW, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetMenuItemCount, GetMenuItemInfoW, GetMessageW, GetParent, GetSubMenu, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, InsertMenuItemW, IsIconic, IsWindowVisible, IsZoomed,
+    KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
+    TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, HDWP, HHOOK, HICON,
+    HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE, IDYES,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MENUITEMINFOW, MFT_RIGHTJUSTIFY,
     MFT_STRING, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MIIM_SUBMENU, MSG, MSGF_MENU, SIZE_MAXIMIZED,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, WH_MSGFILTER, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_NOTIFY,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_LEFTALIGN,
+    TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WH_MSGFILTER, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_NCLBUTTONDOWN, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use config::{
@@ -361,6 +388,12 @@ const WM_MUTATION_DONE: u32 = WM_APP + 13;
 const WM_RENAME_DONE: u32 = WM_APP + 14;
 const WM_WSL_SCAN_READY: u32 = WM_APP + 15;
 const WM_WSL_DELETE_PROGRESS: u32 = WM_APP + 16;
+const WM_DEFERRED_REPAINT: u32 = WM_APP + 26;
+const TTM_POP: u32 = 0x041C;
+const DEFER_FIT_PATH: u32 = 1 << 0;
+const DEFER_INVALIDATE_LIST: u32 = 1 << 1;
+const DEFER_REDRAW_MAIN: u32 = 1 << 2;
+const DEFER_FRAMECHANGED: u32 = 1 << 3;
 const FAST_PREVIEW_CAP: usize = 128;
 const VIRTUAL_ID_CAP: usize = 250_000;
 
@@ -408,6 +441,7 @@ const SUBCLASS_MAIN_LIST: usize = 4;
 #[derive(Clone, Copy)]
 struct GuiChrome {
     hwnd_main: HWND,
+    hwnd_list: HWND,
     hwnd_header: HWND,
     font: HFONT,
     pal: ThemePalette,
@@ -424,6 +458,7 @@ impl GuiChrome {
     fn empty() -> Self {
         Self {
             hwnd_main: null_mut(),
+            hwnd_list: null_mut(),
             hwnd_header: null_mut(),
             font: null_mut(),
             pal: ThemePalette::for_mode(false, HighlightStyle::BoldSubtle),
@@ -442,7 +477,66 @@ struct GuiApp {
     state: RefCell<GuiState>,
     chrome: Rc<Cell<GuiChrome>>,
     list_paint_depth: Rc<Cell<u32>>,
+    pending_defer_flags: Rc<Cell<u32>>,
+    in_deferred_repaint: Cell<bool>,
+    paint_retry_count: Cell<u8>,
     suppress_en_change: Rc<Cell<bool>>,
+}
+
+const MAX_CONSECUTIVE_PAINT_RETRIES: u8 = 2;
+
+fn merge_defer_flags(cell: &Cell<u32>, flags: u32) -> bool {
+    if flags == 0 {
+        return false;
+    }
+    let prev = cell.get();
+    cell.set(prev | flags);
+    prev == 0
+}
+
+fn try_consume_paint_retry(in_deferred: &Cell<bool>, retry_count: &Cell<u8>) -> bool {
+    if in_deferred.get() {
+        return false;
+    }
+    let cur = retry_count.get();
+    if cur >= MAX_CONSECUTIVE_PAINT_RETRIES {
+        return false;
+    }
+    retry_count.set(cur + 1);
+    true
+}
+
+unsafe fn schedule_deferred_repaint(hwnd_main: HWND, flags_cell: &Cell<u32>, flags: u32) {
+    if !hwnd_main.is_null() && merge_defer_flags(flags_cell, flags) {
+        PostMessageW(hwnd_main, WM_DEFERRED_REPAINT, 0, 0);
+    }
+}
+
+unsafe fn schedule_paint_retry(hwnd_main: HWND, app: &GuiApp, flags: u32) {
+    if !hwnd_main.is_null() && try_consume_paint_retry(&app.in_deferred_repaint, &app.paint_retry_count) {
+        schedule_deferred_repaint(hwnd_main, &app.pending_defer_flags, flags);
+    }
+}
+
+struct DeferredRepaintGuard<'a>(&'a Cell<bool>, bool);
+
+impl<'a> DeferredRepaintGuard<'a> {
+    fn enter(cell: &'a Cell<bool>) -> Self {
+        let prev = cell.replace(true);
+        Self(cell, prev)
+    }
+}
+
+impl Drop for DeferredRepaintGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+unsafe fn dismiss_splitter_tip(hwnd_tip: HWND) {
+    if !hwnd_tip.is_null() {
+        SendMessageW(hwnd_tip, TTM_POP, 0, 0);
+    }
 }
 
 struct SuppressEnChangeGuard(Rc<Cell<bool>>, bool);
@@ -866,7 +960,7 @@ struct GuiState {
     splitter_drag_start_w: i32,
     splitter_drag_start_h: i32,
     chrome: Rc<Cell<GuiChrome>>,
-    list_paint_depth: Rc<Cell<u32>>,
+    pending_defer_flags: Rc<Cell<u32>>,
     suppress_en_change: Rc<Cell<bool>>,
     hist_btn_hot: bool,
     hist_btn_tracking: bool,
@@ -893,6 +987,7 @@ impl GuiState {
     fn sync_chrome(&self) {
         self.chrome.set(GuiChrome {
             hwnd_main: self.hwnd_main,
+            hwnd_list: self.hwnd_list,
             hwnd_header: self.hwnd_header,
             font: self.font,
             pal: self.pal,
@@ -969,14 +1064,10 @@ impl GuiState {
         }
         update_status_bar_icon(self);
         unsafe {
-            SetWindowPos(
+            schedule_deferred_repaint(
                 self.hwnd_main,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                &self.pending_defer_flags,
+                DEFER_FRAMECHANGED | DEFER_REDRAW_MAIN,
             );
             layout_menubar_items(self);
             if !self.hwnd_menubar.is_null() {
@@ -998,6 +1089,9 @@ impl GuiState {
             }
             if !self.hwnd_hist_btn.is_null() {
                 InvalidateRect(self.hwnd_hist_btn, null(), 0);
+            }
+            if !self.hwnd_update_btn.is_null() {
+                InvalidateRect(self.hwnd_update_btn, null(), 0);
             }
             if !self.hwnd_status.is_null() {
                 InvalidateRect(self.hwnd_status, null(), 0);
@@ -1059,8 +1153,17 @@ impl GuiState {
         }
         layout_children(self);
         unsafe {
+            if !self.hwnd_edit.is_null() {
+                InvalidateRect(self.hwnd_edit, null(), 1);
+            }
             if !self.hwnd_list.is_null() {
                 InvalidateRect(self.hwnd_list, null(), 1);
+            }
+            if !self.hwnd_header.is_null() {
+                InvalidateRect(self.hwnd_header, null(), 1);
+            }
+            if !self.hwnd_splitter.is_null() {
+                InvalidateRect(self.hwnd_splitter, null(), 1);
             }
             if !self.hwnd_filter.is_null() {
                 InvalidateRect(self.hwnd_filter, null(), 1);
@@ -1074,6 +1177,14 @@ impl GuiState {
             if !self.hwnd_hist_btn.is_null() {
                 InvalidateRect(self.hwnd_hist_btn, null(), 0);
             }
+            if !self.hwnd_update_btn.is_null() {
+                InvalidateRect(self.hwnd_update_btn, null(), 0);
+            }
+            schedule_deferred_repaint(
+                self.hwnd_main,
+                &self.pending_defer_flags,
+                DEFER_REDRAW_MAIN,
+            );
         }
         if let Some(o) = self.osd.as_mut() {
             o.invalidate_cache();
@@ -3041,9 +3152,9 @@ unsafe extern "system" fn menubar_wnd_proc(
                 0
             }
             WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
                 if let Ok(st) = app.state.try_borrow() {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let hdc = BeginPaint(hwnd, &mut ps);
                     let mut cr: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut cr);
                     let w = (cr.right - cr.left).max(1);
@@ -3129,8 +3240,13 @@ unsafe extern "system" fn menubar_wnd_proc(
                     SelectObject(mem_dc, old_bmp);
                     DeleteObject(bmp as _);
                     DeleteDC(mem_dc);
-                    EndPaint(hwnd, &ps);
+                    if !app.in_deferred_repaint.get() {
+                        app.paint_retry_count.set(0);
+                    }
+                } else {
+                    schedule_paint_retry(GetParent(hwnd), &app, DEFER_REDRAW_MAIN);
                 }
+                EndPaint(hwnd, &ps);
                 0
             }
             WM_MOUSEMOVE => {
@@ -3234,32 +3350,15 @@ fn layout_children(st: &mut GuiState) {
         let main_x = dock.main_x;
         let main_w = dock.main_w;
 
-        if !st.hwnd_menubar.is_null() {
-            if st.cfg.show_menu_bar {
-                ShowWindow(st.hwnd_menubar, SW_SHOW);
-                MoveWindow(st.hwnd_menubar, main_x, 0, main_w, menu_h, 1);
-                layout_menubar_items(st);
-                InvalidateRect(st.hwnd_menubar, null(), 0);
-            } else {
-                ShowWindow(st.hwnd_menubar, SW_HIDE);
-            }
-        }
-
         let filter_w = if st.cfg.show_filter_bar {
             scale(120, dpi)
         } else {
             0
         };
-        if !st.hwnd_chip.is_null() {
-            ShowWindow(st.hwnd_chip, SW_HIDE);
-        }
 
         let edit_x = if !st.cfg.show_filter_bar {
-            ShowWindow(st.hwnd_filter, SW_HIDE);
             main_x + pad
         } else if st.cfg.filter_position == SidePos::Left {
-            ShowWindow(st.hwnd_filter, SW_SHOW);
-            MoveWindow(st.hwnd_filter, main_x + pad, search_y, filter_w, scale(260, dpi), 1);
             main_x + pad * 2 + filter_w
         } else {
             main_x + pad
@@ -3329,79 +3428,147 @@ fn layout_children(st: &mut GuiState) {
         }
 
         let edit_w = (total_edit_w - hist_w - tags_w).max(scale(100, dpi));
-        MoveWindow(st.hwnd_edit, edit_x, search_y, edit_w, top_h, 1);
-
-        if !st.hwnd_tag_strip.is_null() {
-            if tags_w > 0 {
-                ShowWindow(st.hwnd_tag_strip, SW_SHOW);
-                MoveWindow(st.hwnd_tag_strip, edit_x + edit_w, search_y, tags_w, top_h, 1);
-                InvalidateRect(st.hwnd_tag_strip, null(), 0);
-            } else {
-                ShowWindow(st.hwnd_tag_strip, SW_HIDE);
-            }
-        }
-        if !st.hwnd_hist_btn.is_null() {
-            ShowWindow(st.hwnd_hist_btn, SW_SHOW);
-            MoveWindow(st.hwnd_hist_btn, edit_x + edit_w + tags_w, search_y, hist_w, top_h, 1);
-            InvalidateRect(st.hwnd_hist_btn, null(), 0);
-        }
-        if !st.hwnd_update_btn.is_null() {
-            if update_btn_w > 0 {
-                let ux = edit_x + edit_w + tags_w + hist_w + update_gap;
-                ShowWindow(st.hwnd_update_btn, SW_SHOW);
-                MoveWindow(st.hwnd_update_btn, ux, search_y, update_btn_w, top_h, 1);
-                InvalidateRect(st.hwnd_update_btn, null(), 0);
-            } else {
-                ShowWindow(st.hwnd_update_btn, SW_HIDE);
-            }
-        }
-        if st.cfg.show_filter_bar && st.cfg.filter_position == SidePos::Right {
-            let right_edge_x = edit_x + edit_w + tags_w + hist_w + update_gap + update_btn_w;
-            ShowWindow(st.hwnd_filter, SW_SHOW);
-            MoveWindow(st.hwnd_filter, pad + right_edge_x, search_y, filter_w, scale(260, dpi), 1);
-        }
-
-        if !st.hwnd_splitter.is_null() {
-            ShowWindow(st.hwnd_splitter, SW_SHOW);
-        }
-        let move_nocopy = |hwnd: HWND, x: i32, y: i32, cw: i32, ch: i32| {
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                x,
-                y,
-                cw,
-                ch,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            );
-        };
-
-        if let Some((px, py, pw, ph)) = dock.preview_rect {
-            if let Some(p) = &st.preview {
-                p.set_visible(true);
-                p.resize(px, py, pw, ph);
-            }
-        } else if let Some(p) = &st.preview {
-            p.set_visible(false);
-        }
-
-        if !st.hwnd_splitter.is_null() {
-            let (sx, sy, sw, sh) = dock.splitter_rect;
-            move_nocopy(st.hwnd_splitter, sx, sy, sw, sh);
-            InvalidateRect(st.hwnd_splitter, null(), 0);
-        }
-
         let target_list_h = if st.cfg.preview_side == PreviewDock::Bottom {
             (dock.splitter_rect.1 - list_y).max(scale(60, dpi))
         } else {
             list_h
         };
-        move_nocopy(st.hwnd_list, main_x, list_y, main_w, target_list_h);
-        auto_fit_path_column(st);
+        let preview_hwnd = st.preview.as_ref().map_or(null_mut(), |p| p.hwnd());
+
+        let mut hdwp: HDWP = BeginDeferWindowPos(11);
+        let show_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW;
+        let hide_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW;
+        let defer_pos = |hdwp: &mut HDWP, hwnd: HWND, x: i32, y: i32, cw: i32, ch: i32, flags: u32| {
+            if hwnd.is_null() {
+                return;
+            }
+            if !hdwp.is_null() {
+                let next = DeferWindowPos(*hdwp, hwnd, null_mut(), x, y, cw, ch, flags);
+                if !next.is_null() {
+                    *hdwp = next;
+                    return;
+                }
+                *hdwp = null_mut();
+            }
+            SetWindowPos(hwnd, null_mut(), x, y, cw, ch, flags);
+        };
+
+        if st.cfg.show_menu_bar {
+            defer_pos(&mut hdwp, st.hwnd_menubar, main_x, 0, main_w, menu_h, show_flags);
+        } else {
+            defer_pos(&mut hdwp, st.hwnd_menubar, 0, 0, 0, 0, hide_flags);
+        }
+        defer_pos(&mut hdwp, st.hwnd_chip, 0, 0, 0, 0, hide_flags);
+
+        if !st.cfg.show_filter_bar {
+            defer_pos(&mut hdwp, st.hwnd_filter, 0, 0, 0, 0, hide_flags);
+        } else if st.cfg.filter_position == SidePos::Left {
+            defer_pos(
+                &mut hdwp,
+                st.hwnd_filter,
+                main_x + pad,
+                search_y,
+                filter_w,
+                scale(260, dpi),
+                show_flags,
+            );
+        } else {
+            let right_edge_x = edit_x + edit_w + tags_w + hist_w + update_gap + update_btn_w;
+            defer_pos(
+                &mut hdwp,
+                st.hwnd_filter,
+                pad + right_edge_x,
+                search_y,
+                filter_w,
+                scale(260, dpi),
+                show_flags,
+            );
+        }
+
+        defer_pos(&mut hdwp, st.hwnd_edit, edit_x, search_y, edit_w, top_h, show_flags);
+        if tags_w > 0 {
+            defer_pos(
+                &mut hdwp,
+                st.hwnd_tag_strip,
+                edit_x + edit_w,
+                search_y,
+                tags_w,
+                top_h,
+                show_flags,
+            );
+        } else {
+            defer_pos(&mut hdwp, st.hwnd_tag_strip, 0, 0, 0, 0, hide_flags);
+        }
+        defer_pos(
+            &mut hdwp,
+            st.hwnd_hist_btn,
+            edit_x + edit_w + tags_w,
+            search_y,
+            hist_w,
+            top_h,
+            show_flags,
+        );
+        if update_btn_w > 0 {
+            let ux = edit_x + edit_w + tags_w + hist_w + update_gap;
+            defer_pos(
+                &mut hdwp,
+                st.hwnd_update_btn,
+                ux,
+                search_y,
+                update_btn_w,
+                top_h,
+                show_flags,
+            );
+        } else {
+            defer_pos(&mut hdwp, st.hwnd_update_btn, 0, 0, 0, 0, hide_flags);
+        }
+
+        if let Some((px, py, pw, ph)) = dock.preview_rect {
+            defer_pos(&mut hdwp, preview_hwnd, px, py, pw, ph, show_flags);
+        } else {
+            if let Some(p) = &st.preview {
+                p.hide_tooltip();
+            }
+            defer_pos(&mut hdwp, preview_hwnd, 0, 0, 0, 0, hide_flags);
+        }
+
+        let (sx, sy, sw, sh) = dock.splitter_rect;
+        defer_pos(&mut hdwp, st.hwnd_splitter, sx, sy, sw, sh, show_flags);
+        defer_pos(&mut hdwp, st.hwnd_list, main_x, list_y, main_w, target_list_h, show_flags);
 
         if st.cfg.show_status_bar {
-            ShowWindow(st.hwnd_status, SW_SHOW);
-            MoveWindow(st.hwnd_status, 0, h - status_h, w, status_h, 1);
+            defer_pos(&mut hdwp, st.hwnd_status, 0, h - status_h, w, status_h, show_flags);
+        } else {
+            defer_pos(&mut hdwp, st.hwnd_status, 0, 0, 0, 0, hide_flags);
+        }
+
+        if !hdwp.is_null() {
+            EndDeferWindowPos(hdwp);
+        }
+
+        if st.cfg.show_menu_bar && !st.hwnd_menubar.is_null() {
+            layout_menubar_items(st);
+            InvalidateRect(st.hwnd_menubar, null(), 0);
+        }
+        if !st.hwnd_tag_strip.is_null() && tags_w > 0 {
+            InvalidateRect(st.hwnd_tag_strip, null(), 0);
+        }
+        if !st.hwnd_hist_btn.is_null() {
+            InvalidateRect(st.hwnd_hist_btn, null(), 0);
+        }
+        if !st.hwnd_update_btn.is_null() && update_btn_w > 0 {
+            InvalidateRect(st.hwnd_update_btn, null(), 0);
+        }
+        if !st.hwnd_splitter.is_null() {
+            InvalidateRect(st.hwnd_splitter, null(), 0);
+        }
+        if dock.preview_rect.is_some() && !preview_hwnd.is_null() {
+            InvalidateRect(preview_hwnd, null(), 0);
+        }
+        if !st.hwnd_list.is_null() {
+            InvalidateRect(st.hwnd_list, null(), 0);
+        }
+        if st.cfg.show_status_bar {
             if !st.hwnd_status_tip.is_null() {
                 let rects = status_part_rects(w, status_h, dpi);
                 for (i, rc_part) in rects.iter().enumerate().skip(1) {
@@ -3419,33 +3586,45 @@ fn layout_children(st: &mut GuiState) {
                 }
             }
             InvalidateRect(st.hwnd_status, null(), 0);
-        } else {
-            ShowWindow(st.hwnd_status, SW_HIDE);
+        }
+        if st.cfg.preview_auto_fit_path && !st.hwnd_list.is_null() {
+            schedule_deferred_repaint(st.hwnd_main, &st.pending_defer_flags, DEFER_FIT_PATH);
         }
     }
 }
 
-fn auto_fit_path_column(st: &GuiState) {
-    if !st.cfg.preview_auto_fit_path || st.hwnd_list.is_null() {
-        return;
-    }
-    unsafe {
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(st.hwnd_list, &mut rc);
-        let client_w = rc.right - rc.left;
-        if client_w <= 0 {
+unsafe fn apply_auto_fit_path_column(app: &Rc<GuiApp>) {
+    let cur_flags = app.pending_defer_flags.get();
+    app.pending_defer_flags.set(cur_flags & !DEFER_FIT_PATH);
+
+    let targets = {
+        let Ok(st) = app.state.try_borrow() else {
+            return;
+        };
+        if !st.cfg.preview_auto_fit_path || st.hwnd_list.is_null() || st.hwnd_main.is_null() {
             return;
         }
-        let mut used = 0i32;
-        for col_idx in 0..4usize {
-            let w = SendMessageW(st.hwnd_list, LVM_GETCOLUMNWIDTH, col_idx, 0) as i32;
-            if w > 0 {
-                used += w;
-            }
+        (st.hwnd_list, st.hwnd_main)
+    };
+    let (hwnd_list, hwnd_main) = targets;
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd_list, &mut rc);
+    let client_w = rc.right - rc.left;
+    if client_w <= 0 {
+        return;
+    }
+    let mut used = 0i32;
+    for col_idx in 0..4usize {
+        let w = SendMessageW(hwnd_list, LVM_GETCOLUMNWIDTH, col_idx, 0) as i32;
+        if w > 0 {
+            used += w;
         }
-        let dpi = window_dpi(st.hwnd_main);
-        let path_w = (client_w - used).max(scale(220, dpi));
-        SendMessageW(st.hwnd_list, LVM_SETCOLUMNWIDTH, 4, path_w as LPARAM);
+    }
+    let dpi = window_dpi(hwnd_main);
+    let path_w = (client_w - used).max(scale(220, dpi));
+    let cur_w = SendMessageW(hwnd_list, LVM_GETCOLUMNWIDTH, 4, 0) as i32;
+    if cur_w != path_w {
+        SendMessageW(hwnd_list, LVM_SETCOLUMNWIDTH, 4, path_w as LPARAM);
     }
 }
 
@@ -3551,179 +3730,190 @@ fn refresh_preview_now(st: &mut GuiState, force_reload: bool) {
     }
 }
 
-fn set_preview_panel_visible(st: &mut GuiState, show: bool) {
-    if st.cfg.show_preview_panel == show {
-        layout_children(st);
-        return;
+fn set_preview_panel_visible(app: &Rc<GuiApp>, show: bool) {
+    enum TogglePlan {
+        AlreadyMatched(HWND),
+        Apply {
+            hwnd_main: HWND,
+            swp_main: Option<(i32, i32, i32, i32, u32)>,
+        },
     }
-    st.cfg.show_preview_panel = show;
-    st.save_config();
 
-    unsafe {
-        let dpi = window_dpi(st.hwnd_main);
-        if IsZoomed(st.hwnd_main) == 0 && IsWindowVisible(st.hwnd_main) != 0 {
-            let mut wr: RECT = std::mem::zeroed();
-            if GetWindowRect(st.hwnd_main, &mut wr) != 0 {
-                let cur_w = wr.right - wr.left;
-                let cur_h = wr.bottom - wr.top;
-                let mon = MonitorFromWindow(st.hwnd_main, MONITOR_DEFAULTTONEAREST);
-                let mut mi: MONITORINFO = std::mem::zeroed();
-                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                let has_mi = GetMonitorInfoW(mon, &mut mi) != 0;
-                if show {
-                    st.pre_preview_window_rect = Some((wr.left, wr.top, cur_w, cur_h));
-                    match st.cfg.preview_side {
-                        PreviewDock::Left => {
-                            let add_w = scale(st.cfg.preview_panel_width, dpi);
-                            let new_x = if has_mi {
-                                (wr.left - add_w).max(mi.rcWork.left)
-                            } else {
-                                wr.left - add_w
-                            };
-                            let mut target_w = cur_w + add_w;
-                            if has_mi {
-                                target_w = target_w.min((mi.rcWork.right - new_x).max(cur_w));
-                            }
-                            SetWindowPos(
-                                st.hwnd_main,
-                                null_mut(),
-                                new_x,
-                                wr.top,
-                                target_w,
-                                cur_h,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                        PreviewDock::Right => {
-                            let add_w = scale(st.cfg.preview_panel_width, dpi);
-                            let mut target_w = cur_w + add_w;
-                            if has_mi {
-                                let max_right_w = (mi.rcWork.right - wr.left).max(cur_w);
-                                target_w = target_w.min(max_right_w);
-                            }
-                            SetWindowPos(
-                                st.hwnd_main,
-                                null_mut(),
-                                0,
-                                0,
-                                target_w,
-                                cur_h,
-                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                        PreviewDock::Bottom => {
-                            let add_h = scale(st.cfg.preview_panel_height, dpi);
-                            let mut new_y = wr.top;
-                            let mut target_h = cur_h + add_h;
-                            if has_mi {
-                                if wr.top + target_h > mi.rcWork.bottom {
-                                    new_y = (mi.rcWork.bottom - target_h).max(mi.rcWork.top);
+    let plan = {
+        let mut st = app.state.borrow_mut();
+        unsafe {
+            dismiss_splitter_tip(st.hwnd_splitter_tip);
+        }
+        hide_search_tip(&mut st);
+
+        if st.cfg.show_preview_panel == show {
+            layout_children(&mut st);
+            TogglePlan::AlreadyMatched(st.hwnd_main)
+        } else {
+            st.cfg.show_preview_panel = show;
+            st.save_config();
+
+            let mut swp_main: Option<(i32, i32, i32, i32, u32)> = None;
+            unsafe {
+                let dpi = window_dpi(st.hwnd_main);
+                if IsZoomed(st.hwnd_main) == 0 && IsWindowVisible(st.hwnd_main) != 0 {
+                    let mut wr: RECT = std::mem::zeroed();
+                    if GetWindowRect(st.hwnd_main, &mut wr) != 0 {
+                        let cur_w = wr.right - wr.left;
+                        let cur_h = wr.bottom - wr.top;
+                        let mon = MonitorFromWindow(st.hwnd_main, MONITOR_DEFAULTTONEAREST);
+                        let mut mi: MONITORINFO = std::mem::zeroed();
+                        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                        let has_mi = GetMonitorInfoW(mon, &mut mi) != 0;
+                        let base_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+                        if show {
+                            st.pre_preview_window_rect = Some((wr.left, wr.top, cur_w, cur_h));
+                            match st.cfg.preview_side {
+                                PreviewDock::Left => {
+                                    let add_w = scale(st.cfg.preview_panel_width, dpi);
+                                    let new_x = if has_mi {
+                                        (wr.left - add_w).max(mi.rcWork.left)
+                                    } else {
+                                        wr.left - add_w
+                                    };
+                                    let mut target_w = cur_w + add_w;
+                                    if has_mi {
+                                        target_w =
+                                            target_w.min((mi.rcWork.right - new_x).max(cur_w));
+                                    }
+                                    swp_main = Some((new_x, wr.top, target_w, cur_h, base_flags));
                                 }
-                                target_h = target_h.min((mi.rcWork.bottom - new_y).max(cur_h));
+                                PreviewDock::Right => {
+                                    let add_w = scale(st.cfg.preview_panel_width, dpi);
+                                    let mut target_w = cur_w + add_w;
+                                    if has_mi {
+                                        let max_right_w = (mi.rcWork.right - wr.left).max(cur_w);
+                                        target_w = target_w.min(max_right_w);
+                                    }
+                                    swp_main = Some((0, 0, target_w, cur_h, base_flags | SWP_NOMOVE));
+                                }
+                                PreviewDock::Bottom => {
+                                    let add_h = scale(st.cfg.preview_panel_height, dpi);
+                                    let mut new_y = wr.top;
+                                    let mut target_h = cur_h + add_h;
+                                    if has_mi {
+                                        if wr.top + target_h > mi.rcWork.bottom {
+                                            new_y =
+                                                (mi.rcWork.bottom - target_h).max(mi.rcWork.top);
+                                        }
+                                        target_h =
+                                            target_h.min((mi.rcWork.bottom - new_y).max(cur_h));
+                                    }
+                                    swp_main = Some((wr.left, new_y, cur_w, target_h, base_flags));
+                                }
                             }
-                            SetWindowPos(
-                                st.hwnd_main,
-                                null_mut(),
-                                wr.left,
-                                new_y,
-                                cur_w,
-                                target_h,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
+                        } else if let Some((ox, oy, ow, oh)) = st.pre_preview_window_rect.take() {
+                            swp_main = Some((
+                                ox,
+                                oy,
+                                ow.max(scale(420, dpi)),
+                                oh.max(scale(260, dpi)),
+                                base_flags,
+                            ));
+                        } else {
+                            match st.cfg.preview_side {
+                                PreviewDock::Left => {
+                                    let rem_w = (cur_w - scale(st.cfg.preview_panel_width, dpi))
+                                        .max(scale(420, dpi));
+                                    let delta = cur_w - rem_w;
+                                    if delta > 0 {
+                                        swp_main = Some((
+                                            wr.left + delta,
+                                            wr.top,
+                                            rem_w,
+                                            cur_h,
+                                            base_flags,
+                                        ));
+                                    }
+                                }
+                                PreviewDock::Right => {
+                                    let rem_w = (cur_w - scale(st.cfg.preview_panel_width, dpi))
+                                        .max(scale(420, dpi));
+                                    if rem_w < cur_w {
+                                        swp_main = Some((
+                                            0,
+                                            0,
+                                            rem_w,
+                                            cur_h,
+                                            base_flags | SWP_NOMOVE,
+                                        ));
+                                    }
+                                }
+                                PreviewDock::Bottom => {
+                                    let rem_h = (cur_h - scale(st.cfg.preview_panel_height, dpi))
+                                        .max(scale(260, dpi));
+                                    if rem_h < cur_h {
+                                        swp_main = Some((
+                                            0,
+                                            0,
+                                            cur_w,
+                                            rem_h,
+                                            base_flags | SWP_NOMOVE,
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
-                } else if let Some((ox, oy, ow, oh)) = st.pre_preview_window_rect.take() {
-                    SetWindowPos(
-                        st.hwnd_main,
-                        null_mut(),
-                        ox,
-                        oy,
-                        ow.max(scale(420, dpi)),
-                        oh.max(scale(260, dpi)),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                } else {
-                    match st.cfg.preview_side {
-                        PreviewDock::Left => {
-                            let rem_w = (cur_w - scale(st.cfg.preview_panel_width, dpi))
-                                .max(scale(420, dpi));
-                            let delta = cur_w - rem_w;
-                            if delta > 0 {
-                                SetWindowPos(
-                                    st.hwnd_main,
-                                    null_mut(),
-                                    wr.left + delta,
-                                    wr.top,
-                                    rem_w,
-                                    cur_h,
-                                    SWP_NOZORDER | SWP_NOACTIVATE,
-                                );
-                            }
-                        }
-                        PreviewDock::Right => {
-                            let rem_w = (cur_w - scale(st.cfg.preview_panel_width, dpi))
-                                .max(scale(420, dpi));
-                            if rem_w < cur_w {
-                                SetWindowPos(
-                                    st.hwnd_main,
-                                    null_mut(),
-                                    0,
-                                    0,
-                                    rem_w,
-                                    cur_h,
-                                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                                );
-                            }
-                        }
-                        PreviewDock::Bottom => {
-                            let rem_h = (cur_h - scale(st.cfg.preview_panel_height, dpi))
-                                .max(scale(260, dpi));
-                            if rem_h < cur_h {
-                                SetWindowPos(
-                                    st.hwnd_main,
-                                    null_mut(),
-                                    0,
-                                    0,
-                                    cur_w,
-                                    rem_h,
-                                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                                );
-                            }
-                        }
-                    }
+                } else if !show {
+                    st.pre_preview_window_rect = None;
                 }
             }
-        } else if !show {
-            st.pre_preview_window_rect = None;
-        }
-    }
 
-    if !show {
-        if let Some(p) = st.preview.as_mut() {
-            p.unload_and_shutdown();
+            if !show {
+                if let Some(p) = st.preview.as_mut() {
+                    p.unload_and_shutdown();
+                }
+                unsafe {
+                    let _ = SetTimer(st.hwnd_main, TIMER_IDLE_RECLAIM, 600, None);
+                }
+                trim_process_heap();
+            }
+
+            TogglePlan::Apply {
+                hwnd_main: st.hwnd_main,
+                swp_main,
+            }
         }
-        unsafe {
-            let _ = SetTimer(st.hwnd_main, TIMER_IDLE_RECLAIM, 600, None);
+    };
+
+    match plan {
+        TogglePlan::AlreadyMatched(_hwnd_main) => unsafe {
+            apply_auto_fit_path_column(app);
+        },
+        TogglePlan::Apply { hwnd_main, swp_main } => {
+            unsafe {
+                if let Some((nx, ny, nw, nh, flags)) = swp_main {
+                    SetWindowPos(hwnd_main, null_mut(), nx, ny, nw, nh, flags);
+                }
+                {
+                    let mut st = app.state.borrow_mut();
+                    layout_children(&mut st);
+                }
+                apply_auto_fit_path_column(app);
+                RedrawWindow(
+                    hwnd_main,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
+            let mut st = app.state.borrow_mut();
+            sync_menu_checks(&st);
+            if show {
+                unsafe {
+                    let _ = KillTimer(st.hwnd_main, TIMER_IDLE_RECLAIM);
+                }
+                refresh_preview_now(&mut st, true);
+            } else {
+                update_status_bar(&mut st);
+            }
         }
-        trim_process_heap();
-    }
-    layout_children(st);
-    unsafe {
-        RedrawWindow(
-            st.hwnd_main,
-            null(),
-            null_mut(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-        );
-    }
-    sync_menu_checks(st);
-    if show {
-        unsafe {
-            let _ = KillTimer(st.hwnd_main, TIMER_IDLE_RECLAIM);
-        }
-        refresh_preview_now(st, true);
-    } else {
-        update_status_bar(st);
     }
 }
 
@@ -4926,14 +5116,45 @@ unsafe fn list_subitem_cell_rect(
     Some(row_rc)
 }
 
-fn draw_highlighted_subitem(
-    st: &mut GuiState,
-    hdc: HDC,
+unsafe fn list_label_highlight_rect(
+    hwnd_list: HWND,
+    hwnd_main: HWND,
     row: usize,
     col: i32,
+) -> Option<(RECT, bool)> {
+    if hwnd_list.is_null() {
+        return None;
+    }
+    let dpi = window_dpi(hwnd_main);
+    let mut rc: RECT = std::mem::zeroed();
+    rc.left = LVIR_LABEL as i32;
+    if col == 0 {
+        if SendMessageW(hwnd_list, LVM_GETITEMRECT, row, &mut rc as *mut _ as LPARAM) == 0 {
+            return None;
+        }
+    } else {
+        rc.top = col;
+        if SendMessageW(hwnd_list, LVM_GETSUBITEMRECT, row, &mut rc as *mut _ as LPARAM) == 0 {
+            return None;
+        }
+        rc.left += scale(6, dpi);
+    }
+    rc.right -= scale(4, dpi);
+    if rc.right <= rc.left {
+        return None;
+    }
+    let is_selected = SendMessageW(hwnd_list, LVM_GETITEMSTATE, row, LVIS_SELECTED as LPARAM) != 0;
+    Some((rc, is_selected))
+}
+
+fn draw_highlighted_subitem(
+    st: &GuiState,
+    hdc: HDC,
+    rc: &RECT,
+    is_selected: bool,
+    is_path_col: bool,
     text: &str,
 ) {
-    let is_path_col = col == 4;
     let spans = st.matcher.find_utf16_spans(text, is_path_col);
     if spans.is_empty() {
         return;
@@ -4941,27 +5162,6 @@ fn draw_highlighted_subitem(
 
     unsafe {
         let dpi = window_dpi(st.hwnd_main);
-        let mut rc: RECT = std::mem::zeroed();
-        rc.left = LVIR_LABEL as i32;
-        if col == 0 {
-            if SendMessageW(st.hwnd_list, LVM_GETITEMRECT, row, &mut rc as *mut _ as LPARAM) == 0 {
-                return;
-            }
-        } else {
-            rc.top = col;
-            if SendMessageW(st.hwnd_list, LVM_GETSUBITEMRECT, row, &mut rc as *mut _ as LPARAM) == 0
-            {
-                return;
-            }
-            rc.left += scale(6, dpi);
-        }
-        rc.right -= scale(4, dpi);
-        if rc.right <= rc.left {
-            return;
-        }
-
-        let is_selected =
-            SendMessageW(st.hwnd_list, LVM_GETITEMSTATE, row, LVIS_SELECTED as LPARAM) != 0;
         let bg_brush = if is_selected {
             if GetFocus() == st.hwnd_list {
                 st.brush_sel_bg
@@ -4979,7 +5179,7 @@ fn draw_highlighted_subitem(
 
         let saved = SaveDC(hdc);
         IntersectClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
-        FillRect(hdc, &rc, bg_brush);
+        FillRect(hdc, rc, bg_brush);
         SetBkMode(hdc, TRANSPARENT as i32);
 
         let u16s: Vec<u16> = text.encode_utf16().collect();
@@ -5468,6 +5668,7 @@ fn select_list_row_aligned(st: &mut GuiState, row: usize, align: Option<EnterScr
             scroll_list_row_with_align(st.hwnd_list, st.hwnd_main, row, total, a);
         } else {
             SendMessageW(st.hwnd_list, LVM_ENSUREVISIBLE, row, 0);
+            InvalidateRect(st.hwnd_list, null(), 0);
         }
         SetFocus(st.hwnd_list);
     }
@@ -5517,6 +5718,7 @@ fn select_list_row_relative(st: &mut GuiState, delta: isize) {
         SendMessageW(st.hwnd_list, LVM_SETITEMSTATE, next, &set as *const _ as LPARAM);
         SendMessageW(st.hwnd_list, LVM_SETSELECTIONMARK, 0, next as LPARAM);
         SendMessageW(st.hwnd_list, LVM_ENSUREVISIBLE, next, 0);
+        InvalidateRect(st.hwnd_list, null(), 0);
     }
     st.manual_selection = true;
     update_status_bar(st);
@@ -5878,6 +6080,7 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
                 st.hwnd_main
             };
             unsafe {
+                apply_auto_fit_path_column(app);
                 RedrawWindow(
                     hwnd_main,
                     null(),
@@ -5896,6 +6099,7 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
                 st.hwnd_main
             };
             unsafe {
+                apply_auto_fit_path_column(app);
                 RedrawWindow(
                     hwnd_main,
                     null(),
@@ -5914,6 +6118,7 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
                 st.hwnd_main
             };
             unsafe {
+                apply_auto_fit_path_column(app);
                 RedrawWindow(
                     hwnd_main,
                     null(),
@@ -5932,27 +6137,35 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
             sync_menu_checks(&st);
         }
         CMD_VIEW_QUICK_COL => {
-            let mut st = app.state.borrow_mut();
-            st.cfg.show_quick_select_col = !st.cfg.show_quick_select_col;
-            let dpi = window_dpi(st.hwnd_main);
-            let w = if st.cfg.show_quick_select_col { scale(28, dpi) } else { 0 };
+            let (hwnd_list, w) = {
+                let mut st = app.state.borrow_mut();
+                st.cfg.show_quick_select_col = !st.cfg.show_quick_select_col;
+                let dpi = window_dpi(st.hwnd_main);
+                let w = if st.cfg.show_quick_select_col { scale(28, dpi) } else { 0 };
+                st.save_config();
+                sync_menu_checks(&st);
+                (st.hwnd_list, w)
+            };
             unsafe {
-                SendMessageW(st.hwnd_list, LVM_SETCOLUMNWIDTH, 1, w as LPARAM);
+                SendMessageW(hwnd_list, LVM_SETCOLUMNWIDTH, 1, w as LPARAM);
+                apply_auto_fit_path_column(app);
+                InvalidateRect(hwnd_list, null(), 0);
             }
-            auto_fit_path_column(&st);
-            st.save_config();
-            sync_menu_checks(&st);
         }
         CMD_VIEW_PREVIEW_PANEL => {
-            let mut st = app.state.borrow_mut();
-            let next = !st.cfg.show_preview_panel;
-            set_preview_panel_visible(&mut st, next);
+            let next = !app.state.borrow().cfg.show_preview_panel;
+            set_preview_panel_visible(app, next);
         }
         CMD_VIEW_PREVIEW_FLIP_SIDE => {
-            let hwnd_main = {
+            let (hwnd_main, swp_main) = {
                 let mut st = app.state.borrow_mut();
+                unsafe {
+                    dismiss_splitter_tip(st.hwnd_splitter_tip);
+                }
+                hide_search_tip(&mut st);
                 st.cfg.preview_side = st.cfg.preview_side.next();
                 st.save_config();
+                let mut swp_main: Option<(i32, i32, i32, i32, u32)> = None;
                 if st.cfg.show_preview_panel {
                     unsafe {
                         if IsZoomed(st.hwnd_main) == 0 && IsWindowVisible(st.hwnd_main) != 0 {
@@ -5962,17 +6175,18 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
                                 let mut mi: MONITORINFO = std::mem::zeroed();
                                 mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
                                 let has_mi = GetMonitorInfoW(mon, &mut mi) != 0;
+                                let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
                                 match st.cfg.preview_side {
                                     PreviewDock::Left => {
                                         let add_w = scale(st.cfg.preview_panel_width, dpi);
                                         let nx = if has_mi { (ox - add_w).max(mi.rcWork.left) } else { ox - add_w };
                                         let tw = if has_mi { (ow + add_w).min((mi.rcWork.right - nx).max(ow)) } else { ow + add_w };
-                                        SetWindowPos(st.hwnd_main, null_mut(), nx, oy, tw, oh, SWP_NOZORDER | SWP_NOACTIVATE);
+                                        swp_main = Some((nx, oy, tw, oh, flags));
                                     }
                                     PreviewDock::Right => {
                                         let add_w = scale(st.cfg.preview_panel_width, dpi);
                                         let tw = if has_mi { (ow + add_w).min((mi.rcWork.right - ox).max(ow)) } else { ow + add_w };
-                                        SetWindowPos(st.hwnd_main, null_mut(), ox, oy, tw, oh, SWP_NOZORDER | SWP_NOACTIVATE);
+                                        swp_main = Some((ox, oy, tw, oh, flags));
                                     }
                                     PreviewDock::Bottom => {
                                         let add_h = scale(st.cfg.preview_panel_height, dpi);
@@ -5984,18 +6198,25 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
                                             }
                                             th = th.min((mi.rcWork.bottom - ny).max(oh));
                                         }
-                                        SetWindowPos(st.hwnd_main, null_mut(), ox, ny, ow, th, SWP_NOZORDER | SWP_NOACTIVATE);
+                                        swp_main = Some((ox, ny, ow, th, flags));
                                     }
                                 }
                             }
                         }
                     }
                 }
-                layout_children(&mut st);
-                sync_menu_checks(&st);
-                st.hwnd_main
+                (st.hwnd_main, swp_main)
             };
             unsafe {
+                if let Some((nx, ny, nw, nh, flags)) = swp_main {
+                    SetWindowPos(hwnd_main, null_mut(), nx, ny, nw, nh, flags);
+                }
+                {
+                    let mut st = app.state.borrow_mut();
+                    layout_children(&mut st);
+                    sync_menu_checks(&st);
+                }
+                apply_auto_fit_path_column(app);
                 RedrawWindow(
                     hwnd_main,
                     null(),
@@ -6015,6 +6236,7 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
                 st.hwnd_main
             };
             unsafe {
+                apply_auto_fit_path_column(app);
                 RedrawWindow(
                     hwnd_main,
                     null(),
@@ -6034,6 +6256,7 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
                 st.hwnd_main
             };
             unsafe {
+                apply_auto_fit_path_column(app);
                 RedrawWindow(
                     hwnd_main,
                     null(),
@@ -6052,11 +6275,15 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
             }
         }
         CMD_VIEW_AUTO_FIT_PATH => {
-            let mut st = app.state.borrow_mut();
-            st.cfg.preview_auto_fit_path = !st.cfg.preview_auto_fit_path;
-            st.save_config();
-            auto_fit_path_column(&st);
-            sync_menu_checks(&st);
+            {
+                let mut st = app.state.borrow_mut();
+                st.cfg.preview_auto_fit_path = !st.cfg.preview_auto_fit_path;
+                st.save_config();
+                sync_menu_checks(&st);
+            }
+            unsafe {
+                apply_auto_fit_path_column(app);
+            }
         }
         CMD_VIEW_THEME_SYSTEM => {
             let mut st = app.state.borrow_mut();
@@ -7736,8 +7963,11 @@ unsafe extern "system" fn tag_strip_wnd_proc(
                         st.font,
                         st.pal.win_bg,
                     );
+                    if !app.in_deferred_repaint.get() {
+                        app.paint_retry_count.set(0);
+                    }
                 } else {
-                    FillRect(hdc, &cr, app.chrome.get().brush_win_bg);
+                    schedule_paint_retry(GetParent(hwnd), &app, DEFER_REDRAW_MAIN);
                 }
                 EndPaint(hwnd, &ps);
                 0
@@ -7904,8 +8134,11 @@ unsafe extern "system" fn status_bar_wnd_proc(
                         show_grip: IsZoomed(st.hwnd_main) == 0,
                     };
                     paint_status_bar(hdc, cr.right - cr.left, cr.bottom - cr.top, &ctx);
+                    if !app.in_deferred_repaint.get() {
+                        app.paint_retry_count.set(0);
+                    }
                 } else {
-                    FillRect(hdc, &cr, app.chrome.get().brush_win_bg);
+                    schedule_paint_retry(GetParent(hwnd), &app, DEFER_REDRAW_MAIN);
                 }
                 EndPaint(hwnd, &ps);
                 0
@@ -8062,8 +8295,11 @@ unsafe extern "system" fn splitter_wnd_proc(
                         st.cfg.show_preview_panel,
                         st.splitter_hot || st.splitter_dragging,
                     );
+                    if !app.in_deferred_repaint.get() {
+                        app.paint_retry_count.set(0);
+                    }
                 } else {
-                    FillRect(hdc, &rc, app.chrome.get().brush_win_bg);
+                    schedule_paint_retry(GetParent(hwnd), &app, DEFER_REDRAW_MAIN);
                 }
                 EndPaint(hwnd, &ps);
                 0
@@ -8089,11 +8325,15 @@ unsafe extern "system" fn splitter_wnd_proc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
-                let start_capture = {
+                enum SplitterDownAction {
+                    Expand,
+                    StartDrag,
+                }
+                let action = {
                     let mut st = app.state.borrow_mut();
+                    dismiss_splitter_tip(st.hwnd_splitter_tip);
                     if !st.cfg.show_preview_panel {
-                        set_preview_panel_visible(&mut st, true);
-                        false
+                        SplitterDownAction::Expand
                     } else {
                         let mut pt = POINT { x: 0, y: 0 };
                         GetCursorPos(&mut pt);
@@ -8103,68 +8343,89 @@ unsafe extern "system" fn splitter_wnd_proc(
                         st.splitter_drag_start_y = pt.y;
                         st.splitter_drag_start_w = st.cfg.preview_panel_width;
                         st.splitter_drag_start_h = st.cfg.preview_panel_height;
-                        true
+                        SplitterDownAction::StartDrag
                     }
                 };
-                if start_capture {
-                    SetCapture(hwnd);
+                match action {
+                    SplitterDownAction::Expand => set_preview_panel_visible(&app, true),
+                    SplitterDownAction::StartDrag => {
+                        SetCapture(hwnd);
+                    }
                 }
                 0
             }
             WM_MOUSEMOVE => {
-                let mut st = app.state.borrow_mut();
-                if !st.splitter_tracking_mouse {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if TrackMouseEvent(&mut tme) != 0 {
-                        st.splitter_tracking_mouse = true;
+                let mut resized_hwnd_main: HWND = null_mut();
+                {
+                    let mut st = app.state.borrow_mut();
+                    if !st.splitter_tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme) != 0 {
+                            st.splitter_tracking_mouse = true;
+                        }
                     }
-                }
-                if !st.splitter_hot {
-                    st.splitter_hot = true;
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                if st.splitter_dragging && st.cfg.show_preview_panel {
-                    let mut pt = POINT { x: 0, y: 0 };
-                    GetCursorPos(&mut pt);
-                    let dx = pt.x - st.splitter_drag_start_x;
-                    let dy = pt.y - st.splitter_drag_start_y;
-                    if dx.abs().max(dy.abs()) > 3 {
-                        st.splitter_moved = true;
+                    if !st.splitter_hot {
+                        st.splitter_hot = true;
+                        InvalidateRect(hwnd, null(), 0);
                     }
-                    if st.splitter_moved {
-                        let dpi = window_dpi(st.hwnd_main).max(96) as i32;
-                        match st.cfg.preview_side {
-                            PreviewDock::Left => {
-                                let delta_logical = (dx * 96) / dpi;
-                                let new_w = (st.splitter_drag_start_w + delta_logical).clamp(200, 1200);
-                                if new_w != st.cfg.preview_panel_width {
-                                    st.cfg.preview_panel_width = new_w;
-                                    layout_children(&mut st);
+                    if st.splitter_dragging && st.cfg.show_preview_panel {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut pt);
+                        let dx = pt.x - st.splitter_drag_start_x;
+                        let dy = pt.y - st.splitter_drag_start_y;
+                        if dx.abs().max(dy.abs()) > 3 {
+                            st.splitter_moved = true;
+                        }
+                        if st.splitter_moved {
+                            let dpi = window_dpi(st.hwnd_main).max(96) as i32;
+                            match st.cfg.preview_side {
+                                PreviewDock::Left => {
+                                    let delta_logical = (dx * 96) / dpi;
+                                    let new_w =
+                                        (st.splitter_drag_start_w + delta_logical).clamp(200, 1200);
+                                    if new_w != st.cfg.preview_panel_width {
+                                        st.cfg.preview_panel_width = new_w;
+                                        layout_children(&mut st);
+                                        resized_hwnd_main = st.hwnd_main;
+                                    }
                                 }
-                            }
-                            PreviewDock::Right => {
-                                let delta_logical = (dx * 96) / dpi;
-                                let new_w = (st.splitter_drag_start_w - delta_logical).clamp(200, 1200);
-                                if new_w != st.cfg.preview_panel_width {
-                                    st.cfg.preview_panel_width = new_w;
-                                    layout_children(&mut st);
+                                PreviewDock::Right => {
+                                    let delta_logical = (dx * 96) / dpi;
+                                    let new_w =
+                                        (st.splitter_drag_start_w - delta_logical).clamp(200, 1200);
+                                    if new_w != st.cfg.preview_panel_width {
+                                        st.cfg.preview_panel_width = new_w;
+                                        layout_children(&mut st);
+                                        resized_hwnd_main = st.hwnd_main;
+                                    }
                                 }
-                            }
-                            PreviewDock::Bottom => {
-                                let delta_logical = (dy * 96) / dpi;
-                                let new_h = (st.splitter_drag_start_h - delta_logical).clamp(140, 800);
-                                if new_h != st.cfg.preview_panel_height {
-                                    st.cfg.preview_panel_height = new_h;
-                                    layout_children(&mut st);
+                                PreviewDock::Bottom => {
+                                    let delta_logical = (dy * 96) / dpi;
+                                    let new_h =
+                                        (st.splitter_drag_start_h - delta_logical).clamp(140, 800);
+                                    if new_h != st.cfg.preview_panel_height {
+                                        st.cfg.preview_panel_height = new_h;
+                                        layout_children(&mut st);
+                                        resized_hwnd_main = st.hwnd_main;
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                if !resized_hwnd_main.is_null() {
+                    apply_auto_fit_path_column(&app);
+                    RedrawWindow(
+                        resized_hwnd_main,
+                        null(),
+                        null_mut(),
+                        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
                 }
                 0
             }
@@ -8180,6 +8441,7 @@ unsafe extern "system" fn splitter_wnd_proc(
             WM_LBUTTONUP => {
                 let was_dragging = {
                     let mut st = app.state.borrow_mut();
+                    dismiss_splitter_tip(st.hwnd_splitter_tip);
                     if st.splitter_dragging {
                         let moved = st.splitter_moved;
                         st.splitter_dragging = false;
@@ -8191,24 +8453,49 @@ unsafe extern "system" fn splitter_wnd_proc(
                 };
                 if let Some(moved) = was_dragging {
                     ReleaseCapture();
-                    let mut st = app.state.borrow_mut();
                     if !moved {
-                        set_preview_panel_visible(&mut st, false);
+                        set_preview_panel_visible(&app, false);
                     } else {
-                        st.save_config();
+                        let hwnd_main = {
+                            let st = app.state.borrow_mut();
+                            st.save_config();
+                            st.hwnd_main
+                        };
+                        apply_auto_fit_path_column(&app);
+                        RedrawWindow(
+                            hwnd_main,
+                            null(),
+                            null_mut(),
+                            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                        );
                     }
                 }
                 0
             }
             WM_LBUTTONDBLCLK => {
-                let mut st = app.state.borrow_mut();
-                if st.cfg.show_preview_panel {
-                    match st.cfg.preview_side {
-                        PreviewDock::Left | PreviewDock::Right => st.cfg.preview_panel_width = 380,
-                        PreviewDock::Bottom => st.cfg.preview_panel_height = 260,
+                let hwnd_main_opt = {
+                    let mut st = app.state.borrow_mut();
+                    dismiss_splitter_tip(st.hwnd_splitter_tip);
+                    if st.cfg.show_preview_panel {
+                        match st.cfg.preview_side {
+                            PreviewDock::Left | PreviewDock::Right => st.cfg.preview_panel_width = 380,
+                            PreviewDock::Bottom => st.cfg.preview_panel_height = 260,
+                        }
+                        st.save_config();
+                        layout_children(&mut st);
+                        Some(st.hwnd_main)
+                    } else {
+                        None
                     }
-                    st.save_config();
-                    layout_children(&mut st);
+                };
+                if let Some(hwnd_main) = hwnd_main_opt {
+                    apply_auto_fit_path_column(&app);
+                    RedrawWindow(
+                        hwnd_main,
+                        null(),
+                        null_mut(),
+                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
                 }
                 0
             }
@@ -8348,7 +8635,7 @@ unsafe fn wnd_proc_inner(
                 0,
                 wide("LighthingMenuBar").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | if st.cfg.show_menu_bar { WS_VISIBLE } else { 0 },
+                WS_CHILD | WS_CLIPSIBLINGS | if st.cfg.show_menu_bar { WS_VISIBLE } else { 0 },
                 0,
                 0,
                 100,
@@ -8364,7 +8651,7 @@ unsafe fn wnd_proc_inner(
                 WS_EX_CLIENTEDGE,
                 wide("EDIT").as_ptr(),
                 wide(&st.initial_query).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
                 0,
                 0,
                 100,
@@ -8382,7 +8669,7 @@ unsafe fn wnd_proc_inner(
                 0,
                 wide("LighthingTagStrip").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD,
+                WS_CHILD | WS_CLIPSIBLINGS,
                 0,
                 0,
                 0,
@@ -8397,7 +8684,7 @@ unsafe fn wnd_proc_inner(
                 0,
                 wide("BUTTON").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE | BS_OWNERDRAW,
                 0,
                 0,
                 22,
@@ -8420,7 +8707,7 @@ unsafe fn wnd_proc_inner(
                 0,
                 wide("BUTTON").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | BS_OWNERDRAW,
+                WS_CHILD | WS_CLIPSIBLINGS | BS_OWNERDRAW,
                 0,
                 0,
                 72,
@@ -8443,7 +8730,7 @@ unsafe fn wnd_proc_inner(
                 0,
                 wide("BUTTON").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | BS_OWNERDRAW,
+                WS_CHILD | WS_CLIPSIBLINGS | BS_OWNERDRAW,
                 0,
                 0,
                 80,
@@ -8460,6 +8747,7 @@ unsafe fn wnd_proc_inner(
                 wide("COMBOBOX").as_ptr(),
                 wide("").as_ptr(),
                 WS_CHILD
+                    | WS_CLIPSIBLINGS
                     | WS_VISIBLE
                     | WS_TABSTOP
                     | CBS_DROPDOWNLIST as u32
@@ -8497,6 +8785,8 @@ unsafe fn wnd_proc_inner(
                 WC_LISTVIEWW,
                 wide("").as_ptr(),
                 WS_CHILD
+                    | WS_CLIPCHILDREN
+                    | WS_CLIPSIBLINGS
                     | WS_VISIBLE
                     | WS_BORDER
                     | WS_VSCROLL
@@ -8571,7 +8861,7 @@ unsafe fn wnd_proc_inner(
                 0,
                 wide("LighthingStatusBar").as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
                 0,
                 0,
                 100,
@@ -8621,7 +8911,7 @@ unsafe fn wnd_proc_inner(
                     0,
                     wide("LighthingSplitter").as_ptr(),
                     wide("").as_ptr(),
-                    WS_CHILD,
+                    WS_CHILD | WS_CLIPSIBLINGS,
                     0,
                     0,
                     5,
@@ -8866,6 +9156,8 @@ unsafe fn wnd_proc_inner(
                     }
                     return 1;
                 }
+            } else {
+                schedule_paint_retry(hwnd, &app, DEFER_REDRAW_MAIN);
             }
             0
         }
@@ -8900,7 +9192,7 @@ unsafe fn wnd_proc_inner(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SIZE => {
-            if let Ok(mut st) = app.state.try_borrow_mut() {
+            let need_fit = if let Ok(mut st) = app.state.try_borrow_mut() {
                 if wparam == SIZE_MINIMIZED {
                     st.was_minimized = true;
                     st.osd_shown_for_alt = false;
@@ -8929,6 +9221,19 @@ unsafe fn wnd_proc_inner(
                 if wparam == SIZE_MAXIMIZED as usize || (wparam == 0 && st.cfg.window_maximized) {
                     capture_window_geometry(&mut st, true);
                 }
+                true
+            } else {
+                if wparam != SIZE_MINIMIZED {
+                    schedule_deferred_repaint(
+                        hwnd,
+                        &app.pending_defer_flags,
+                        DEFER_FIT_PATH | DEFER_REDRAW_MAIN,
+                    );
+                }
+                false
+            };
+            if need_fit {
+                apply_auto_fit_path_column(&app);
             }
             0
         }
@@ -9002,6 +9307,9 @@ unsafe fn wnd_proc_inner(
             0
         }
         WM_TIMER => {
+            if !app.in_deferred_repaint.get() {
+                app.paint_retry_count.set(0);
+            }
             if wparam == TIMER_WSL_PROGRESS {
                 KillTimer(hwnd, TIMER_WSL_PROGRESS);
                 let open_args = {
@@ -9233,6 +9541,8 @@ unsafe fn wnd_proc_inner(
                 if let Some(res) = res_opt {
                     struct OptionsPostOps {
                         redraw_main: bool,
+                        preview_vis_target: Option<bool>,
+                        quick_col_width: Option<(HWND, i32)>,
                         notices: Vec<(&'static str, String, String)>,
                         elevate_prompt: Option<(String, String)>,
                     }
@@ -9242,6 +9552,8 @@ unsafe fn wnd_proc_inner(
                         let new_cfg = res.cfg;
                         let mut post = OptionsPostOps {
                             redraw_main: false,
+                            preview_vis_target: None,
+                            quick_col_width: None,
                             notices: Vec::new(),
                             elevate_prompt: None,
                         };
@@ -9408,8 +9720,7 @@ unsafe fn wnd_proc_inner(
                         if quick_col_changed {
                             let dpi = window_dpi(st.hwnd_main);
                             let w = if st.cfg.show_quick_select_col { scale(28, dpi) } else { 0 };
-                            SendMessageW(st.hwnd_list, LVM_SETCOLUMNWIDTH, 1, w as LPARAM);
-                            auto_fit_path_column(&st);
+                            post.quick_col_width = Some((st.hwnd_list, w));
                         } else if quick_mode_changed && !st.hwnd_list.is_null() {
                             InvalidateRect(st.hwnd_list, null(), 0);
                         }
@@ -9469,17 +9780,18 @@ unsafe fn wnd_proc_inner(
                         if preview_vis_changed {
                             let target_vis = st.cfg.show_preview_panel;
                             st.cfg.show_preview_panel = old_cfg.show_preview_panel;
-                            set_preview_panel_visible(&mut st, target_vis);
+                            post.preview_vis_target = Some(target_vis);
                         } else if preview_cfg_changed
                             || filter_pos_changed
                             || menu_bar_changed
                             || status_bar_vis_changed
                             || filter_ind_changed
+                            || theme_changed
+                            || font_changed
+                            || lang_changed
                         {
                             layout_children(&mut st);
-                            if menu_bar_changed || status_bar_vis_changed {
-                                post.redraw_main = true;
-                            }
+                            post.redraw_main = true;
                             if st.cfg.show_preview_panel && preview_cfg_changed {
                                 refresh_preview_now(&mut st, true);
                             }
@@ -9512,7 +9824,17 @@ unsafe fn wnd_proc_inner(
                         post
                     };
 
-                    if post.redraw_main {
+                    if let Some((hwnd_list, kw)) = post.quick_col_width {
+                        if !hwnd_list.is_null() {
+                            SendMessageW(hwnd_list, LVM_SETCOLUMNWIDTH, 1, kw as LPARAM);
+                            apply_auto_fit_path_column(&app);
+                            InvalidateRect(hwnd_list, null(), 0);
+                        }
+                    }
+                    if let Some(target_vis) = post.preview_vis_target {
+                        set_preview_panel_visible(&app, target_vis);
+                    } else if post.redraw_main {
+                        apply_auto_fit_path_column(&app);
                         RedrawWindow(
                             hwnd,
                             null(),
@@ -10204,22 +10526,27 @@ unsafe fn wnd_proc_inner(
             if hdr.idFrom == ID_LIST {
                 match hdr.code {
                     NM_CUSTOMDRAW => {
-                        let Ok(mut st) = app.state.try_borrow_mut() else {
-                            return CDRF_DODEFAULT as LRESULT;
-                        };
                         let cd = &mut *(lparam as *mut NMLVCUSTOMDRAW);
+                        let chrome = app.chrome.get();
                         match cd.nmcd.dwDrawStage {
                             CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
                             CDDS_ITEMPREPAINT => {
-                                let is_sel = SendMessageW(
-                                    st.hwnd_list,
-                                    LVM_GETITEMSTATE,
-                                    cd.nmcd.dwItemSpec,
-                                    LVIS_SELECTED as LPARAM,
-                                ) != 0;
+                                let is_sel = !chrome.hwnd_list.is_null()
+                                    && SendMessageW(
+                                        chrome.hwnd_list,
+                                        LVM_GETITEMSTATE,
+                                        cd.nmcd.dwItemSpec,
+                                        LVIS_SELECTED as LPARAM,
+                                    ) != 0;
+                                let Ok(st) = app.state.try_borrow() else {
+                                    if app.list_paint_depth.get() > 0 {
+                                        schedule_paint_retry(hwnd, &app, DEFER_INVALIDATE_LIST);
+                                    }
+                                    return CDRF_DODEFAULT as LRESULT;
+                                };
                                 cd.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_HOT);
                                 if is_sel {
-                                    cd.clrTextBk = if GetFocus() == st.hwnd_list {
+                                    cd.clrTextBk = if GetFocus() == chrome.hwnd_list {
                                         st.pal.sel_bg
                                     } else {
                                         st.pal.sel_unfocused_bg
@@ -10233,15 +10560,32 @@ unsafe fn wnd_proc_inner(
                             }
                             s if s == (CDDS_ITEMPREPAINT | CDDS_SUBITEM) => {
                                 let row = cd.nmcd.dwItemSpec;
-                                let is_sel = SendMessageW(
-                                    st.hwnd_list,
-                                    LVM_GETITEMSTATE,
-                                    row,
-                                    LVIS_SELECTED as LPARAM,
-                                ) != 0;
+                                let is_sel = !chrome.hwnd_list.is_null()
+                                    && SendMessageW(
+                                        chrome.hwnd_list,
+                                        LVM_GETITEMSTATE,
+                                        row,
+                                        LVIS_SELECTED as LPARAM,
+                                    ) != 0;
+                                let cell_rc = if is_sel && app.list_paint_depth.get() > 0 {
+                                    list_subitem_cell_rect(
+                                        chrome.hwnd_list,
+                                        chrome.hwnd_header,
+                                        row,
+                                        cd.iSubItem,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let Ok(st) = app.state.try_borrow() else {
+                                    if app.list_paint_depth.get() > 0 {
+                                        schedule_paint_retry(hwnd, &app, DEFER_INVALIDATE_LIST);
+                                    }
+                                    return CDRF_DODEFAULT as LRESULT;
+                                };
                                 cd.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_HOT);
                                 if is_sel {
-                                    let focused = GetFocus() == st.hwnd_list;
+                                    let focused = GetFocus() == chrome.hwnd_list;
                                     cd.clrTextBk = if focused {
                                         st.pal.sel_bg
                                     } else {
@@ -10256,20 +10600,13 @@ unsafe fn wnd_proc_inner(
                                     // dropping clrTextBk across unselected-looking columns unless we fill the cell.
                                     // IMPORTANT: only paint on real WM_PAINT / WM_PRINT passes; hover/labeltip probing
                                     // issues NM_CUSTOMDRAW outside paint where FillRect wipes the row!
-                                    if st.list_paint_depth.get() > 0 {
-                                        if let Some(cell_rc) = list_subitem_cell_rect(
-                                            st.hwnd_list,
-                                            st.hwnd_header,
-                                            row,
-                                            cd.iSubItem,
-                                        ) {
-                                            let bg_brush = if focused {
-                                                st.brush_sel_bg
-                                            } else {
-                                                st.brush_sel_unfocused_bg
-                                            };
-                                            FillRect(cd.nmcd.hdc, &cell_rc, bg_brush);
-                                        }
+                                    if let Some(cell_rc) = cell_rc {
+                                        let bg_brush = if focused {
+                                            st.brush_sel_bg
+                                        } else {
+                                            st.brush_sel_unfocused_bg
+                                        };
+                                        FillRect(cd.nmcd.hdc, &cell_rc, bg_brush);
                                     }
                                 } else {
                                     cd.clrTextBk = st.pal.list_bg;
@@ -10279,7 +10616,7 @@ unsafe fn wnd_proc_inner(
                                         st.pal.list_fg
                                     };
                                 }
-                                if st.list_paint_depth.get() > 0
+                                if app.list_paint_depth.get() > 0
                                     && (cd.iSubItem == 0 || cd.iSubItem == 4)
                                     && st.matcher.is_active()
                                 {
@@ -10288,12 +10625,38 @@ unsafe fn wnd_proc_inner(
                                 return CDRF_NEWFONT as LRESULT;
                             }
                             s if s == (CDDS_ITEMPOSTPAINT | CDDS_SUBITEM) => {
-                                if st.list_paint_depth.get() > 0
-                                    && (cd.iSubItem == 0 || cd.iSubItem == 4)
-                                    && st.matcher.is_active()
+                                if app.list_paint_depth.get() == 0
+                                    || (cd.iSubItem != 0 && cd.iSubItem != 4)
                                 {
-                                    let row = cd.nmcd.dwItemSpec;
-                                    let col = cd.iSubItem;
+                                    return CDRF_DODEFAULT as LRESULT;
+                                }
+                                let matcher_active = match app.state.try_borrow() {
+                                    Ok(st) => st.matcher.is_active(),
+                                    Err(_) => {
+                                        schedule_paint_retry(hwnd, &app, DEFER_INVALIDATE_LIST);
+                                        return CDRF_DODEFAULT as LRESULT;
+                                    }
+                                };
+                                if !matcher_active {
+                                    return CDRF_DODEFAULT as LRESULT;
+                                }
+                                let row = cd.nmcd.dwItemSpec;
+                                let col = cd.iSubItem;
+                                // Query label bounds outside any `app.state` borrow because `LVM_GETITEMRECT(LVIR_LABEL)`
+                                // on an `LVS_OWNERDATA` ListView synchronously re-enters `LVN_GETDISPINFOW`.
+                                let Some((hl_rc, is_selected)) = list_label_highlight_rect(
+                                    chrome.hwnd_list,
+                                    chrome.hwnd_main,
+                                    row,
+                                    col,
+                                ) else {
+                                    return CDRF_DODEFAULT as LRESULT;
+                                };
+                                let Ok(mut st) = app.state.try_borrow_mut() else {
+                                    schedule_paint_retry(hwnd, &app, DEFER_INVALIDATE_LIST);
+                                    return CDRF_DODEFAULT as LRESULT;
+                                };
+                                if st.matcher.is_active() {
                                     let text_opt = st.snap.get_row(row).map(|h| {
                                         if col == 0 {
                                             h.name.clone()
@@ -10303,10 +10666,11 @@ unsafe fn wnd_proc_inner(
                                     });
                                     if let Some(text) = text_opt {
                                         draw_highlighted_subitem(
-                                            &mut st,
+                                            &st,
                                             cd.nmcd.hdc,
-                                            row,
-                                            col,
+                                            &hl_rc,
+                                            is_selected,
+                                            col == 4,
                                             &text,
                                         );
                                     }
@@ -10317,9 +10681,6 @@ unsafe fn wnd_proc_inner(
                         }
                     }
                     LVN_GETDISPINFOW => {
-                        let Ok(mut st) = app.state.try_borrow_mut() else {
-                            return 0;
-                        };
                         let di = &mut *(lparam as *mut NMLVDISPINFOW);
                         if di.item.iItem < 0 {
                             return 0;
@@ -10329,10 +10690,27 @@ unsafe fn wnd_proc_inner(
                         let can_write_text = (di.item.mask & LVIF_TEXT) != 0
                             && !di.item.pszText.is_null()
                             && di.item.cchTextMax > 0;
+                        let top = if col == 1 && can_write_text {
+                            let hwnd_list = app.chrome.get().hwnd_list;
+                            if hwnd_list.is_null() {
+                                0
+                            } else {
+                                SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize
+                            }
+                        } else {
+                            0
+                        };
+                        let Ok(mut st) = app.state.try_borrow_mut() else {
+                            if app.list_paint_depth.get() > 0 {
+                                schedule_paint_retry(hwnd, &app, DEFER_INVALIDATE_LIST);
+                            }
+                            return 0;
+                        };
+                        if !app.in_deferred_repaint.get() {
+                            app.paint_retry_count.set(0);
+                        }
                         if col == 1 {
                             if can_write_text {
-                                let top = SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0)
-                                    as usize;
                                 let ch_str = if row >= top
                                     && (row - top) < QUICK_KEY_CHARS.len()
                                     && st.cfg.show_quick_select_col
@@ -10389,9 +10767,12 @@ unsafe fn wnd_proc_inner(
                         }
                     }
                     LVN_ENDSCROLL => {
-                        let st = app.state.borrow();
-                        if st.cfg.show_quick_select_col {
-                            InvalidateRect(st.hwnd_list, null(), 0);
+                        if let Ok(st) = app.state.try_borrow() {
+                            if st.cfg.show_quick_select_col {
+                                InvalidateRect(st.hwnd_list, null(), 0);
+                            }
+                        } else {
+                            schedule_paint_retry(hwnd, &app, DEFER_INVALIDATE_LIST);
                         }
                     }
                     LVN_COLUMNCLICK => {
@@ -10714,6 +11095,7 @@ unsafe fn wnd_proc_inner(
                         0
                     };
                     SendMessageW(st.hwnd_list, LVM_SETITEMCOUNT, show_n, flags);
+                    InvalidateRect(st.hwnd_list, null(), 0);
                     if st.pending_select_on_done && (stage == STAGE_RESET || stage == STAGE_EXPAND) {
                         let wait_expand = stage == STAGE_RESET
                             && is_refining
@@ -10787,6 +11169,42 @@ unsafe fn wnd_proc_inner(
                 };
                 if smoke_destroy {
                     DestroyWindow(hwnd);
+                }
+            }
+            0
+        }
+        WM_DEFERRED_REPAINT => {
+            let _guard = DeferredRepaintGuard::enter(&app.in_deferred_repaint);
+            let flags = app.pending_defer_flags.replace(0);
+            if (flags & DEFER_FRAMECHANGED) != 0 {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            if (flags & DEFER_FIT_PATH) != 0 {
+                apply_auto_fit_path_column(&app);
+            }
+            if (flags & DEFER_REDRAW_MAIN) != 0 {
+                RedrawWindow(
+                    hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+            } else if (flags & DEFER_INVALIDATE_LIST) != 0 {
+                let hwnd_list = app
+                    .state
+                    .try_borrow()
+                    .map(|st| st.hwnd_list)
+                    .unwrap_or(null_mut());
+                if !hwnd_list.is_null() {
+                    InvalidateRect(hwnd_list, null(), 0);
                 }
             }
             0
@@ -10955,6 +11373,7 @@ unsafe fn activate_window(hwnd: HWND) {
 }
 
 fn main() {
+    configure_mimalloc_for_desktop();
     register_heap_trim_hook(collect_mimalloc_heap);
     enable_dpi_awareness();
     configure_desktop_thread_pool();
@@ -11221,7 +11640,7 @@ fn main() {
         });
     let wal_replay_ms = t_wal.elapsed().as_secs_f64() * 1000.0;
     let init_wal_bytes = wal.file_bytes();
-    trim_process_heap();
+    trim_process_heap_thorough();
     let perf = Arc::new(perf_log::PerfLogger::new(
         perf_log::PerfLogger::default_path(),
         !smoke_test,
@@ -11578,6 +11997,9 @@ fn main() {
                     best_run_eid: best_eid1,
                     boosted_eids: boosted1,
                 });
+                if req.gen == req_gen_bg.load(Ordering::Acquire) {
+                    trim_process_heap_thorough();
+                }
             }
         }
     });
@@ -11699,6 +12121,7 @@ fn main() {
     let init_left = i18n.t("status.initializing").to_string();
     let chrome = Rc::new(Cell::new(GuiChrome::empty()));
     let list_paint_depth = Rc::new(Cell::new(0u32));
+    let pending_defer_flags = Rc::new(Cell::new(0u32));
     let suppress_en_change = Rc::new(Cell::new(false));
     let app = Rc::new(GuiApp {
         state: RefCell::new(GuiState {
@@ -11839,12 +12262,15 @@ fn main() {
             splitter_drag_start_w: init_preview_w,
             splitter_drag_start_h: init_preview_h,
             chrome: Rc::clone(&chrome),
-            list_paint_depth: Rc::clone(&list_paint_depth),
+            pending_defer_flags: Rc::clone(&pending_defer_flags),
             suppress_en_change: Rc::clone(&suppress_en_change),
             snap,
         }),
         chrome,
         list_paint_depth,
+        pending_defer_flags,
+        in_deferred_repaint: Cell::new(false),
+        paint_retry_count: Cell::new(0),
         suppress_en_change,
     });
 
@@ -12385,9 +12811,48 @@ mod tests {
     }
 
     #[test]
+    fn merge_defer_flags_coalesces_bits_and_tracks_first_set() {
+        let cell = Cell::new(0u32);
+        assert!(!merge_defer_flags(&cell, 0));
+        assert!(merge_defer_flags(&cell, DEFER_FIT_PATH));
+        assert_eq!(cell.get(), DEFER_FIT_PATH);
+        // Subsequent schedules before flush coalesce without re-posting
+        assert!(!merge_defer_flags(&cell, DEFER_INVALIDATE_LIST));
+        assert!(!merge_defer_flags(&cell, DEFER_REDRAW_MAIN));
+        assert_eq!(
+            cell.get(),
+            DEFER_FIT_PATH | DEFER_INVALIDATE_LIST | DEFER_REDRAW_MAIN
+        );
+        // Taking clears pending mask so next schedule posts again
+        let taken = cell.replace(0);
+        assert_eq!(
+            taken,
+            DEFER_FIT_PATH | DEFER_INVALIDATE_LIST | DEFER_REDRAW_MAIN
+        );
+        assert!(merge_defer_flags(&cell, DEFER_FRAMECHANGED));
+        assert_eq!(cell.get(), DEFER_FRAMECHANGED);
+    }
+
+    #[test]
+    fn paint_retry_budget_caps_and_blocks_reentrancy() {
+        let in_def = Cell::new(false);
+        let cnt = Cell::new(0u8);
+        assert!(try_consume_paint_retry(&in_def, &cnt));
+        assert!(try_consume_paint_retry(&in_def, &cnt));
+        assert!(!try_consume_paint_retry(&in_def, &cnt));
+        cnt.set(0);
+        in_def.set(true);
+        assert!(!try_consume_paint_retry(&in_def, &cnt));
+        assert_eq!(cnt.get(), 0);
+        in_def.set(false);
+        assert!(try_consume_paint_retry(&in_def, &cnt));
+    }
+
+    #[test]
     fn gui_chrome_empty_initializes_null_handles() {
         let chrome = GuiChrome::empty();
         assert!(chrome.hwnd_main.is_null());
+        assert!(chrome.hwnd_list.is_null());
         assert!(chrome.hwnd_header.is_null());
         assert!(chrome.font.is_null());
         assert!(chrome.brush_win_bg.is_null());
@@ -12397,5 +12862,90 @@ mod tests {
         assert!(chrome.brush_hdr_border.is_null());
         assert!(!chrome.ime_default_off);
         assert!(!chrome.select_search_on_click);
+    }
+
+    #[test]
+    fn mimalloc_desktop_tuning_reclaims_rayon_burst_memory() {
+        configure_mimalloc_for_desktop();
+        register_heap_trim_hook(collect_mimalloc_heap);
+        configure_desktop_thread_pool();
+
+        unsafe {
+            assert_eq!(libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY), 0);
+            assert_eq!(libmimalloc_sys::mi_option_get(MI_OPTION_ARENA_PURGE_MULT), 1);
+            assert_eq!(libmimalloc_sys::mi_option_get(MI_OPTION_PAGE_COMMIT_ON_DEMAND), 1);
+            assert_eq!(libmimalloc_sys::mi_option_get(MI_OPTION_PAGE_FULL_RETAIN), 0);
+            assert_eq!(libmimalloc_sys::mi_option_get(MI_OPTION_PAGE_RECLAIM_ON_FREE), 1);
+            assert_eq!(libmimalloc_sys::mi_option_get(MI_OPTION_ARENA_MAX_OBJECT_SIZE), 512);
+        }
+
+        trim_process_heap_thorough();
+        let before = ProcessMem::current().private_bytes;
+
+        const WORKERS: usize = 12;
+        let b_alloc = Arc::new(std::sync::Barrier::new(WORKERS + 1));
+        let b_do_drop = Arc::new(std::sync::Barrier::new(WORKERS + 1));
+        let b_dropped = Arc::new(std::sync::Barrier::new(WORKERS + 1));
+        let b_do_trim = Arc::new(std::sync::Barrier::new(WORKERS + 1));
+        let b_trimmed = Arc::new(std::sync::Barrier::new(WORKERS + 1));
+
+        let mut handles = Vec::with_capacity(WORKERS);
+        for t in 0..WORKERS {
+            let ba = Arc::clone(&b_alloc);
+            let bdd = Arc::clone(&b_do_drop);
+            let bdp = Arc::clone(&b_dropped);
+            let bdt = Arc::clone(&b_do_trim);
+            let btm = Arc::clone(&b_trimmed);
+            handles.push(thread::spawn(move || {
+                let mut bufs = Vec::new();
+                for &sz in &[64 * 1024usize, 128 * 1024, 256 * 1024, 512 * 1024, 2 * 1024 * 1024] {
+                    let mut v = vec![0u8; sz];
+                    for off in (0..sz).step_by(4096) {
+                        v[off] = (t as u8).wrapping_add(1);
+                    }
+                    std::hint::black_box(&v);
+                    bufs.push(v);
+                }
+                ba.wait();
+                bdd.wait();
+                drop(bufs);
+                bdp.wait();
+                bdt.wait();
+                collect_mimalloc_heap();
+                btm.wait();
+            }));
+        }
+
+        b_alloc.wait();
+        let peak = ProcessMem::current().private_bytes;
+        b_do_drop.wait();
+        b_dropped.wait();
+        let after_drop = ProcessMem::current().private_bytes;
+        b_do_trim.wait();
+        b_trimmed.wait();
+        trim_process_heap_thorough();
+        let after_trim = ProcessMem::current().private_bytes;
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let to_mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let d_drop = after_drop.saturating_sub(before);
+        let d_trim = after_trim.saturating_sub(before);
+        eprintln!(
+            "mimalloc burst test: before={:.2} MiB, peak={:.2} MiB, after_drop={:.2} MiB (+{:.2}), after_trim={:.2} MiB (+{:.2})",
+            to_mib(before),
+            to_mib(peak),
+            to_mib(after_drop),
+            to_mib(d_drop),
+            to_mib(after_trim),
+            to_mib(d_trim),
+        );
+        assert!(
+            d_trim < 16 * 1024 * 1024,
+            "expected delta after_trim < 16 MiB, got {:.2} MiB",
+            to_mib(d_trim)
+        );
     }
 }

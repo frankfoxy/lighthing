@@ -155,6 +155,7 @@ const ID_RC_CANCEL: usize = 523;
 const ID_PROG_CANCEL: usize = 601;
 const TIMER_PROG_ANIM: usize = 1;
 const WM_PROG_UPDATE: u32 = WM_APP + 61;
+const WM_DIALOG_REPAINT: u32 = WM_APP + 62;
 
 static REG_INFO_CLS: Once = Once::new();
 static REG_CONFIRM_CLS: Once = Once::new();
@@ -998,10 +999,14 @@ unsafe extern "system" fn card_canvas_proc(
         };
         match msg {
             WM_ERASEBKGND => 1,
+            WM_DIALOG_REPAINT => {
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
                 if let Ok(st) = rc.try_borrow() {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let hdc = BeginPaint(hwnd, &mut ps);
                     let mut cr: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut cr);
                     let dpi = window_dpi(st.hwnd);
@@ -1019,8 +1024,10 @@ unsafe extern "system" fn card_canvas_proc(
                         st.font_kpi,
                         st.font_mono,
                     );
-                    EndPaint(hwnd, &ps);
+                } else {
+                    PostMessageW(hwnd, WM_DIALOG_REPAINT, 0, 0);
                 }
+                EndPaint(hwnd, &ps);
                 0
             }
             WM_MOUSEWHEEL => {
@@ -1220,10 +1227,14 @@ unsafe extern "system" fn card_wnd_proc(
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_DIALOG_REPAINT => {
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
                 if let Ok(st) = rc.try_borrow() {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let hdc = BeginPaint(hwnd, &mut ps);
                     let mut cr: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut cr);
                     let w = (cr.right - cr.left).max(1);
@@ -1269,8 +1280,10 @@ unsafe extern "system" fn card_wnd_proc(
                         }
                         windows_sys::Win32::Graphics::Gdi::DeleteDC(mem_dc);
                     }
-                    EndPaint(hwnd, &ps);
+                } else {
+                    PostMessageW(hwnd, WM_DIALOG_REPAINT, 0, 0);
                 }
+                EndPaint(hwnd, &ps);
                 0
             }
             WM_DRAWITEM => {
@@ -2674,10 +2687,14 @@ unsafe extern "system" fn confirm_wnd_proc(
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_DIALOG_REPAINT => {
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
                 if let Ok(st) = rc.try_borrow() {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let hdc = BeginPaint(hwnd, &mut ps);
                     let dpi = window_dpi(hwnd);
                     let mut rc_client: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rc_client);
@@ -2706,8 +2723,10 @@ unsafe extern "system" fn confirm_wnd_proc(
                         font_micro_bold: st.font_micro_bold,
                     };
                     draw_confirm_dialog_chrome(hdc, &rc_client, dpi, &spec);
-                    EndPaint(hwnd, &ps);
+                } else {
+                    PostMessageW(hwnd, WM_DIALOG_REPAINT, 0, 0);
                 }
+                EndPaint(hwnd, &ps);
                 0
             }
             WM_DRAWITEM => {
@@ -3282,10 +3301,14 @@ unsafe extern "system" fn progress_wnd_proc(
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_DIALOG_REPAINT => {
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
                 if let Ok(st) = rc.try_borrow() {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let hdc = BeginPaint(hwnd, &mut ps);
                     let dpi = window_dpi(hwnd);
                     let mut rc_client: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rc_client);
@@ -3308,8 +3331,10 @@ unsafe extern "system" fn progress_wnd_proc(
                         st.font_title,
                         st.font_body,
                     );
-                    EndPaint(hwnd, &ps);
+                } else {
+                    PostMessageW(hwnd, WM_DIALOG_REPAINT, 0, 0);
                 }
+                EndPaint(hwnd, &ps);
                 0
             }
             WM_DRAWITEM => {

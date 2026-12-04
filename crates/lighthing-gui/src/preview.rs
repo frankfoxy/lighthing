@@ -53,16 +53,16 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetClientRect, GetCursorPos, GetScrollInfo, IsWindowVisible, KillTimer, LoadCursorW,
-    MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetTimer, SetWindowPos,
-    ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, GWLP_USERDATA, HMENU, IDC_ARROW,
-    IDC_HAND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL,
-    SIF_PAGE, SIF_POS, SIF_RANGE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_COMMAND, WM_CREATE, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_DESTROY, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL,
-    WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
+    MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetTimer, ShowWindow,
+    TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU,
+    IDC_ARROW, IDC_HAND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SB_BOTTOM, SB_LINEDOWN,
+    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
+    SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP,
+    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
+    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
 
@@ -90,6 +90,7 @@ use crate::video::{format_timecode, DecodedVideoFrame, VideoController, VideoEve
 
 pub const WM_PREVIEW_READY: u32 = WM_APP + 17;
 pub const WM_PREVIEW_OPTS_CHANGED: u32 = WM_APP + 19;
+const WM_PREVIEW_REPAINT: u32 = WM_APP + 80;
 
 const CLS_PREVIEW_PANE: &str = "LighthingPreviewPane";
 const CLS_SHELL_HOST: &str = "LighthingPreviewShellHost";
@@ -3370,7 +3371,16 @@ unsafe extern "system" fn shell_host_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_ERASEBKGND => 1,
+        WM_ERASEBKGND => {
+            let dark = GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0;
+            let col = if dark { rgb(14, 15, 17) } else { rgb(252, 252, 253) };
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let br = CreateSolidBrush(col);
+            FillRect(wparam as HDC, &rc, br);
+            DeleteObject(br as _);
+            1
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -3990,9 +4000,17 @@ unsafe fn preview_pane_wnd_proc_inner(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
+        WM_PREVIEW_REPAINT => {
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
         WM_PAINT => {
             let Ok(mut st) = rc.try_borrow_mut() else {
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+                PostMessageW(hwnd, WM_PREVIEW_REPAINT, 0, 0);
+                return 0;
             };
             if st.destroyed {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -5145,7 +5163,7 @@ impl PreviewPane {
                 let cls1 = wide(CLS_PREVIEW_PANE);
                 let wc1 = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    style: CS_DBLCLKS,
+                    style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
                     lpfnWndProc: Some(preview_pane_wnd_proc),
                     cbClsExtra: 0,
                     cbWndExtra: 0,
@@ -5273,7 +5291,7 @@ impl PreviewPane {
                 0,
                 cls.as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | WS_CLIPCHILDREN | WS_VSCROLL,
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VSCROLL,
                 0,
                 0,
                 320,
@@ -5327,7 +5345,7 @@ impl PreviewPane {
                 0,
                 cls_host.as_ptr(),
                 wide("").as_ptr(),
-                WS_CHILD | WS_CLIPCHILDREN,
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                 0,
                 scale(36, dpi),
                 320,
@@ -5337,6 +5355,9 @@ impl PreviewPane {
                 hinst,
                 null(),
             );
+            if !hhost.is_null() {
+                SetWindowLongPtrW(hhost, GWLP_USERDATA, if dark { 1 } else { 0 });
+            }
             if let Ok(mut st) = rc.try_borrow_mut() {
                 if st.destroyed {
                     drop(st);
@@ -5431,36 +5452,19 @@ impl PreviewPane {
         }
     }
 
-    pub fn set_visible(&self, visible: bool) {
-        let hwnd = self.hwnd();
-        if !hwnd.is_null() {
-            unsafe {
-                ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
-            }
-        }
-    }
-
-    pub fn resize(&self, x: i32, y: i32, w: i32, h: i32) {
-        let hwnd = self.hwnd();
-        if !hwnd.is_null() {
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                );
-                InvalidateRect(hwnd, null(), 0);
+    pub fn hide_tooltip(&self) {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            if !st.destroyed {
+                unsafe {
+                    hide_pane_tip(&mut st);
+                }
             }
         }
     }
 
     pub fn update_theme(&mut self, dark: bool, dpi: u32, i18n: &I18n) {
         unsafe {
-            let (hwnd, hwnd_tip, old_fonts) = {
+            let (hwnd, hwnd_tip, hwnd_shell_host, old_fonts) = {
                 let Ok(mut st) = self.state.try_borrow_mut() else {
                     return;
                 };
@@ -5494,8 +5498,12 @@ impl PreviewPane {
                 if matches!(st.content, PreviewContent::Code { .. }) {
                     rebuild_visual_rows(&mut st);
                 }
-                (st.hwnd, st.hwnd_tip, old_fonts)
+                (st.hwnd, st.hwnd_tip, st.hwnd_shell_host, old_fonts)
             };
+            if !hwnd_shell_host.is_null() {
+                SetWindowLongPtrW(hwnd_shell_host, GWLP_USERDATA, if dark { 1 } else { 0 });
+                InvalidateRect(hwnd_shell_host, null(), 1);
+            }
 
             if !hwnd.is_null() {
                 apply_control_theme(hwnd, dark);
@@ -5541,41 +5549,46 @@ impl PreviewPane {
 
     pub fn apply_worker_result(&mut self, res: PreviewWorkerResult) {
         unsafe {
-            let Ok(mut st) = self.state.try_borrow_mut() else {
-                return;
-            };
-            if st.destroyed {
-                return;
-            }
-            if res.gen != st.gen_slot.load(Ordering::Acquire) {
-                return;
-            }
-            if st.current_path.as_deref() != Some(res.path.as_path()) {
-                return;
-            }
-            if !st.hwnd_shell_host.is_null() {
-                ShowWindow(st.hwnd_shell_host, SW_HIDE);
-            }
-            hide_pane_tip(&mut st);
-            st.sel_anchor = None;
-            st.sel_caret = None;
-            st.sel_dragging = false;
-            st.shell_available = res.shell_available;
-            st.content = res.content;
-            st.img_view.reset_for_new_image();
-            if matches!(st.content, PreviewContent::Image(_)) {
-                let mut pt = POINT { x: 0, y: 0 };
-                if GetCursorPos(&mut pt) != 0 && ScreenToClient(st.hwnd, &mut pt) != 0 {
-                    let mut cr: RECT = std::mem::zeroed();
-                    if GetClientRect(st.hwnd, &mut cr) != 0 && pt_in_rect(&cr, pt) {
-                        st.img_view.hover_pt = Some(pt);
+            let (hwnd_sh, hwnd_pane) = {
+                let Ok(mut st) = self.state.try_borrow_mut() else {
+                    return;
+                };
+                if st.destroyed {
+                    return;
+                }
+                if res.gen != st.gen_slot.load(Ordering::Acquire) {
+                    return;
+                }
+                if st.current_path.as_deref() != Some(res.path.as_path()) {
+                    return;
+                }
+                hide_pane_tip(&mut st);
+                st.sel_anchor = None;
+                st.sel_caret = None;
+                st.sel_dragging = false;
+                st.shell_available = res.shell_available;
+                st.content = res.content;
+                st.img_view.reset_for_new_image();
+                if matches!(st.content, PreviewContent::Image(_)) {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut pt) != 0 && ScreenToClient(st.hwnd, &mut pt) != 0 {
+                        let mut cr: RECT = std::mem::zeroed();
+                        if GetClientRect(st.hwnd, &mut cr) != 0 && pt_in_rect(&cr, pt) {
+                            st.img_view.hover_pt = Some(pt);
+                        }
                     }
                 }
+                st.scroll_line = 0;
+                rebuild_visual_rows(&mut st);
+                sync_pane_scrollbar(&mut st);
+                (st.hwnd_shell_host, st.hwnd)
+            };
+            if !hwnd_sh.is_null() {
+                ShowWindow(hwnd_sh, SW_HIDE);
             }
-            st.scroll_line = 0;
-            rebuild_visual_rows(&mut st);
-            sync_pane_scrollbar(&mut st);
-            InvalidateRect(st.hwnd, null(), 0);
+            if !hwnd_pane.is_null() {
+                InvalidateRect(hwnd_pane, null(), 0);
+            }
         }
     }
 
