@@ -4,7 +4,7 @@
 
 **[English](README.md) | [简体中文](README_CN.md)**
 
-[![Release](https://img.shields.io/badge/release-v0.5.0-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.2-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20(Pure%20Win32)-0078d4?style=flat-square)](#为什么选择-lighthing对比-everything)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
@@ -12,7 +12,7 @@
 **使用 Rust + 原生 Win32 API 从零构建的超轻量、超低内存 Windows 实时文件搜索引擎。**  
 保留 Everything 般的毫秒级交互与语法，融合 Zstd-3 块级 Trigram 剪枝、**免管理员实时同步**、**原生中文拼音首字母搜索**、内置代码/媒体预览、长按透明快捷键浮层（OSD）与 GitHub 自动更新——在 **1,496 万** 本地 NTFS 条目下，Hybrid 模式私有内存仅 **8.5–9.3 MiB**。
 
-<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.0 中文拼音首字母高亮检索" width="900" />
+<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.2 中文拼音首字母高亮检索" width="900" />
 
 </div>
 
@@ -22,7 +22,7 @@
 
 Lighthing 在兼容 Everything 查询语法、配置项与使用习惯的基础上，专门解决了大索引内存占用、权限门槛、中文检索与高阶键盘效率痛点：
 
-| 对比维度 | **Lighthing v0.5.0** | **Everything 1.4 / 1.5** |
+| 对比维度 | **Lighthing v0.5.2** | **Everything 1.4 / 1.5** |
 |---|---|---|
 | **1,496 万条目的私有内存占用** | **`Hybrid` 默认 mmap 模式仅 8.5 – 9.3 MiB** / `In-RAM` 模式 **344.6 MiB** | **1,116 – 1,248 MiB**（开启文件夹大小 + 快速排序时） |
 | **热查询延迟 (`kernel32` / `fpga` / `ext:pdf`)** | **1.41 ms / 2.13 ms / 2.61 ms** | 64.40 ms / 81.59 ms / 39.59 ms |
@@ -88,7 +88,7 @@ Release 产物体积（`opt-level = 3`，Thin LTO，去符号）：
 
 ---
 
-## 内置 GitHub 自动更新（`v0.5.0` 新增）
+## 内置 GitHub 自动更新
 
 Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈在后台自动检查 GitHub Releases（`frankfoxy/lighthing`，无任何第三方 HTTP 库膨胀，可在 `选项 -> 常规` 中开启或关闭，或点击 `帮助 -> 检查更新...`）：
 - **顶栏更新标签徽章**：当 GitHub 有新版本发布时，顶栏右上角及窗口标题自动出现可点击的绿色圆角标签（`↑ vX.Y.Z`）。
@@ -100,7 +100,7 @@ Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈在后台自动检查 G
 ## 快速上手
 
 ### 方式一：直接下载 Release 程序
-前往 [GitHub Releases](https://github.com/frankfoxy/lighthing/releases) 下载单文件 `lighthing-gui.exe` 或完整压缩包 `lighthing-v0.5.0-windows-x64.zip`。
+前往 [GitHub Releases](https://github.com/frankfoxy/lighthing/releases) 下载单文件 `lighthing-gui.exe` 或完整压缩包 `lighthing-v0.5.2-windows-x64.zip`。
 
 ### 方式二：从源码编译运行
 
@@ -142,11 +142,13 @@ cargo build --workspace --release
 
 ---
 
-## `v0.5.0` 核心更新
+## `v0.5.2` 核心更新
 
-- **GitHub 自动更新体系**：发现新版本时顶栏显示可点击升级标签，点击弹出按 **新特性 / 修复 / 增强** 分类展示的更新对话框，支持一键自动更新。
-- **16 页 Everything 对标设置中心**：完整落地字体与自定义配色（`ChooseColorW`）、多快捷键 `+ 追加` 绑定、NTFS 卷选择器、自定义目录定期重扫、`.efu` 文件列表挂载、右键菜单显隐控制与设置运行次数。
-- **交互细节打磨**：默认开启双击 `Path` 列直接打开所在目录；优化 Alt/Ctrl 长按 OSD 底部布局与 33% 半透明质感开关。
+- **自然语言日期与时间筛选**：支持在检索词任意位置输入 `today`、`yesterday`、`last week`、`今天`、`昨天`、`近3天`、`jintian`、`10/25`、`10/20..10/25` 等进行日期过滤与高亮（可在 `选项 -> 搜索` 开关）。
+- **专业图片预览、鸟瞰小地图与圆形放大镜**：支持平滑缩放/平移、`Fit` / `1:1` 模式、鸟瞰 `Map` 导航图与支持 `1/5/10px` 步进的光学圆形像素放大镜（`Loupe`）。
+- **全高侧边栏预览与状态持久化**：支持全高预览停靠（保持菜单与搜索框固定）、窗口位置/大小及排序列/方向记忆、运行历史排序加权，以及一键管理员重启与开机提权启动。
+- **mimalloc v3 内存调优与空闲回收**：引入桌面端 `mimalloc` 激进页回收配置、空闲视频/预览内存回收、同步与快照内存固定清理及默认 Git 内部子目录排除。
+- **Win32 架构加固与界面重绘修复**：全面迁移至 `SetWindowSubclass` 与 `Rc<RefCell>` 状态管理，修复空闲裁剪 `STATUS_HEAP_CORRUPTION` 崩溃、预览/列表重绘残影及 `NM_CUSTOMDRAW` 重入导致的实时输入不刷新问题，并新增 `Ctrl+Backspace`/`Ctrl+Delete` 按词删除。
 
 完整发布说明见 [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)，存储格式与架构详述见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 

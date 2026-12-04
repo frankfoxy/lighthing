@@ -1,18 +1,16 @@
-# Lighthing v0.5.0 Release Notes
+# Lighthing v0.5.2 Release Notes
 
 ## 新特性 (New Features)
-- **GitHub Auto-Updater & Title-Bar Release Badge**: Automatically checks GitHub Releases (`frankfoxy/lighthing`) in the background (configurable in Options → General) and shows a clickable green pill badge (`↑ vX.Y.Z`) right-aligned on the top bar and window title when a newer version is available.
-- **Categorized Update Dialog & One-Click Atomic Upgrade**: Clicking the update badge opens a themed update dialog with release notes grouped into **新特性 (New Features)**, **修复 (Fixes)**, and **增强 (Enhancements)**, download progress bar, and automatic executable swap + clean single-instance restart.
-- **16-Page Everything-Compatible Options Dialog**: Redesigned Options (`Tools → Options`) into 16 structured categories matching Everything (`General`, `UI`, `Home`, `Search`, `Results`, `Fonts & Colors`, `Preview`, `Context Menu`, `Keyboard`, `History`, `Indexes`, `NTFS`, `Folders`, `File Lists`, `Exclude`, `Advanced`) with live Apply and dark/light theming.
-- **Hold-Alt/Ctrl Translucent Shortcut OSD**: Holding `Alt` / `Ctrl` / `Alt+Shift` / `Ctrl+Shift` reveals a bottom-docked floating shortcut HUD with configurable enable toggle and glass opacity slider (`10%–95%`, default `33%`).
-- **Everything `.efu` File Lists & NTFS/Folder Synchronization**: Load static/offline `.efu` file lists alongside live NTFS drives, pick monitored NTFS volumes interactively, configure periodic custom folder rescans, import `Everything.ini` & `Run History.csv`, and customize fonts and 8 core UI/highlight colors.
+- **Natural-Language Date & Time Search**: Filter directly by relative/calendar dates anywhere in queries (`today`, `yesterday`, `last week`, `今天`, `昨天`, `上周`, `近3天`, `jintian`, `10/25`, `10/20..10/25`, `>=10/25`), with matching keyword highlights and an `Options → Search` toggle (`natural_date_keywords`).
+- **Pro Image Preview Viewer, Minimap & Optical Circular Loupe**: Smooth zoom/pan, `Fit` / `1:1` modes, bird's-eye `Map` navigator, and optical circular pixel `Loupe` with `1/5/10px` keyboard stepping.
+- **Full-Height Side Preview & Window/Sort Memory**: Full-height preview dock keeping the menu/search bar fixed, automatic window geometry persistence, last sort column/direction persistence, and Run History ranking boost.
+- **Run as Administrator & Elevated Startup**: Added one-click elevation, elevated startup support, and expanded shortcut bindings (while removing conflicting `Ctrl+Shift+Q/W`).
 
 ## 修复 (Fixes)
-- **Double-Click Path Column Opens Parent Folder**: Double-clicking inside the `Path` column (`LVM_SUBITEMHITTEST`) opens the parent directory directly in Explorer (enabled by default and toggleable in Options → Results).
-- **Bottom-Edge OSD Placement & Crisp Translucent Border**: Anchored the Shortcut OSD near the bottom of the main window with layered premultiplied alpha border rendering so active search results in the center are never obscured.
-- **Consistent Context Menu & Run Count Management**: Added configurable Context Menu item visibility (`Show` / `Shift-Only` / `Hide`) and the `Set Run Count...` action dialog.
+- **Idle Trim Heap Corruption Fix**: Fixed `STATUS_HEAP_CORRUPTION` crashes during background idle memory trim.
+- **Comprehensive Preview/List Repaint & Live Input Refresh Fixes**: Resolved panel expand/collapse ghosting, splitter drag artifacts, tooltip remnants, theme background erase issues, and a re-entrant `NM_CUSTOMDRAW` / `LVN_GETDISPINFOW` borrow loop that could freeze live typing refresh.
+- **Non-Modal Update Status & Input Word Deletion**: Made update check status dialogs non-modal and added `Ctrl+Backspace` / `Ctrl+Delete` word deletion across search and dialog inputs.
 
 ## 增强 (Enhancements)
-- **Zero-Bloat Native WinHTTP Client**: Implemented HTTPS release checks and streaming binary downloads using Windows `winhttp.dll` with automatic system proxy support and zero external HTTP crate dependencies.
-- **Multi-Shortcut Command Bindings**: Options → Keyboard supports `+ Add` to bind multiple key chords per command cleanly while filtering and searching commands.
-- **Bilingual Homepage & Verified Benchmarks Showcase**: Updated `README.md` and `README_CN.md` with Everything comparisons, live v0.5.0 feature screenshots, and 14.96M NTFS entry benchmark metrics.
+- **mimalloc v3 Allocator & Aggressive Desktop Memory Trim**: Adopted `mimalloc` with desktop purge/reclaim tuning, cleared sync/snapshot memory pins, reclaimed idle video/preview memory, and added default Git internal subdirectory exclusions.
+- **Win32 Architecture Hardening**: Migrated subclassing to safe `SetWindowSubclass`, window states to `Rc<RefCell>`, and completed a broad FFI, COM, GDI, concurrency, and security hardening pass plus lazy-initialized fast Options loading.

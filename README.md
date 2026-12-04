@@ -4,7 +4,7 @@
 
 **[English](README.md) | [简体中文](README_CN.md)**
 
-[![Release](https://img.shields.io/badge/release-v0.5.0-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.2-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20(Pure%20Win32)-0078d4?style=flat-square)](#why-lighthing--vs-everything)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
@@ -12,7 +12,7 @@
 **Ultra-lightweight, open-source Windows file search engine built in Pure Rust + Native Win32.**  
 Combines Everything-style instant UX, Zstd-3 block trigram pruning, live zero-admin sync, native Chinese Pinyin search, built-in code/media preview, hold-key translucent Shortcut OSD, and GitHub auto-updates — using **< 10 MiB private RAM** on **14.96 million files**.
 
-<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.0 Dark UI with Chinese Pinyin Search" width="900" />
+<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.2 Dark UI with Chinese Pinyin Search" width="900" />
 
 </div>
 
@@ -22,7 +22,7 @@ Combines Everything-style instant UX, Zstd-3 block trigram pruning, live zero-ad
 
 Lighthing keeps Everything's speed, query syntax, and familiar workflow — and removes its pain points around memory footprint, admin privileges, Pinyin search, file previews, keyboard ergonomics, and closed-source extensibility:
 
-| Capability | **Lighthing v0.5.0** | **Everything 1.4 / 1.5** |
+| Capability | **Lighthing v0.5.2** | **Everything 1.4 / 1.5** |
 |---|---|---|
 | **Private RAM on 14.96M NTFS Entries** | **8.5 – 9.3 MiB** (`Hybrid` mmap default) / **344.6 MiB** (`In-RAM`) | **1,116 – 1,248 MiB** (1.5 with folder size + fast sort) |
 | **Warm Query Speed (`kernel32` / `fpga` / `ext:pdf`)** | **1.41 ms / 2.13 ms / 2.61 ms** | 64.40 ms / 81.59 ms / 39.59 ms |
@@ -88,7 +88,7 @@ Release binary footprint (`opt-level = 3`, thin LTO, stripped symbols):
 
 ---
 
-## Built-in GitHub Auto-Updater (`v0.5.0`)
+## Built-in GitHub Auto-Updater
 
 Lighthing automatically checks GitHub Releases (`frankfoxy/lighthing`) in the background (toggleable in **Options → General**, or triggered manually via **Help → Check for Updates...**) using Windows' native `WinHTTP` stack (zero extra binary bloat):
 - Displays a clickable green badge (`↑ vX.Y.Z`) right-aligned on the top bar & window title whenever a newer version ships.
@@ -100,7 +100,7 @@ Lighthing automatically checks GitHub Releases (`frankfoxy/lighthing`) in the ba
 ## Quick Start
 
 ### Option A: Download Release Binary
-Grab `lighthing-gui.exe` or `lighthing-v0.5.0-windows-x64.zip` from [GitHub Releases](https://github.com/frankfoxy/lighthing/releases).
+Grab `lighthing-gui.exe` or `lighthing-v0.5.2-windows-x64.zip` from [GitHub Releases](https://github.com/frankfoxy/lighthing/releases).
 
 ### Option B: Build from Source
 
@@ -143,12 +143,13 @@ If you are migrating from Everything:
 
 ---
 
-## What's New in `v0.5.0`
+## What's New in `v0.5.2`
 
-- **GitHub Auto-Updater**: Top-bar clickable update pill tag, 3-category changelog dialog (`New Features` / `Fixes` / `Enhancements`), native WinHTTP downloader, and atomic self-restart.
-- **16-Page Everything-Grouped Options**: Completed all 3 stages — Fonts & Colors (`ChooseColorW`), multi-shortcut `+ Add` bindings, NTFS volume selector, periodic folder rescan, Everything `.efu` file lists, `Run History` limits, `Context Menu` visibility + `Set Run Count...`.
-- **Double-Click Path Opens Folder**: Double-clicking inside the `Path` column opens the parent folder directly in Explorer (default ON).
-- **Translucent Hold-Key OSD Controls**: Bottom-anchored layout with configurable enable toggle and `10%–95%` opacity slider (`33%` default).
+- **Natural-Language Date Search**: Filter files with `today`, `yesterday`, `last week`, `今天`, `昨天`, `近3天`, `jintian`, `10/25`, or `10/20..10/25` anywhere in the query (toggleable via `Options → Search`).
+- **Pro Image Preview, Minimap & Optical Circular Loupe**: Smooth zoom/pan, `Fit` / `1:1`, bird's-eye `Map` navigator, and optical circular `Loupe` with `1/5/10px` keyboard stepping.
+- **Full-Height Side Preview & State Persistence**: Full-height dock layout with fixed menu/search bar, window geometry and last sort column/direction persistence, Run History ranking boost, plus Run as Administrator & elevated startup.
+- **mimalloc v3 Tuning & Idle Memory Reclaim**: Desktop `mimalloc` purge/reclaim tuning, idle video/preview memory reclamation, sync/snapshot pin cleanup, and default Git internal subdirectory exclusions.
+- **Win32 Hardening & Repaint/Refresh Fixes**: Migrated subclassing to `SetWindowSubclass` and window states to `Rc<RefCell>`, fixed idle-trim `STATUS_HEAP_CORRUPTION`, resolved preview/list ghosting and `NM_CUSTOMDRAW` re-entrancy freezes, and added `Ctrl+Backspace`/`Ctrl+Delete` word deletion.
 
 See full history in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) and architecture deep-dives in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
