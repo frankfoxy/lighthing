@@ -445,6 +445,7 @@ pub fn build_osd_payload(
             (sc.toggle_folder_only.as_str(), "filter", lbl("全部/文件夹/文件", "All / Folder / File")),
             (sc.toggle_media_filter.as_str(), "filter", lbl("视频 / 图片 / 音频", "Video / Image / Audio")),
             (sc.toggle_work_filter.as_str(), "filter", lbl("文档 / 代码 / 压缩包", "Doc / Code / Zip")),
+            (sc.toggle_app_filter.as_str(), "filter", lbl("应用快速启动 (APP)", "Application (APP)")),
             (sc.toggle_match_case.as_str(), "search", lbl("区分大小写 (Aa)", "Match Case (Aa)")),
             (sc.toggle_whole_word.as_str(), "search", lbl("词匹配 (ab / [ab])", "Word Match (ab)")),
             (sc.toggle_match_path.as_str(), "search", lbl("匹配完整路径", "Match Full Path")),

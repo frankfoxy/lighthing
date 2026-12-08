@@ -7,7 +7,7 @@ use std::sync::Once;
 
 use lighthing_core::{FutureMtimeMode, StorageMode};
 use lighthing_ntfs::{is_ntfs_admin_available, list_local_volumes};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, FillRect, RedrawWindow, SetBkColor, SetTextColor, HBRUSH, HDC,
     HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
@@ -34,19 +34,21 @@ use windows_sys::Win32::UI::Shell::{
     SetWindowSubclass, BROWSEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, LoadCursorW,
-    MessageBoxW, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE,
-    CBS_DROPDOWNLIST, CREATESTRUCTW, DLGC_WANTALLKEYS, EN_CHANGE, EN_SETFOCUS, ES_AUTOHSCROLL,
-    ES_CENTER, ES_NUMBER, ES_READONLY, GWLP_USERDATA, IDC_ARROW, IDYES, LB_ADDSTRING, LB_GETCURSEL,
-    LB_SETCURSEL, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONQUESTION, MB_OK, MB_YESNO, SW_HIDE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETDLGCODE, WM_HSCROLL, WM_KEYDOWN, WM_NCDESTROY,
-    WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SYSCHAR, WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetClientRect, GetWindowRect,
+    IsWindow, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu,
+    AppendMenuW, CreatePopupMenu, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
+    CREATESTRUCTW, DLGC_WANTALLKEYS, EN_CHANGE, EN_SETFOCUS, ES_AUTOHSCROLL, ES_CENTER, ES_NUMBER,
+    ES_READONLY, GWLP_USERDATA, IDC_ARROW, IDYES, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
+    LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_ICONQUESTION, MB_OK, MB_YESNO, MF_SEPARATOR, MF_STRING, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+    WM_ERASEBKGND, WM_GETDLGCODE, WM_HSCROLL, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT,
+    WM_SETREDRAW, WM_SYSCHAR, WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::config::{
@@ -69,7 +71,7 @@ use crate::theme::{
 
 const BST_UNCHECKED: WPARAM = 0;
 const BST_CHECKED: WPARAM = 1;
-const NUM_PAGES: usize = 16;
+const NUM_PAGES: usize = 17;
 const CC_RGBINIT_FLAG: u32 = 0x0000_0001;
 const CC_FULLOPEN_FLAG: u32 = 0x0000_0002;
 const CB_GETLBTEXT: u32 = 0x0148;
@@ -105,6 +107,8 @@ pub const OPT_ACT_OPEN_RUN_HIST: usize = 4;
 pub const OPT_ACT_CLEAR_SEARCH_HIST: usize = 5;
 pub const OPT_ACT_OPEN_INI: usize = 6;
 pub const OPT_ACT_RESCAN_FOLDERS: usize = 7;
+pub const OPT_ACT_OPEN_EFU_EDITOR: usize = 8;
+pub const OPT_ACT_OPEN_APP_ALIASES: usize = 9;
 
 pub struct OptionsResult {
     pub cfg: AppConfig,
@@ -126,17 +130,18 @@ pub enum OptionsTab {
     Home = 2,
     Search = 3,
     Results = 4,
-    FontsAndColors = 5,
-    Preview = 6,
-    ContextMenu = 7,
-    Keyboard = 8,
-    History = 9,
-    Indexes = 10,
-    Ntfs = 11,
-    Folders = 12,
-    FileLists = 13,
-    Exclude = 14,
-    Advanced = 15,
+    AppLauncher = 5,
+    FontsAndColors = 6,
+    Preview = 7,
+    ContextMenu = 8,
+    Keyboard = 9,
+    History = 10,
+    Indexes = 11,
+    Ntfs = 12,
+    Folders = 13,
+    FileLists = 14,
+    Exclude = 15,
+    Advanced = 16,
 }
 
 const CLS_OPTIONS: &str = "LighthingOptionsDlg";
@@ -186,6 +191,8 @@ const ID_UI_RUN_BG: usize = 1133;
 const ID_UI_TRAY_ICON: usize = 1134;
 const ID_UI_SINGLE_TRAY: usize = 1135;
 const ID_UI_NEW_WIN_TRAY: usize = 1136;
+const ID_UI_WIN_OPACITY_SLIDER: usize = 1137;
+const ID_UI_WIN_OPACITY_EDIT: usize = 1138;
 
 // Page 2: Home
 const ID_HOME_CASE: usize = 1141;
@@ -223,8 +230,21 @@ const ID_RES_REN_SKIP_EXT: usize = 1160;
 const ID_RES_DATE_DESC: usize = 1171;
 const ID_RES_SIZE_DESC: usize = 1172;
 const ID_RES_FULL_ROW: usize = 1173;
+const ID_RES_ALT_ROW: usize = 1174;
+const ID_RES_SINGLE_CLICK: usize = 1175;
 
-// Page 5: Fonts & Colors
+// Page 5: APP Launcher
+const ID_APP_SORT_RUN_COUNT: usize = 1191;
+const ID_APP_PORTABLE_EXTS: usize = 1192;
+const ID_APP_EXCL_PATTERNS: usize = 1193;
+const ID_APP_SUPP_LIMIT: usize = 1194;
+const ID_APP_INC_RUN_HIST: usize = 1195;
+const ID_APP_EXCL_KBUILD: usize = 1196;
+const ID_APP_SHOW_SCRIPT_EXT: usize = 1197;
+const ID_APP_PRESERVE_VER: usize = 1198;
+const ID_APP_BTN_ALIASES: usize = 1199;
+
+// Page 6: Fonts & Colors
 const ID_FC_FONT_FAMILY: usize = 1181;
 const ID_FC_COLOR_LIST: usize = 1182;
 const ID_FC_SWATCH: usize = 1183;
@@ -268,6 +288,8 @@ const ID_KB_CMD_EDIT: usize = 1214;
 const ID_KB_CMD_CLR: usize = 1215;
 const ID_KB_CMD_DEF: usize = 1216;
 const ID_KB_CMD_ADD: usize = 1217;
+const ID_KB_APP_EDIT: usize = 1218;
+const ID_KB_APP_CLR: usize = 1219;
 
 // Page 9: History
 const ID_HIST_ENABLE_RUN: usize = 1451;
@@ -303,6 +325,7 @@ const ID_FLD_INTERVAL: usize = 1425;
 const ID_EFU_LIST: usize = 1431;
 const ID_EFU_ADD: usize = 1432;
 const ID_EFU_REM: usize = 1433;
+const ID_EFU_EDIT: usize = 1434;
 
 // Page 14: Exclude
 const ID_EXCL_EN: usize = 1501;
@@ -314,6 +337,7 @@ const ID_EXCL_PAT_EDIT: usize = 1506;
 const ID_EXCL_ADD_PAT: usize = 1507;
 const ID_EXCL_INCLUDE_ONLY: usize = 1508;
 const ID_EXCL_FILES: usize = 1509;
+const ID_EXCL_DEV_PRESETS: usize = 1510;
 
 // Page 9: Advanced ([SyncThrottle])
 const ID_ADV_BURST_EN: usize = 1601;
@@ -365,6 +389,7 @@ const COMMANDS: &[CmdDesc] = &[
     CmdDesc { label: "Search | Cycle Filter (Folder / File / All)", get: |s| &s.toggle_folder_only, set: |s, v| s.toggle_folder_only = v },
     CmdDesc { label: "Search | Cycle Media Filter (Video / Image / Audio / All)", get: |s| &s.toggle_media_filter, set: |s, v| s.toggle_media_filter = v },
     CmdDesc { label: "Search | Cycle Work Filter (Doc / Code / Zip / All)", get: |s| &s.toggle_work_filter, set: |s, v| s.toggle_work_filter = v },
+    CmdDesc { label: "Search | Toggle Application (APP) Filter", get: |s| &s.toggle_app_filter, set: |s, v| s.toggle_app_filter = v },
     CmdDesc { label: "Search | Reset Search & Modifiers", get: |s| &s.reset_search, set: |s, v| s.reset_search = v },
     CmdDesc { label: "Search | Match Path", get: |s| &s.toggle_match_path, set: |s, v| s.toggle_match_path = v },
     CmdDesc { label: "Search | Cycle Whole Match (Off / Word / Full Name)", get: |s| &s.toggle_whole_word, set: |s, v| s.toggle_whole_word = v },
@@ -442,7 +467,7 @@ struct OptionsState {
     desktop_shortcut: bool,
     orig_desktop_shortcut: bool,
     active_tab: usize,
-    active_global_slot: usize, // 0 = toggle, 1 = show, 2 = new
+    active_global_slot: usize, // 0 = toggle, 1 = show, 2 = new, 3 = app
     selected_cmd_idx: Option<usize>,
     selected_ctx_item: usize,
     selected_color_item: usize,
@@ -500,6 +525,8 @@ struct OptionsState {
     hwnd_ui_tray_icon: HWND,
     hwnd_ui_single_tray: HWND,
     hwnd_ui_new_win_tray: HWND,
+    hwnd_win_opacity_slider: HWND,
+    hwnd_win_opacity_edit: HWND,
 
     // Page 2: Home
     hwnd_home_case: HWND,
@@ -537,6 +564,18 @@ struct OptionsState {
     hwnd_res_date_desc: HWND,
     hwnd_res_size_desc: HWND,
     hwnd_res_full_row: HWND,
+    hwnd_res_alt_row: HWND,
+    hwnd_res_single_click: HWND,
+
+    // Page 5: APP Launcher
+    hwnd_app_sort_run_count: HWND,
+    hwnd_app_portable_exts: HWND,
+    hwnd_app_excl_patterns: HWND,
+    hwnd_app_supp_limit: HWND,
+    hwnd_app_inc_run_hist: HWND,
+    hwnd_app_excl_kbuild: HWND,
+    hwnd_app_show_script_ext: HWND,
+    hwnd_app_preserve_ver: HWND,
 
     // Page 5: Fonts & Colors
     hwnd_fc_font_family: HWND,
@@ -567,6 +606,7 @@ struct OptionsState {
     hwnd_hk_toggle: HWND,
     hwnd_hk_show: HWND,
     hwnd_hk_new: HWND,
+    hwnd_hk_app: HWND,
     hwnd_mod_ctrl: HWND,
     hwnd_mod_alt: HWND,
     hwnd_mod_shift: HWND,
@@ -654,6 +694,7 @@ fn global_slot_ref(cfg: &AppConfig, slot: usize) -> &str {
     match slot {
         1 => &cfg.global_hotkey_show,
         2 => &cfg.global_hotkey_new,
+        3 => &cfg.global_hotkey_app,
         _ => &cfg.global_hotkey,
     }
 }
@@ -662,6 +703,7 @@ fn global_slot_set(cfg: &mut AppConfig, slot: usize, val: String) {
     match slot {
         1 => cfg.global_hotkey_show = val,
         2 => cfg.global_hotkey_new = val,
+        3 => cfg.global_hotkey_app = val,
         _ => cfg.global_hotkey = val,
     }
 }
@@ -983,6 +1025,7 @@ unsafe fn sync_keyboard_controls(st: &mut OptionsState) {
     SetWindowTextW(st.hwnd_hk_toggle, wide(&fmt_hotkey_display(&st.cfg.global_hotkey)).as_ptr());
     SetWindowTextW(st.hwnd_hk_show, wide(&fmt_hotkey_display(&st.cfg.global_hotkey_show)).as_ptr());
     SetWindowTextW(st.hwnd_hk_new, wide(&fmt_hotkey_display(&st.cfg.global_hotkey_new)).as_ptr());
+    SetWindowTextW(st.hwnd_hk_app, wide(&fmt_hotkey_display(&st.cfg.global_hotkey_app)).as_ptr());
 
     let active_spec = global_slot_ref(&st.cfg, st.active_global_slot);
     let (c, a, s, w) = KeyChord::parse(active_spec)
@@ -1267,6 +1310,9 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             set_chk(st.hwnd_ui_tray_icon, st.cfg.show_tray_icon);
             set_chk(st.hwnd_ui_single_tray, st.cfg.single_click_tray);
             set_chk(st.hwnd_ui_new_win_tray, st.cfg.new_window_from_tray);
+            let wop = (st.cfg.window_opacity as i32).clamp(30, 100);
+            SendMessageW(st.hwnd_win_opacity_slider, TBM_SETPOS, 1, wop as isize);
+            SetWindowTextW(st.hwnd_win_opacity_edit, wide(&wop.to_string()).as_ptr());
         }
         2 => {
             SendMessageW(st.hwnd_home_case, CB_SETCURSEL, tri_to_idx(st.cfg.home_match_case), 0);
@@ -1274,7 +1320,7 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             SendMessageW(st.hwnd_home_path, CB_SETCURSEL, tri_to_idx(st.cfg.home_match_path), 0);
             SendMessageW(st.hwnd_home_regex, CB_SETCURSEL, tri_to_idx(st.cfg.home_regex), 0);
             SendMessageW(st.hwnd_home_pinyin, CB_SETCURSEL, tri_to_idx(st.cfg.home_pinyin), 0);
-            let hf_idx = if st.cfg.home_filter < 0 { 0 } else { (st.cfg.home_filter as usize + 1).min(10) };
+            let hf_idx = if st.cfg.home_filter < 0 { 0 } else { (st.cfg.home_filter as usize + 1).min(11) };
             SendMessageW(st.hwnd_home_filter, CB_SETCURSEL, hf_idx, 0);
             let hs_idx = if st.cfg.home_sort < 0 { 0 } else { (st.cfg.home_sort as usize + 1).min(4) };
             SendMessageW(st.hwnd_home_sort, CB_SETCURSEL, hs_idx, 0);
@@ -1316,13 +1362,28 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             set_chk(st.hwnd_res_date_desc, st.cfg.sort_date_desc_first);
             set_chk(st.hwnd_res_size_desc, st.cfg.sort_size_desc_first);
             set_chk(st.hwnd_res_full_row, st.cfg.full_row_select);
+            set_chk(st.hwnd_res_alt_row, st.cfg.alternate_row_color);
+            set_chk(st.hwnd_res_single_click, st.cfg.single_click_open);
         }
         5 => {
+            set_chk(st.hwnd_app_sort_run_count, st.cfg.app_sort_by_run_count);
+            SetWindowTextW(st.hwnd_app_portable_exts, wide(&st.cfg.app_portable_exts).as_ptr());
+            SetWindowTextW(st.hwnd_app_excl_patterns, wide(&st.cfg.app_exclude_patterns).as_ptr());
+            SetWindowTextW(
+                st.hwnd_app_supp_limit,
+                wide(&st.cfg.app_supplement_limit.to_string()).as_ptr(),
+            );
+            set_chk(st.hwnd_app_inc_run_hist, st.cfg.app_include_run_history);
+            set_chk(st.hwnd_app_excl_kbuild, st.cfg.app_exclude_kbuild_cmd);
+            set_chk(st.hwnd_app_show_script_ext, st.cfg.app_show_script_ext);
+            set_chk(st.hwnd_app_preserve_ver, st.cfg.app_preserve_version_name);
+        }
+        6 => {
             sync_font_controls(st);
             SendMessageW(st.hwnd_fc_color_list, LB_SETCURSEL, st.selected_color_item.min(7), 0);
             sync_color_swatch(st);
         }
-        6 => {
+        7 => {
             set_chk(st.hwnd_prv_show, st.cfg.show_preview_panel);
             let dock_idx = match st.cfg.preview_side {
                 PreviewDock::Left => 0,
@@ -1338,7 +1399,7 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             SetWindowTextW(st.hwnd_prv_height, wide(&st.cfg.preview_panel_height.to_string()).as_ptr());
             SetWindowTextW(st.hwnd_prv_maxkb, wide(&st.cfg.preview_max_text_kb.to_string()).as_ptr());
         }
-        7 => {
+        8 => {
             let cm_idx = if st.cfg.context_menu_mode == ContextMenuMode::Fast { 1 } else { 0 };
             SendMessageW(st.hwnd_ctx_mode, CB_SETCURSEL, cm_idx, 0);
             set_chk(st.hwnd_ctx_warmup, st.cfg.shell_menu_warmup);
@@ -1346,26 +1407,26 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             SendMessageW(st.hwnd_ctx_item_list, LB_SETCURSEL, st.selected_ctx_item, 0);
             sync_ctx_item_vis_combo(st);
         }
-        8 => {
+        9 => {
             sync_keyboard_controls(st);
             populate_command_list(st);
         }
-        9 => {
+        10 => {
             set_chk(st.hwnd_hist_enable_run, st.cfg.enable_run_history);
             set_chk(st.hwnd_hist_enable_search, st.cfg.enable_search_history);
             SetWindowTextW(st.hwnd_hist_max_search, wide(&st.cfg.max_search_history.to_string()).as_ptr());
         }
-        10 => {
+        11 => {
             let mode_idx = if st.cfg.storage_mode == StorageMode::InMemory { 1 } else { 0 };
             SendMessageW(st.hwnd_idx_mode, CB_SETCURSEL, mode_idx, 0);
             set_chk(st.hwnd_idx_live, st.cfg.auto_refresh);
             SetWindowTextW(st.hwnd_idx_drives, wide(&st.cfg.watched_drives).as_ptr());
             SetWindowTextW(st.hwnd_idx_db_loc, wide(&st.cfg.database_location).as_ptr());
         }
-        11 => {
+        12 => {
             refresh_ntfs_list_ui(st);
         }
-        12 => {
+        13 => {
             sync_excl_folders_listbox(st.hwnd_fld_list, &st.cfg.custom_folders);
             let iv_idx = INTERVAL_MINS
                 .iter()
@@ -1373,10 +1434,10 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
                 .unwrap_or(4);
             SendMessageW(st.hwnd_fld_interval, CB_SETCURSEL, iv_idx, 0);
         }
-        13 => {
+        14 => {
             sync_excl_folders_listbox(st.hwnd_efu_list, &st.cfg.file_lists);
         }
-        14 => {
+        15 => {
             set_chk(st.hwnd_excl_en, st.cfg.exclude.enable_exclude);
             set_chk(st.hwnd_excl_hidden, st.cfg.exclude.exclude_hidden_and_system);
             sync_excl_folders_listbox(st.hwnd_excl_folders_list, &st.cfg.exclude.exclude_folders);
@@ -1384,7 +1445,7 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             SetWindowTextW(st.hwnd_excl_include_only, wide(&st.cfg.exclude.include_only_files).as_ptr());
             SetWindowTextW(st.hwnd_excl_files, wide(&st.cfg.exclude.exclude_files).as_ptr());
         }
-        15 => {
+        16 => {
             let t = &st.cfg.sync_throttle;
             set_chk(st.hwnd_adv_burst_en, t.enable_burst_cooldown);
             set_chk(st.hwnd_adv_track_size, t.track_size_updates);
@@ -1486,6 +1547,14 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.cfg.show_tray_icon = get_chk(st.hwnd_ui_tray_icon);
         st.cfg.single_click_tray = get_chk(st.hwnd_ui_single_tray);
         st.cfg.new_window_from_tray = get_chk(st.hwnd_ui_new_win_tray);
+        let wop_txt = edit_text(st.hwnd_win_opacity_edit);
+        let wop = wop_txt
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .unwrap_or_else(|| SendMessageW(st.hwnd_win_opacity_slider, TBM_GETPOS, 0, 0) as i32)
+            .clamp(30, 100) as u8;
+        st.cfg.window_opacity = wop;
     }
 
     if st.page_created[2] {
@@ -1495,7 +1564,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.cfg.home_regex = idx_to_tri(SendMessageW(st.hwnd_home_regex, CB_GETCURSEL, 0, 0));
         st.cfg.home_pinyin = idx_to_tri(SendMessageW(st.hwnd_home_pinyin, CB_GETCURSEL, 0, 0));
         let hf_sel = SendMessageW(st.hwnd_home_filter, CB_GETCURSEL, 0, 0);
-        st.cfg.home_filter = if hf_sel <= 0 { -1 } else { (hf_sel as i32 - 1).clamp(0, 9) };
+        st.cfg.home_filter = if hf_sel <= 0 { -1 } else { (hf_sel as i32 - 1).clamp(0, 10) };
         let hs_sel = SendMessageW(st.hwnd_home_sort, CB_GETCURSEL, 0, 0);
         st.cfg.home_sort = if hs_sel <= 0 { -1 } else { (hs_sel as i32 - 1).clamp(0, 3) };
         st.cfg.home_search = edit_text(st.hwnd_home_search);
@@ -1538,9 +1607,24 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.cfg.sort_date_desc_first = get_chk(st.hwnd_res_date_desc);
         st.cfg.sort_size_desc_first = get_chk(st.hwnd_res_size_desc);
         st.cfg.full_row_select = get_chk(st.hwnd_res_full_row);
+        st.cfg.alternate_row_color = get_chk(st.hwnd_res_alt_row);
+        st.cfg.single_click_open = get_chk(st.hwnd_res_single_click);
     }
 
     if st.page_created[5] {
+        st.cfg.app_sort_by_run_count = get_chk(st.hwnd_app_sort_run_count);
+        st.cfg.app_portable_exts = edit_text(st.hwnd_app_portable_exts).trim().to_string();
+        st.cfg.app_exclude_patterns = edit_text(st.hwnd_app_excl_patterns).trim().to_string();
+        if let Ok(lim) = edit_text(st.hwnd_app_supp_limit).trim().parse::<usize>() {
+            st.cfg.app_supplement_limit = lim.clamp(32, 2000);
+        }
+        st.cfg.app_include_run_history = get_chk(st.hwnd_app_inc_run_hist);
+        st.cfg.app_exclude_kbuild_cmd = get_chk(st.hwnd_app_excl_kbuild);
+        st.cfg.app_show_script_ext = get_chk(st.hwnd_app_show_script_ext);
+        st.cfg.app_preserve_version_name = get_chk(st.hwnd_app_preserve_ver);
+    }
+
+    if st.page_created[6] {
         let ff_sel = SendMessageW(st.hwnd_fc_font_family, CB_GETCURSEL, 0, 0);
         if ff_sel >= 0 {
             let idx = ff_sel as usize;
@@ -1556,7 +1640,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         }
     }
 
-    if st.page_created[6] {
+    if st.page_created[7] {
         st.cfg.show_preview_panel = get_chk(st.hwnd_prv_show);
         st.cfg.preview_side = match SendMessageW(st.hwnd_prv_dock, CB_GETCURSEL, 0, 0) {
             1 => PreviewDock::Bottom,
@@ -1578,7 +1662,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         }
     }
 
-    if st.page_created[7] {
+    if st.page_created[8] {
         st.cfg.context_menu_mode = if SendMessageW(st.hwnd_ctx_mode, CB_GETCURSEL, 0, 0) == 1 {
             ContextMenuMode::Fast
         } else {
@@ -1591,7 +1675,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         }
     }
 
-    if st.page_created[9] {
+    if st.page_created[10] {
         st.cfg.enable_run_history = get_chk(st.hwnd_hist_enable_run);
         st.cfg.enable_search_history = get_chk(st.hwnd_hist_enable_search);
         if let Ok(m) = edit_text(st.hwnd_hist_max_search).trim().parse::<usize>() {
@@ -1599,7 +1683,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         }
     }
 
-    if st.page_created[10] {
+    if st.page_created[11] {
         st.cfg.storage_mode = if SendMessageW(st.hwnd_idx_mode, CB_GETCURSEL, 0, 0) == 1 {
             StorageMode::InMemory
         } else {
@@ -1615,7 +1699,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.cfg.database_location = edit_text(st.hwnd_idx_db_loc).trim().to_string();
     }
 
-    if st.page_created[12] {
+    if st.page_created[13] {
         st.cfg.custom_folders = read_excl_folders_listbox(st.hwnd_fld_list);
         let iv_sel = SendMessageW(st.hwnd_fld_interval, CB_GETCURSEL, 0, 0);
         st.cfg.folder_rescan_interval_mins = *INTERVAL_MINS
@@ -1623,11 +1707,11 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
             .unwrap_or(&0);
     }
 
-    if st.page_created[13] {
+    if st.page_created[14] {
         st.cfg.file_lists = read_excl_folders_listbox(st.hwnd_efu_list);
     }
 
-    if st.page_created[14] {
+    if st.page_created[15] {
         st.cfg.exclude.enable_exclude = get_chk(st.hwnd_excl_en);
         st.cfg.exclude.exclude_hidden_and_system = get_chk(st.hwnd_excl_hidden);
         st.cfg.exclude.exclude_folders = read_excl_folders_listbox(st.hwnd_excl_folders_list);
@@ -1635,7 +1719,7 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.cfg.exclude.exclude_files = edit_text(st.hwnd_excl_files).trim().to_string();
     }
 
-    if st.page_created[15] {
+    if st.page_created[16] {
         let t = &mut st.cfg.sync_throttle;
         t.enable_burst_cooldown = get_chk(st.hwnd_adv_burst_en);
         t.track_size_updates = get_chk(st.hwnd_adv_track_size);
@@ -1781,6 +1865,7 @@ unsafe extern "system" fn opt_hk_edit_proc(
                                 let slot = match cid {
                                     ID_KB_SHOW_EDIT => 1,
                                     ID_KB_NEW_EDIT => 2,
+                                    ID_KB_APP_EDIT => 3,
                                     _ => 0,
                                 };
                                 st.active_global_slot = slot;
@@ -2182,6 +2267,54 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             st.hwnd_ui_single_tray = make_chk(ID_UI_SINGLE_TRAY, px, uy, pw, tr(is_zh, "Single-click tray icon to open", "单击托盘图标打开主窗口（取消则双击）"), &mut ctrls);
             uy += scale(23, dpi);
             st.hwnd_ui_new_win_tray = make_chk(ID_UI_NEW_WIN_TRAY, px, uy, pw, tr(is_zh, "Create a new window from the system tray", "从托盘打开时新建窗口"), &mut ctrls);
+            uy += scale(28, dpi);
+            make_lbl(
+                px,
+                uy + scale(3, dpi),
+                lbl_w,
+                scale(20, dpi),
+                tr(is_zh, "Window Opacity:", "主窗口不透明度："),
+                &mut ctrls,
+            );
+            let wop_edit_w = scale(42, dpi);
+            let wop_pct_w = scale(18, dpi);
+            let wop_slider_w = (combo_w - wop_edit_w - wop_pct_w - scale(8, dpi)).max(scale(80, dpi));
+            st.hwnd_win_opacity_slider = CreateWindowExW(
+                0,
+                wide("msctls_trackbar32").as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_TABSTOP | TBS_AUTOTICKS,
+                ctrl_x,
+                uy,
+                wop_slider_w,
+                scale(24, dpi),
+                hwnd,
+                ID_UI_WIN_OPACITY_SLIDER as _,
+                hinst,
+                null(),
+            );
+            SendMessageW(st.hwnd_win_opacity_slider, TBM_SETRANGEMIN, 0, 30);
+            SendMessageW(st.hwnd_win_opacity_slider, TBM_SETRANGEMAX, 1, 100);
+            SendMessageW(st.hwnd_win_opacity_slider, TBM_SETTICFREQ, 10, 0);
+            apply_control_theme(st.hwnd_win_opacity_slider, dark);
+            ctrls.push(st.hwnd_win_opacity_slider);
+            st.hwnd_win_opacity_edit = make_edit(
+                ID_UI_WIN_OPACITY_EDIT,
+                ctrl_x + wop_slider_w + scale(4, dpi),
+                uy + scale(1, dpi),
+                wop_edit_w,
+                scale(22, dpi),
+                (ES_NUMBER | ES_CENTER) as u32,
+                &mut ctrls,
+            );
+            make_lbl(
+                ctrl_x + wop_slider_w + wop_edit_w + scale(6, dpi),
+                uy + scale(3, dpi),
+                wop_pct_w,
+                scale(20, dpi),
+                "%",
+                &mut ctrls,
+            );
         }
         2 => {
             let mut hmy = top_y;
@@ -2228,6 +2361,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
                     tr(is_zh, "Image", "图片"),
                     tr(is_zh, "Video", "视频"),
                     tr(is_zh, "Code", "代码"),
+                    tr(is_zh, "APP (Application)", "APP (应用)"),
                 ],
                 &mut ctrls,
             );
@@ -2374,8 +2508,188 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             st.hwnd_res_size_desc = make_chk(ID_RES_SIZE_DESC, px, ry, pw, tr(is_zh, "Sort Size descending first", "点击“大小”列时优先按降序排列"), &mut ctrls);
             ry += scale(23, dpi);
             st.hwnd_res_full_row = make_chk(ID_RES_FULL_ROW, px, ry, pw, tr(is_zh, "Full row select", "整行选中结果列表"), &mut ctrls);
+            ry += scale(23, dpi);
+            st.hwnd_res_alt_row = make_chk(ID_RES_ALT_ROW, px, ry, pw, tr(is_zh, "Alternate row color", "隔行斑马纹底色"), &mut ctrls);
+            ry += scale(23, dpi);
+            st.hwnd_res_single_click = make_chk(ID_RES_SINGLE_CLICK, px, ry, pw, tr(is_zh, "Single-click to open items", "单击打开结果列表项"), &mut ctrls);
         }
         5 => {
+            let mut ay = top_y;
+            st.hwnd_app_sort_run_count = make_chk(
+                ID_APP_SORT_RUN_COUNT,
+                px,
+                ay,
+                pw,
+                tr(
+                    is_zh,
+                    "Sort APP results by Run Count first (most used on top)",
+                    "APP 模式默认按运行次数 (Run Count) 优先排序（常用置顶）",
+                ),
+                &mut ctrls,
+            );
+            ay += scale(28, dpi);
+
+            make_lbl(
+                px,
+                ay + scale(3, dpi),
+                lbl_w,
+                scale(20, dpi),
+                tr(is_zh, "Portable app extensions:", "便携程序扩展名："),
+                &mut ctrls,
+            );
+            st.hwnd_app_portable_exts = make_edit(
+                ID_APP_PORTABLE_EXTS,
+                ctrl_x,
+                ay,
+                ctrl_w,
+                scale(23, dpi),
+                0,
+                &mut ctrls,
+            );
+            ay += scale(25, dpi);
+            make_lbl(
+                ctrl_x,
+                ay,
+                ctrl_w,
+                scale(36, dpi),
+                tr(
+                    is_zh,
+                    "(semicolon-separated, e.g. exe;bat;cmd;ps1;msi — empty = installed only)",
+                    "（分号分隔，如 exe;bat;cmd;ps1;msi；留空则仅搜已安装应用）",
+                ),
+                &mut ctrls,
+            );
+            ay += scale(40, dpi);
+
+            make_lbl(
+                px,
+                ay + scale(3, dpi),
+                lbl_w,
+                scale(20, dpi),
+                tr(is_zh, "Extra APP exclude rules:", "额外 APP 排除规则："),
+                &mut ctrls,
+            );
+            st.hwnd_app_excl_patterns = make_edit(
+                ID_APP_EXCL_PATTERNS,
+                ctrl_x,
+                ay,
+                ctrl_w,
+                scale(23, dpi),
+                0,
+                &mut ctrls,
+            );
+            ay += scale(25, dpi);
+            make_lbl(
+                ctrl_x,
+                ay,
+                ctrl_w,
+                scale(36, dpi),
+                tr(
+                    is_zh,
+                    "(semicolon-separated filename or path wildcards, e.g. *setup*;*\\backup\\*)",
+                    "（分号分隔文件名或路径通配符，如 *setup*;*\\backup\\*）",
+                ),
+                &mut ctrls,
+            );
+            ay += scale(40, dpi);
+
+            make_lbl(
+                px,
+                ay + scale(3, dpi),
+                lbl_w,
+                scale(20, dpi),
+                tr(is_zh, "Index supplement max results:", "索引补充最大结果数："),
+                &mut ctrls,
+            );
+            let lim_w = scale(80, dpi);
+            st.hwnd_app_supp_limit = make_edit(
+                ID_APP_SUPP_LIMIT,
+                ctrl_x,
+                ay,
+                lim_w,
+                scale(23, dpi),
+                ES_NUMBER as u32,
+                &mut ctrls,
+            );
+            make_lbl(
+                ctrl_x + lim_w + scale(8, dpi),
+                ay + scale(3, dpi),
+                (ctrl_w - lim_w - scale(8, dpi)).max(scale(140, dpi)),
+                scale(20, dpi),
+                tr(is_zh, "(32–2000, default 512)", "（32–2000，默认 512）"),
+                &mut ctrls,
+            );
+            ay += row_h + scale(6, dpi);
+
+            st.hwnd_app_inc_run_hist = make_chk(
+                ID_APP_INC_RUN_HIST,
+                px,
+                ay,
+                pw,
+                tr(
+                    is_zh,
+                    "Include matching existing apps from Run History",
+                    "自动并入运行历史中仍存在的匹配程序",
+                ),
+                &mut ctrls,
+            );
+            ay += scale(25, dpi);
+            st.hwnd_app_excl_kbuild = make_chk(
+                ID_APP_EXCL_KBUILD,
+                px,
+                ay,
+                pw,
+                tr(
+                    is_zh,
+                    "Exclude Linux / U-Boot Kbuild .cmd files (*.o.cmd, .*.cmd)",
+                    "自动屏蔽 Linux / U-Boot 编译依赖 .cmd 文件 (*.o.cmd, .*.cmd)",
+                ),
+                &mut ctrls,
+            );
+            ay += scale(25, dpi);
+            st.hwnd_app_show_script_ext = make_chk(
+                ID_APP_SHOW_SCRIPT_EXT,
+                px,
+                ay,
+                pw,
+                tr(
+                    is_zh,
+                    "Show file extension in Name column for non-.exe scripts (.bat / .cmd / ...)",
+                    "非 .exe 脚本在名称列保留扩展名（如 .bat / .cmd）",
+                ),
+                &mut ctrls,
+            );
+            ay += scale(25, dpi);
+            st.hwnd_app_preserve_ver = make_chk(
+                ID_APP_PRESERVE_VER,
+                px,
+                ay,
+                pw,
+                tr(
+                    is_zh,
+                    "Keep versioned filename over shorter PE/MUI name (e.g. demo_v2.1.4)",
+                    "保留带版本号的文件名，不被简短 PE/MUI 名称覆盖",
+                ),
+                &mut ctrls,
+            );
+            ay += scale(34, dpi);
+
+            make_btn(
+                ID_APP_BTN_ALIASES,
+                px,
+                ay,
+                scale(240, dpi),
+                scale(28, dpi),
+                tr(
+                    is_zh,
+                    "Edit App Aliases (app_aliases.ini)...",
+                    "编辑应用别名规则 (app_aliases.ini)...",
+                ),
+                false,
+                &mut ctrls,
+            );
+        }
+        6 => {
             let mut fcy = top_y;
             make_lbl(px, fcy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Font family:", "界面字体："), &mut ctrls);
             st.hwnd_fc_font_family = make_combo(
@@ -2481,7 +2795,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             make_btn(ID_FC_RESET_ITEM, fc_rx, fcy + scale(106, dpi), fc_side_w, scale(26, dpi), tr(is_zh, "Reset Item", "恢复此项默认"), false, &mut ctrls);
             make_btn(ID_FC_RESET_ALL, fc_rx, fcy + scale(138, dpi), fc_side_w, scale(26, dpi), tr(is_zh, "Reset All Colors", "全部恢复默认"), false, &mut ctrls);
         }
-        6 => {
+        7 => {
             let mut py = top_y;
             let prv_lbl_w = scale(216, dpi);
             let prv_x = px + prv_lbl_w + scale(6, dpi);
@@ -2537,7 +2851,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
                 &mut ctrls,
             );
         }
-        7 => {
+        8 => {
             let mut cy = top_y;
             make_lbl(px, cy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Context Menu Mode:", "列表右键响应模式："), &mut ctrls);
             st.hwnd_ctx_mode = make_combo(
@@ -2623,7 +2937,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
                 &mut ctrls,
             );
         }
-        8 => {
+        9 => {
             let mut ky = top_y;
             let hk_lbl_w = scale(152, dpi);
             let clr_w = scale(58, dpi);
@@ -2656,6 +2970,12 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             st.hwnd_hk_new = make_edit(ID_KB_NEW_EDIT, hk_edit_x, ky, hk_edit_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, &mut ctrls);
             attach_hk_subclass(st.hwnd_hk_new);
             make_btn(ID_KB_NEW_CLR, hk_clr_x, ky, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), false, &mut ctrls);
+            ky += scale(28, dpi);
+
+            make_lbl(px, ky + scale(3, dpi), hk_lbl_w, scale(20, dpi), tr(is_zh, "Toggle APP launcher:", "呼出/隐藏应用启动热键："), &mut ctrls);
+            st.hwnd_hk_app = make_edit(ID_KB_APP_EDIT, hk_edit_x, ky, hk_edit_w, scale(23, dpi), (ES_READONLY | ES_CENTER) as u32, &mut ctrls);
+            attach_hk_subclass(st.hwnd_hk_app);
+            make_btn(ID_KB_APP_CLR, hk_clr_x, ky, clr_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), false, &mut ctrls);
             ky += scale(28, dpi);
 
             let mw = scale(58, dpi);
@@ -2724,7 +3044,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             make_btn(ID_KB_CMD_CLR, ax1 + add_w + scale(6, dpi), cmd_row_y, clr_cmd_w, scale(23, dpi), tr(is_zh, "Clear", "清除"), false, &mut ctrls);
             make_btn(ID_KB_CMD_DEF, ax1 + add_w + clr_cmd_w + scale(12, dpi), cmd_row_y, def_w, scale(23, dpi), tr(is_zh, "Default", "默认"), false, &mut ctrls);
         }
-        9 => {
+        10 => {
             let mut hy = top_y;
             st.hwnd_hist_enable_run = make_chk(
                 ID_HIST_ENABLE_RUN,
@@ -2781,7 +3101,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
                 &mut ctrls,
             );
         }
-        10 => {
+        11 => {
             let mut iy = top_y;
             make_lbl(px, iy + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Storage Mode:", "存储模式："), &mut ctrls);
             st.hwnd_idx_mode = make_combo(
@@ -2862,7 +3182,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
                 &mut ctrls,
             );
         }
-        11 => {
+        12 => {
             if !st.ntfs_volumes_loaded {
                 st.ntfs_volumes = list_local_volumes()
                     .into_iter()
@@ -2936,7 +3256,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
                 &mut ctrls,
             );
         }
-        12 => {
+        13 => {
             let mut fy = top_y;
             make_lbl(px, fy, pw, scale(20, dpi), tr(is_zh, "Custom folders (non-NTFS, UNC, or extra monitored paths):", "自定义索引与监听目录（如网络路径、虚拟盘或额外目录）："), &mut ctrls);
             fy += scale(24, dpi);
@@ -2983,7 +3303,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
                 &mut ctrls,
             );
         }
-        13 => {
+        14 => {
             let mut ey_efu = top_y;
             make_lbl(px, ey_efu, pw, scale(20, dpi), tr(is_zh, "Everything File Lists (.efu) included in index:", "挂载的 Everything 文件列表 (.efu)："), &mut ctrls);
             ey_efu += scale(24, dpi);
@@ -3011,6 +3331,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             let efu_bx = px + efu_lb_w + scale(8, dpi);
             make_btn(ID_EFU_ADD, efu_bx, ey_efu, efu_btn_w, scale(26, dpi), tr(is_zh, "Add EFU...", "添加 EFU..."), false, &mut ctrls);
             make_btn(ID_EFU_REM, efu_bx, ey_efu + scale(34, dpi), efu_btn_w, scale(26, dpi), tr(is_zh, "Remove", "移除选中"), false, &mut ctrls);
+            make_btn(ID_EFU_EDIT, efu_bx, ey_efu + scale(68, dpi), efu_btn_w, scale(26, dpi), tr(is_zh, "Edit / New...", "新建 / 编辑..."), false, &mut ctrls);
             ey_efu += efu_lb_h + scale(14, dpi);
             make_lbl(
                 px,
@@ -3025,7 +3346,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
                 &mut ctrls,
             );
         }
-        14 => {
+        15 => {
             let mut ey = top_y;
             st.hwnd_excl_en = make_chk(ID_EXCL_EN, px, ey, pw, tr(is_zh, "Enable file/folder exclusions", "启用文件 / 目录排除列表"), &mut ctrls);
             ey += scale(24, dpi);
@@ -3059,6 +3380,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             let sb_x = px + lb_w + scale(8, dpi);
             make_btn(ID_EXCL_ADD_FOLDER, sb_x, ey, side_btn_w, scale(26, dpi), tr(is_zh, "Add Folder...", "添加目录..."), false, &mut ctrls);
             make_btn(ID_EXCL_REM_FOLDER, sb_x, ey + scale(32, dpi), side_btn_w, scale(26, dpi), tr(is_zh, "Remove", "移除选中"), false, &mut ctrls);
+            make_btn(ID_EXCL_DEV_PRESETS, sb_x, ey + scale(64, dpi), side_btn_w, scale(26, dpi), tr(is_zh, "Dev Presets...", "开发预设..."), false, &mut ctrls);
             ey += lb_h + scale(8, dpi);
 
             let pat_btn_w = side_btn_w;
@@ -3075,7 +3397,7 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             make_lbl(px, ey + scale(3, dpi), lbl_w, scale(20, dpi), tr(is_zh, "Exclude files:", "排除文件 (glob)："), &mut ctrls);
             st.hwnd_excl_files = make_edit(ID_EXCL_FILES, ctrl_x, ey, ctrl_w, scale(23, dpi), 0, &mut ctrls);
         }
-        15 => {
+        16 => {
             let mut ay = top_y;
             make_lbl(
                 px,
@@ -3350,6 +3672,14 @@ unsafe extern "system" fn options_wnd_proc(
                         {
                             let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
                             SetWindowTextW(st.hwnd_osd_opacity_edit, wide(&pos.to_string()).as_ptr());
+                        }
+                        mark_dirty(&mut st);
+                    } else if (lparam as HWND) == st.hwnd_win_opacity_slider {
+                        let pos = (SendMessageW(st.hwnd_win_opacity_slider, TBM_GETPOS, 0, 0) as i32)
+                            .clamp(30, 100);
+                        {
+                            let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                            SetWindowTextW(st.hwnd_win_opacity_edit, wide(&pos.to_string()).as_ptr());
                         }
                         mark_dirty(&mut st);
                     }
@@ -3638,6 +3968,41 @@ unsafe extern "system" fn options_wnd_proc(
                             }
                         }
                     }
+                    ID_EFU_EDIT => {
+                        if let Ok(st) = win.state.try_borrow() {
+                            let sel = SendMessageW(st.hwnd_efu_list, LB_GETCURSEL, 0, 0);
+                            let lp = if sel >= 0 {
+                                let len = SendMessageW(st.hwnd_efu_list, LB_GETTEXTLEN, sel as usize, 0);
+                                if len > 0 {
+                                    let mut buf = vec![0u16; len as usize + 1];
+                                    SendMessageW(
+                                        st.hwnd_efu_list,
+                                        LB_GETTEXT,
+                                        sel as usize,
+                                        buf.as_mut_ptr() as LPARAM,
+                                    );
+                                    let s = String::from_utf16_lossy(&buf[..len as usize]);
+                                    Box::into_raw(Box::new(s)) as LPARAM
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            };
+                            PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_OPEN_EFU_EDITOR, lp);
+                        }
+                    }
+                    ID_UI_WIN_OPACITY_EDIT if code == EN_CHANGE => {
+                        if !win.syncing_ui.get() {
+                            if let Ok(mut st) = win.state.try_borrow_mut() {
+                                if let Ok(v) = edit_text(st.hwnd_win_opacity_edit).trim().parse::<i32>() {
+                                    let _sync_guard = SyncingUiGuard::enter(&st.syncing_ui);
+                                    SendMessageW(st.hwnd_win_opacity_slider, TBM_SETPOS, 1, v.clamp(30, 100) as isize);
+                                }
+                                mark_dirty(&mut st);
+                            }
+                        }
+                    }
                     ID_UI_OSD_OPACITY_EDIT if code == EN_CHANGE => {
                         if !win.syncing_ui.get() {
                             if let Ok(mut st) = win.state.try_borrow_mut() {
@@ -3688,6 +4053,11 @@ unsafe extern "system" fn options_wnd_proc(
                             PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_OPEN_INI, 0);
                         }
                     }
+                    ID_APP_BTN_ALIASES => {
+                        if let Ok(st) = win.state.try_borrow() {
+                            PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_OPEN_APP_ALIASES, 0);
+                        }
+                    }
                     ID_EXCL_ADD_FOLDER => {
                         let is_zh = win.state.try_borrow().ok().map(|st| st.is_zh);
                         if let Some(is_zh) = is_zh {
@@ -3717,6 +4087,79 @@ unsafe extern "system" fn options_wnd_proc(
                             }
                         }
                     }
+                    ID_EXCL_DEV_PRESETS => {
+                        let is_zh = win.state.try_borrow().ok().map(|st| st.is_zh).unwrap_or(false);
+                        let presets: [(&str, &str, &str); 12] = [
+                            ("node_modules", "node_modules (Node.js)", "node_modules (Node.js 依赖)"),
+                            ("target\\incremental", "target\\incremental (Rust)", "target\\incremental (Rust 增量缓存)"),
+                            ("target\\debug\\deps", "target\\debug\\deps (Rust)", "target\\debug\\deps (Rust 调试依赖)"),
+                            ("target\\release\\deps", "target\\release\\deps (Rust)", "target\\release\\deps (Rust 发布依赖)"),
+                            ("__pycache__", "__pycache__ (Python)", "__pycache__ (Python 字节码)"),
+                            (".pytest_cache", ".pytest_cache (Python)", ".pytest_cache (Python 测试缓存)"),
+                            (".venv", ".venv (Python)", ".venv (Python 虚拟环境)"),
+                            (".next", ".next (Next.js)", ".next (Next.js 构建缓存)"),
+                            (".turbo", ".turbo (Turborepo)", ".turbo (Turborepo 缓存)"),
+                            (".gradle", ".gradle (Gradle)", ".gradle (Gradle 缓存)"),
+                            ("AppData\\Local\\Temp", "AppData\\Local\\Temp (Windows Temp)", "AppData\\Local\\Temp (系统临时目录)"),
+                            ("AppData\\Local\\CrashDumps", "AppData\\Local\\CrashDumps (Dumps)", "AppData\\Local\\CrashDumps (崩溃转储)"),
+                        ];
+                        let hmenu = CreatePopupMenu();
+                        if !hmenu.is_null() {
+                            for (i, (_, en, zh)) in presets.iter().enumerate() {
+                                let lbl = tr(is_zh, en, zh);
+                                AppendMenuW(hmenu, MF_STRING, 1001 + i, wide(lbl).as_ptr());
+                            }
+                            AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+                            let all_lbl = tr(is_zh, "Add All Common Dev Presets", "一键添加全部常见开发/缓存预设");
+                            AppendMenuW(hmenu, MF_STRING, 1999, wide(all_lbl).as_ptr());
+                            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                            if lparam != 0 {
+                                GetWindowRect(lparam as HWND, &mut rc);
+                            } else {
+                                let mut pt = POINT { x: 0, y: 0 };
+                                windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                                rc.left = pt.x;
+                                rc.bottom = pt.y;
+                            }
+                            let cmd = TrackPopupMenu(
+                                hmenu,
+                                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                                rc.left,
+                                rc.bottom,
+                                0,
+                                hwnd,
+                                null(),
+                            );
+                            DestroyMenu(hmenu);
+                            if cmd > 0 {
+                                if let Ok(mut st) = win.state.try_borrow_mut() {
+                                    let mut existing = read_excl_folders_listbox(st.hwnd_excl_folders_list);
+                                    let add_pat = |pat: &str, existing: &mut Vec<String>, lb: HWND| -> bool {
+                                        if existing.iter().any(|x| x.eq_ignore_ascii_case(pat)) {
+                                            return false;
+                                        }
+                                        let idx = SendMessageW(lb, LB_ADDSTRING, 0, wide(pat).as_ptr() as LPARAM);
+                                        if idx >= 0 {
+                                            SendMessageW(lb, LB_SETCURSEL, idx as usize, 0);
+                                        }
+                                        existing.push(pat.to_string());
+                                        true
+                                    };
+                                    let mut added = false;
+                                    if cmd == 1999 {
+                                        for (pat, _, _) in &presets {
+                                            added |= add_pat(pat, &mut existing, st.hwnd_excl_folders_list);
+                                        }
+                                    } else if let Some((pat, _, _)) = presets.get((cmd - 1001) as usize) {
+                                        added |= add_pat(pat, &mut existing, st.hwnd_excl_folders_list);
+                                    }
+                                    if added {
+                                        mark_dirty(&mut st);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ID_EXCL_ADD_PAT => {
                         if let Ok(mut st) = win.state.try_borrow_mut() {
                             let pat = edit_text(st.hwnd_excl_pat_edit).trim().to_string();
@@ -3734,11 +4177,12 @@ unsafe extern "system" fn options_wnd_proc(
                             }
                         }
                     }
-                    ID_KB_TOGGLE_EDIT | ID_KB_SHOW_EDIT | ID_KB_NEW_EDIT if code == EN_SETFOCUS => {
+                    ID_KB_TOGGLE_EDIT | ID_KB_SHOW_EDIT | ID_KB_NEW_EDIT | ID_KB_APP_EDIT if code == EN_SETFOCUS => {
                         if let Ok(mut st) = win.state.try_borrow_mut() {
                             st.active_global_slot = match id {
                                 ID_KB_SHOW_EDIT => 1,
                                 ID_KB_NEW_EDIT => 2,
+                                ID_KB_APP_EDIT => 3,
                                 _ => 0,
                             };
                             sync_keyboard_controls(&mut st);
@@ -3764,6 +4208,14 @@ unsafe extern "system" fn options_wnd_proc(
                         if let Ok(mut st) = win.state.try_borrow_mut() {
                             st.active_global_slot = 2;
                             st.cfg.global_hotkey_new = String::from("none");
+                            mark_dirty(&mut st);
+                            sync_keyboard_controls(&mut st);
+                        }
+                    }
+                    ID_KB_APP_CLR => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            st.active_global_slot = 3;
+                            st.cfg.global_hotkey_app = String::from("none");
                             mark_dirty(&mut st);
                             sync_keyboard_controls(&mut st);
                         }
@@ -4002,6 +4454,7 @@ unsafe extern "system" fn options_wnd_proc(
                                 st.hwnd_hk_toggle,
                                 st.hwnd_hk_show,
                                 st.hwnd_hk_new,
+                                st.hwnd_hk_app,
                                 st.hwnd_kb_cmd_edit,
                             ],
                         )
@@ -4126,6 +4579,7 @@ pub fn open_options_window(
         i18n.t("opt.tab.home").to_string(),
         i18n.t("opt.tab.search").to_string(),
         i18n.t("opt.tab.results").to_string(),
+        i18n.t("opt.tab.app_launcher").to_string(),
         i18n.t("opt.tab.fonts_colors").to_string(),
         i18n.t("opt.tab.preview").to_string(),
         i18n.t("opt.tab.context_menu").to_string(),
@@ -4222,6 +4676,8 @@ pub fn open_options_window(
             hwnd_ui_tray_icon: null_mut(),
             hwnd_ui_single_tray: null_mut(),
             hwnd_ui_new_win_tray: null_mut(),
+            hwnd_win_opacity_slider: null_mut(),
+            hwnd_win_opacity_edit: null_mut(),
             hwnd_home_case: null_mut(),
             hwnd_home_whole: null_mut(),
             hwnd_home_path: null_mut(),
@@ -4253,6 +4709,16 @@ pub fn open_options_window(
             hwnd_res_date_desc: null_mut(),
             hwnd_res_size_desc: null_mut(),
             hwnd_res_full_row: null_mut(),
+            hwnd_res_alt_row: null_mut(),
+            hwnd_res_single_click: null_mut(),
+            hwnd_app_sort_run_count: null_mut(),
+            hwnd_app_portable_exts: null_mut(),
+            hwnd_app_excl_patterns: null_mut(),
+            hwnd_app_supp_limit: null_mut(),
+            hwnd_app_inc_run_hist: null_mut(),
+            hwnd_app_excl_kbuild: null_mut(),
+            hwnd_app_show_script_ext: null_mut(),
+            hwnd_app_preserve_ver: null_mut(),
             hwnd_fc_font_family: null_mut(),
             hwnd_font_size: null_mut(),
             hwnd_fc_color_list: null_mut(),
@@ -4275,6 +4741,7 @@ pub fn open_options_window(
             hwnd_hk_toggle: null_mut(),
             hwnd_hk_show: null_mut(),
             hwnd_hk_new: null_mut(),
+            hwnd_hk_app: null_mut(),
             hwnd_mod_ctrl: null_mut(),
             hwnd_mod_alt: null_mut(),
             hwnd_mod_shift: null_mut(),

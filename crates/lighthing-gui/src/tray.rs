@@ -23,6 +23,7 @@ pub const WM_TRAY: u32 = WM_APP + 2;
 pub const HOTKEY_TOGGLE_ID: i32 = 1;
 pub const HOTKEY_SHOW_ID: i32 = 2;
 pub const HOTKEY_NEW_ID: i32 = 3;
+pub const HOTKEY_APP_TOGGLE_ID: i32 = 4;
 pub const CMD_TRAY_SHOW: usize = 9001;
 pub const CMD_TRAY_EXIT: usize = 9002;
 
@@ -33,6 +34,7 @@ pub struct TrayHandle {
     hotkey_toggle_reg: bool,
     hotkey_show_reg: bool,
     hotkey_new_reg: bool,
+    hotkey_app_reg: bool,
 }
 
 fn format_tray_tip(hotkey_spec: &str) -> String {
@@ -83,6 +85,7 @@ impl TrayHandle {
         toggle_spec: &str,
         show_spec: &str,
         new_spec: &str,
+        app_spec: &str,
         show_icon: bool,
     ) -> Self {
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -107,8 +110,9 @@ impl TrayHandle {
             hotkey_toggle_reg: false,
             hotkey_show_reg: false,
             hotkey_new_reg: false,
+            hotkey_app_reg: false,
         };
-        let _ = handle.update_all_hotkeys(toggle_spec, show_spec, new_spec);
+        let _ = handle.update_all_hotkeys(toggle_spec, show_spec, new_spec, app_spec);
         handle
     }
 
@@ -148,6 +152,10 @@ impl TrayHandle {
                 let _ = UnregisterHotKey(self.hwnd, HOTKEY_NEW_ID);
                 self.hotkey_new_reg = false;
             }
+            if self.hotkey_app_reg {
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_APP_TOGGLE_ID);
+                self.hotkey_app_reg = false;
+            }
         }
     }
 
@@ -156,6 +164,7 @@ impl TrayHandle {
         toggle_spec: &str,
         show_spec: &str,
         new_spec: &str,
+        app_spec: &str,
     ) -> Vec<(&'static str, String, u32)> {
         self.suspend_all_hotkeys();
 
@@ -183,6 +192,10 @@ impl TrayHandle {
         match register_single_hotkey(self.hwnd, HOTKEY_NEW_ID, new_spec) {
             Ok(reg) => self.hotkey_new_reg = reg,
             Err(err) => failures.push(("new", new_spec.to_string(), err)),
+        }
+        match register_single_hotkey(self.hwnd, HOTKEY_APP_TOGGLE_ID, app_spec) {
+            Ok(reg) => self.hotkey_app_reg = reg,
+            Err(err) => failures.push(("app", app_spec.to_string(), err)),
         }
         failures
     }

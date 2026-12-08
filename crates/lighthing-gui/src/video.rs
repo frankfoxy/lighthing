@@ -1648,7 +1648,7 @@ fn video_worker_loop(owner: HWND, rx: mpsc::Receiver<VideoCmd>, alive: Arc<Atomi
             }
             if self.co_ok {
                 unsafe {
-                    CoFreeUnusedLibrariesEx(10_000, 0);
+                    CoFreeUnusedLibrariesEx(0, 0);
                     CoUninitialize();
                 }
             }

@@ -13,17 +13,20 @@ pub use builder::{BuildSummary, IndexBuilder, RawInputEntry};
 pub use date_query::{
     find_date_filter_spans, local_utc_offset_sec, strip_date_filter_tokens, DateTokenSpan,
 };
-pub use efu::{parse_efu_csv, parse_efu_file};
+pub use efu::{parse_efu_csv, parse_efu_file, write_efu_csv, write_efu_file};
 pub use engine::{
-    HybridEngine, PreparedInRam, SearchHit, SearchStats, StorageMode, VirtualBacking,
-    VirtualSearchResult, DELTA_BIT,
+    DirectChildInfo, DriveDirBaseSummary, HybridEngine, PreparedInRam, SearchHit, SearchStats,
+    StorageMode, VirtualBacking, VirtualSearchResult, DELTA_BIT,
 };
 pub use filter::{default_exclude_folders, CompiledExclude, ExcludeConfig, DEFAULT_EXCLUDE_FOLDERS};
 pub use format::{
     crc32c, register_heap_trim_hook, trim_process_heap, trim_process_heap_thorough,
     trim_process_memory, trim_working_set, DirTable, ExtTable, FileHeader, ProcessMem,
 };
-pub use overlay::{DeltaEntry, DeltaOverlay, DeltaSnapshot, SharedOverlay};
+pub use overlay::{
+    path_hash128_full, path_hash128_step, DeltaEntry, DeltaOverlay, DeltaSnapshot, SharedOverlay,
+    PATH_HASH128_INIT,
+};
 pub use pinyin::{find_pinyin_byte_spans, matches_pinyin};
 pub use query::{
     matches_path_query, matches_path_query_lazy, CompiledPathMatcher, FutureMtimeMode,

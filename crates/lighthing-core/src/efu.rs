@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::builder::RawInputEntry;
 
@@ -33,12 +33,13 @@ fn split_csv_line(line: &str) -> Vec<String> {
     cols
 }
 
+const FILETIME_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+const FILETIME_UNIX_ZERO: u64 = FILETIME_EPOCH_DIFF_SECS * 10_000_000;
+
 fn parse_efu_filetime(s: &str) -> u32 {
     let Ok(val) = s.trim().parse::<u64>() else {
         return 0;
     };
-    const FILETIME_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
-    const FILETIME_UNIX_ZERO: u64 = FILETIME_EPOCH_DIFF_SECS * 10_000_000;
     if val >= FILETIME_UNIX_ZERO {
         let secs = (val / 10_000_000).saturating_sub(FILETIME_EPOCH_DIFF_SECS);
         secs.min(u32::MAX as u64) as u32
@@ -47,6 +48,64 @@ fn parse_efu_filetime(s: &str) -> u32 {
     } else {
         0
     }
+}
+
+fn push_csv_escaped(out: &mut String, field: &str) {
+    if field.contains([',', '"', '\r', '\n']) {
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
+/// Serializes `RawInputEntry` items into Everything File List (`.efu`) CSV format.
+pub fn write_efu_csv(entries: &[RawInputEntry]) -> String {
+    let mut out = String::with_capacity(entries.len().saturating_mul(64) + 64);
+    out.push_str("Filename,Size,Date Modified,Date Created,Attributes\r\n");
+    for e in entries {
+        push_csv_escaped(&mut out, &e.full_path);
+        out.push(',');
+        if !e.is_dir {
+            if let Some(sz) = e.size {
+                out.push_str(&sz.to_string());
+            }
+        }
+        out.push(',');
+        if e.mtime_sec > 0 {
+            let ft = (e.mtime_sec as u64 + FILETIME_EPOCH_DIFF_SECS) * 10_000_000;
+            out.push_str(&ft.to_string());
+        }
+        out.push_str(",,");
+        out.push_str(if e.is_dir { "16" } else { "32" });
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Writes an `.efu` file with UTF-8 BOM atomically via a temporary sibling file.
+pub fn write_efu_file(path: &Path, entries: &[RawInputEntry]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let csv = write_efu_csv(entries);
+    let mut bytes = Vec::with_capacity(3 + csv.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(csv.as_bytes());
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    fs::write(&tmp, &bytes)?;
+    let _ = fs::remove_file(path);
+    fs::rename(&tmp, path)
 }
 
 fn parse_efu_attrs(s: &str) -> u32 {
@@ -158,5 +217,37 @@ mod tests {
         assert_eq!(entries[3].full_path, "D:\\EmptyDir");
         assert!(entries[3].is_dir);
         assert_eq!(entries[3].size, None);
+    }
+
+    #[test]
+    fn efu_write_and_parse_roundtrip() {
+        let items = vec![
+            RawInputEntry {
+                full_path: r#"D:\Work, Archive\Folder"#.into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: 1_705_526_400,
+            },
+            RawInputEntry {
+                full_path: r#"D:\Work, Archive\hello "world".txt"#.into(),
+                is_dir: false,
+                size: Some(4096),
+                mtime_sec: 1_705_526_400,
+            },
+        ];
+        let dir = std::env::temp_dir().join("lighthing_efu_write_test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("test.efu");
+        write_efu_file(&path, &items).unwrap();
+        let parsed = parse_efu_file(&path).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].full_path, items[0].full_path);
+        assert!(parsed[0].is_dir);
+        assert_eq!(parsed[0].mtime_sec, 1_705_526_400);
+        assert_eq!(parsed[1].full_path, items[1].full_path);
+        assert!(!parsed[1].is_dir);
+        assert_eq!(parsed[1].size, Some(4096));
+        assert_eq!(parsed[1].mtime_sec, 1_705_526_400);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

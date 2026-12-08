@@ -10,3 +10,6 @@
 data/
 .vscode/
 .idea/
+.lighthing-dev-build
+/dist
+/release-pkg

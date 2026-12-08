@@ -589,6 +589,7 @@ pub fn spawn_shell_warmup(sample_path: PathBuf) {
         if co_ok {
             CoUninitialize();
         }
+        lighthing_core::trim_process_heap();
     });
 }
 

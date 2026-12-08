@@ -76,6 +76,14 @@ pub enum SidePos {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    #[default]
+    Details,
+    Thumbnails,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PreviewDock {
     #[default]
     Left,
@@ -238,6 +246,7 @@ pub struct AppConfig {
     pub global_hotkey: String,
     pub global_hotkey_show: String,
     pub global_hotkey_new: String,
+    pub global_hotkey_app: String,
     pub show_preview_panel: bool,
     pub show_shortcut_osd: bool,
     pub shortcut_osd_opacity: u8,
@@ -322,6 +331,24 @@ pub struct AppConfig {
     pub database_location: String,
     pub folder_rescan_interval_mins: u32,
     pub file_lists: Vec<String>,
+    // v0.5.3: Thumbnails, Extra Columns, Visual Polish
+    pub view_mode: ViewMode,
+    pub thumb_size: i32,
+    pub alternate_row_color: bool,
+    pub window_opacity: u8,
+    pub single_click_open: bool,
+    pub col_visible: [bool; 10],
+    pub col_widths: [i32; 10],
+    pub col_order: [i32; 10],
+    // v0.5.3: APP Launcher customization
+    pub app_sort_by_run_count: bool,
+    pub app_portable_exts: String,
+    pub app_exclude_kbuild_cmd: bool,
+    pub app_exclude_patterns: String,
+    pub app_show_script_ext: bool,
+    pub app_preserve_version_name: bool,
+    pub app_supplement_limit: usize,
+    pub app_include_run_history: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -604,6 +631,7 @@ pub struct ShortcutConfig {
     pub toggle_folder_only: String,
     pub toggle_media_filter: String,
     pub toggle_work_filter: String,
+    pub toggle_app_filter: String,
     pub toggle_match_path: String,
     pub toggle_whole_word: String,
     pub toggle_match_case: String,
@@ -649,7 +677,8 @@ impl Default for ShortcutConfig {
         Self {
             toggle_folder_only: String::from("Alt+F"),
             toggle_media_filter: String::from("Alt+V"),
-            toggle_work_filter: String::from("Alt+A"),
+            toggle_work_filter: String::from("Alt+D"),
+            toggle_app_filter: String::from("Alt+A"),
             toggle_match_path: String::from("Alt+Q"),
             toggle_whole_word: String::from("Alt+W"),
             toggle_match_case: String::from("Alt+C"),
@@ -733,6 +762,7 @@ impl Default for AppConfig {
             global_hotkey: String::from("Alt+Shift+Space"),
             global_hotkey_show: String::from("none"),
             global_hotkey_new: String::from("none"),
+            global_hotkey_app: String::from("Alt+Space"),
             show_preview_panel: false,
             preview_side: PreviewDock::Left,
             preview_panel_width: 380,
@@ -808,8 +838,75 @@ impl Default for AppConfig {
             database_location: String::new(),
             folder_rescan_interval_mins: 0,
             file_lists: Vec::new(),
+            view_mode: ViewMode::Details,
+            thumb_size: 144,
+            alternate_row_color: false,
+            window_opacity: 100,
+            single_click_open: false,
+            col_visible: [true, true, true, true, true, false, false, false, false, false],
+            col_widths: [265, 28, 82, 126, 520, 68, 126, 72, 120, 68],
+            col_order: [1, 0, 2, 3, 4, 5, 6, 7, 8, 9],
+            app_sort_by_run_count: true,
+            app_portable_exts: String::from("exe;bat;cmd"),
+            app_exclude_kbuild_cmd: true,
+            app_exclude_patterns: String::new(),
+            app_show_script_ext: true,
+            app_preserve_version_name: true,
+            app_supplement_limit: 512,
+            app_include_run_history: true,
         }
     }
+}
+
+/// Parses `;`/`,`/whitespace-separated portable APP extensions such as `*.EXE; .bat, cmd`
+/// into deduplicated lowercase alphanumeric tokens preserving order.
+pub fn parse_app_portable_exts(spec: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in spec.split([';', ',', ' ', '\t', '\r', '\n']) {
+        let trimmed = raw.trim().trim_start_matches('*').trim_start_matches('.').trim();
+        if trimmed.is_empty() || trimmed.len() > 16 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if !out.contains(&low) {
+            out.push(low);
+        }
+    }
+    out
+}
+
+/// Parses `;`/`,`/`\n`-separated exclude patterns for APP Launcher into deduplicated
+/// lowercase tokens preserving order.
+pub fn parse_app_exclude_patterns(spec: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in spec.split([';', ',', '\r', '\n']) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_lowercase();
+        if !out.contains(&low) {
+            out.push(low);
+        }
+    }
+    out
+}
+
+pub const DEFAULT_COL_VISIBLE: [bool; 10] = [
+    true, true, true, true, true, false, false, false, false, false,
+];
+pub const DEFAULT_COL_WIDTHS: [i32; 10] = [265, 28, 82, 126, 520, 68, 126, 72, 120, 68];
+pub const DEFAULT_COL_ORDER: [i32; 10] = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9];
+
+pub fn is_valid_col_order(order: &[i32; 10]) -> bool {
+    let mut seen = [false; 10];
+    for &v in order {
+        if !(0..10).contains(&v) || seen[v as usize] {
+            return false;
+        }
+        seen[v as usize] = true;
+    }
+    true
 }
 
 fn parse_ini_bool(val: &str) -> Option<bool> {
@@ -891,6 +988,7 @@ impl AppConfig {
         let text = text.trim_start_matches('\u{feff}');
         let mut saw_exclude_folders = false;
         let mut saw_exclude_defaults_v = false;
+        let mut saw_toggle_app_filter = false;
 
         for raw_line in text.lines() {
             let line = raw_line.trim();
@@ -908,10 +1006,18 @@ impl AppConfig {
             let val = raw_v.trim();
             match section.as_str() {
                 "general" | "ui" | "home" | "search" | "results" | "contextmenu" | "history"
-                | "colors" | "indexes" => {
+                | "colors" | "indexes" | "applauncher" | "app_launcher" => {
                     cfg.apply_general_kv(&key, val);
                 }
-                "shortcuts" => cfg.apply_shortcut_kv(&key, val),
+                "columns" => {
+                    cfg.apply_columns_kv(&key, val);
+                }
+                "shortcuts" => {
+                    if key == "toggle_app_filter" {
+                        saw_toggle_app_filter = true;
+                    }
+                    cfg.apply_shortcut_kv(&key, val);
+                }
                 "syncthrottle" | "sync_throttle" => cfg.apply_throttle_kv(&key, val),
                 "exclude" => {
                     cfg.apply_exclude_kv(
@@ -925,6 +1031,10 @@ impl AppConfig {
             }
         }
         let mut migrated = false;
+        if !saw_toggle_app_filter && cfg.shortcuts.toggle_work_filter.eq_ignore_ascii_case("Alt+A") {
+            cfg.shortcuts.toggle_work_filter = String::from("Alt+D");
+            migrated = true;
+        }
         if saw_exclude_folders && !saw_exclude_defaults_v {
             for &def_dir in lighthing_core::DEFAULT_EXCLUDE_FOLDERS {
                 if !cfg
@@ -939,7 +1049,58 @@ impl AppConfig {
             cfg.exclude_defaults_v = CURRENT_EXCLUDE_DEFAULTS_V;
             migrated = true;
         }
+        cfg.col_visible[0] = true;
+        cfg.col_visible[1] = cfg.show_quick_select_col;
+        if !is_valid_col_order(&cfg.col_order) {
+            cfg.col_order = DEFAULT_COL_ORDER;
+        }
         (cfg, migrated)
+    }
+
+    fn apply_columns_kv(&mut self, key: &str, val: &str) {
+        match key {
+            "visible" => {
+                let parts: Vec<&str> = val.split(',').map(str::trim).collect();
+                if parts.len() == 10 {
+                    for (i, p) in parts.iter().enumerate() {
+                        if let Some(b) = parse_ini_bool(p) {
+                            self.col_visible[i] = b;
+                        }
+                    }
+                    self.col_visible[0] = true;
+                    self.show_quick_select_col = self.col_visible[1];
+                }
+            }
+            "widths" => {
+                let parts: Vec<&str> = val.split(',').map(str::trim).collect();
+                if parts.len() == 10 {
+                    for (i, p) in parts.iter().enumerate() {
+                        if let Ok(w) = p.parse::<i32>() {
+                            self.col_widths[i] = w.clamp(20, 2000);
+                        }
+                    }
+                }
+            }
+            "order" => {
+                let parts: Vec<&str> = val.split(',').map(str::trim).collect();
+                if parts.len() == 10 {
+                    let mut parsed = DEFAULT_COL_ORDER;
+                    let mut ok = true;
+                    for (i, p) in parts.iter().enumerate() {
+                        if let Ok(v) = p.parse::<i32>() {
+                            parsed[i] = v;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && is_valid_col_order(&parsed) {
+                        self.col_order = parsed;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn apply_general_kv(&mut self, key: &str, val: &str) {
@@ -983,6 +1144,67 @@ impl AppConfig {
             "show_quick_select_col" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.show_quick_select_col = b;
+                    self.col_visible[1] = b;
+                }
+            }
+            "view_mode" => match val.trim().to_ascii_lowercase().as_str() {
+                "thumbnails" | "thumb" | "grid" => self.view_mode = ViewMode::Thumbnails,
+                _ => self.view_mode = ViewMode::Details,
+            },
+            "thumb_size" => {
+                if let Ok(n) = val.trim().parse::<i32>() {
+                    self.thumb_size = n.clamp(72, 280);
+                }
+            }
+            "alternate_row_color" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.alternate_row_color = b;
+                }
+            }
+            "window_opacity" => {
+                if let Ok(n) = val.trim().parse::<u8>() {
+                    self.window_opacity = n.clamp(30, 100);
+                }
+            }
+            "single_click_open" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.single_click_open = b;
+                }
+            }
+            "app_sort_by_run_count" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.app_sort_by_run_count = b;
+                }
+            }
+            "app_portable_exts" => {
+                self.app_portable_exts = val.trim().to_string();
+            }
+            "app_exclude_kbuild_cmd" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.app_exclude_kbuild_cmd = b;
+                }
+            }
+            "app_exclude_patterns" => {
+                self.app_exclude_patterns = val.trim().to_string();
+            }
+            "app_show_script_ext" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.app_show_script_ext = b;
+                }
+            }
+            "app_preserve_version_name" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.app_preserve_version_name = b;
+                }
+            }
+            "app_supplement_limit" => {
+                if let Ok(n) = val.trim().parse::<usize>() {
+                    self.app_supplement_limit = n.clamp(32, 2000);
+                }
+            }
+            "app_include_run_history" => {
+                if let Some(b) = parse_ini_bool(val) {
+                    self.app_include_run_history = b;
                 }
             }
             "pinyin_search" => {
@@ -1019,12 +1241,12 @@ impl AppConfig {
             }
             "filter_index" => {
                 if let Ok(n) = val.parse::<usize>() {
-                    self.filter_index = n.min(9);
+                    self.filter_index = n.min(10);
                 }
             }
             "last_active_filter" => {
                 if let Ok(n) = val.parse::<usize>() {
-                    self.last_active_filter = n.clamp(1, 9);
+                    self.last_active_filter = n.clamp(1, 10);
                 }
             }
             "last_sort" => match val.trim().to_ascii_lowercase().as_str() {
@@ -1160,6 +1382,9 @@ impl AppConfig {
             }
             "global_hotkey_new" => {
                 self.global_hotkey_new = val.trim().to_string();
+            }
+            "global_hotkey_app" => {
+                self.global_hotkey_app = val.trim().to_string();
             }
             "show_preview_panel" => {
                 if let Some(b) = parse_ini_bool(val) {
@@ -1302,7 +1527,7 @@ impl AppConfig {
             "home_pinyin" => self.home_pinyin = HomeTriState::parse_ini(val),
             "home_filter" => {
                 if let Ok(v) = val.trim().parse::<i32>() {
-                    self.home_filter = v.clamp(-1, 9);
+                    self.home_filter = v.clamp(-1, 10);
                 }
             }
             "home_sort" => {
@@ -1469,11 +1694,16 @@ impl AppConfig {
             self.global_hotkey_new = val.trim().to_string();
             return;
         }
+        if key == "global_hotkey_app" {
+            self.global_hotkey_app = val.trim().to_string();
+            return;
+        }
         let s = &mut self.shortcuts;
         let dst = match key {
             "toggle_folder_only" => &mut s.toggle_folder_only,
             "toggle_media_filter" => &mut s.toggle_media_filter,
             "toggle_work_filter" => &mut s.toggle_work_filter,
+            "toggle_app_filter" => &mut s.toggle_app_filter,
             "toggle_match_path" => &mut s.toggle_match_path,
             "toggle_whole_word" => &mut s.toggle_whole_word,
             "toggle_match_case" => &mut s.toggle_match_case,
@@ -1690,7 +1920,7 @@ impl AppConfig {
         let h_mp = self.home_match_path.as_ini_str();
         let h_re = self.home_regex.as_ini_str();
         let h_py = self.home_pinyin.as_ini_str();
-        let h_flt = self.home_filter.clamp(-1, 9);
+        let h_flt = self.home_filter.clamp(-1, 10);
         let h_srt = self.home_sort.clamp(-1, 3);
         let h_q = &self.home_search;
         let h_boost_hist = self.sort_boost_run_history;
@@ -1744,6 +1974,46 @@ impl AppConfig {
         let win_x = self.window_x.map(|v| v.to_string()).unwrap_or_default();
         let win_y = self.window_y.map(|v| v.to_string()).unwrap_or_default();
         let win_max = self.window_maximized;
+        let view_mode_str = match self.view_mode {
+            ViewMode::Details => "details",
+            ViewMode::Thumbnails => "thumbnails",
+        };
+        let thumb_sz = self.thumb_size.clamp(72, 280);
+        let alt_row = self.alternate_row_color;
+        let win_opacity = self.window_opacity.clamp(30, 100);
+        let single_open = self.single_click_open;
+        let app_sort_rc = self.app_sort_by_run_count;
+        let app_exts = self.app_portable_exts.trim();
+        let app_excl_kbuild = self.app_exclude_kbuild_cmd;
+        let app_excl_pat = self.app_exclude_patterns.trim();
+        let app_script_ext = self.app_show_script_ext;
+        let app_preserve_ver = self.app_preserve_version_name;
+        let app_supp_limit = self.app_supplement_limit.clamp(32, 2000);
+        let app_inc_rh = self.app_include_run_history;
+        let mut vis_norm = self.col_visible;
+        vis_norm[0] = true;
+        vis_norm[1] = self.show_quick_select_col;
+        let col_vis_str = vis_norm
+            .iter()
+            .map(|&b| if b { "true" } else { "false" })
+            .collect::<Vec<_>>()
+            .join(",");
+        let col_w_str = self
+            .col_widths
+            .iter()
+            .map(|w| (*w).clamp(20, 2000).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let ord = if is_valid_col_order(&self.col_order) {
+            self.col_order
+        } else {
+            DEFAULT_COL_ORDER
+        };
+        let col_ord_str = ord
+            .iter()
+            .map(|o| o.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
 
         format!(
             "\
@@ -1828,9 +2098,11 @@ recent_indexes = {recent_joined}
 global_hotkey = {}
 global_hotkey_show = {}
 global_hotkey_new = {}
+global_hotkey_app = {}
 toggle_folder_only = {}
 toggle_media_filter = {}
 toggle_work_filter = {}
+toggle_app_filter = {}
 toggle_match_path = {}
 toggle_whole_word = {}
 toggle_match_case = {}
@@ -1920,6 +2192,18 @@ rename_skip_ext = {r_ren_skip}
 sort_date_desc_first = {r_date_desc}
 sort_size_desc_first = {r_size_desc}
 full_row_select = {r_full_row}
+alternate_row_color = {alt_row}
+single_click_open = {single_open}
+
+[AppLauncher]
+app_sort_by_run_count = {app_sort_rc}
+app_portable_exts = {app_exts}
+app_exclude_kbuild_cmd = {app_excl_kbuild}
+app_exclude_patterns = {app_excl_pat}
+app_show_script_ext = {app_script_ext}
+app_preserve_version_name = {app_preserve_ver}
+app_supplement_limit = {app_supp_limit}
+app_include_run_history = {app_inc_rh}
 
 [UI]
 run_in_background = {run_in_bg}
@@ -1927,6 +2211,14 @@ show_tray_icon = {show_tray}
 single_click_tray = {single_tray}
 new_window_from_tray = {new_win_tray}
 font_family = {font_fam}
+view_mode = {view_mode_str}
+thumb_size = {thumb_sz}
+window_opacity = {win_opacity}
+
+[Columns]
+visible = {col_vis_str}
+widths = {col_w_str}
+order = {col_ord_str}
 
 [Colors]
 color_list_bg = {c_lbg}
@@ -1994,9 +2286,11 @@ ctx_vis_set_run_count = {cv_rc}
             self.global_hotkey,
             self.global_hotkey_show,
             self.global_hotkey_new,
+            self.global_hotkey_app,
             sc.toggle_folder_only,
             sc.toggle_media_filter,
             sc.toggle_work_filter,
+            sc.toggle_app_filter,
             sc.toggle_match_path,
             sc.toggle_whole_word,
             sc.toggle_match_case,
@@ -2825,7 +3119,9 @@ mod tests {
         cfg.push_recent_index(Path::new(r"D:\test\b.lthg"));
         assert_eq!(cfg.shortcuts.toggle_regex, "Alt+R");
         assert_eq!(cfg.shortcuts.toggle_media_filter, "Alt+V");
-        assert_eq!(cfg.shortcuts.toggle_work_filter, "Alt+A");
+        assert_eq!(cfg.shortcuts.toggle_work_filter, "Alt+D");
+        assert_eq!(cfg.shortcuts.toggle_app_filter, "Alt+A");
+        assert_eq!(cfg.global_hotkey_app, "Alt+Space");
         assert_eq!(cfg.shortcuts.reset_search, "Alt+Shift+A");
         cfg.shortcuts.toggle_regex = "Ctrl+Alt+R".into();
         cfg.shortcuts.export_results = "Ctrl+Shift+E".into();
@@ -2934,5 +3230,97 @@ mod tests {
         assert!(!mig3);
         assert_eq!(cfg3.exclude_defaults_v, 1);
         assert!(cfg3.exclude.exclude_folders.is_empty());
+    }
+
+    #[test]
+    fn app_launcher_shortcut_upgrade_migrates_alt_a_work_filter_to_alt_d() {
+        let old_ini = "[Shortcuts]\ntoggle_work_filter = Alt+A\n";
+        let (cfg, migrated) = AppConfig::from_ini_with_migrated(old_ini);
+        assert!(migrated);
+        assert_eq!(cfg.shortcuts.toggle_work_filter, "Alt+D");
+        assert_eq!(cfg.shortcuts.toggle_app_filter, "Alt+A");
+        assert_eq!(cfg.global_hotkey_app, "Alt+Space");
+
+        // Explicit custom INI keeps user choice when toggle_app_filter is present
+        let custom_ini = "[Shortcuts]\nglobal_hotkey_app = Ctrl+Alt+A\ntoggle_app_filter = Alt+A\ntoggle_work_filter = Alt+Shift+W\n";
+        let (cfg2, mig2) = AppConfig::from_ini_with_migrated(custom_ini);
+        assert!(!mig2);
+        assert_eq!(cfg2.global_hotkey_app, "Ctrl+Alt+A");
+        assert_eq!(cfg2.shortcuts.toggle_work_filter, "Alt+Shift+W");
+    }
+
+    #[test]
+    fn columns_and_view_settings_roundtrip_and_invalid_order_fallback() {
+        let cfg = AppConfig {
+            view_mode: ViewMode::Thumbnails,
+            thumb_size: 192,
+            alternate_row_color: true,
+            window_opacity: 85,
+            single_click_open: true,
+            col_visible: [true, true, true, true, true, true, false, true, false, false],
+            col_widths: [300, 32, 95, 140, 480, 75, 130, 66, 120, 70],
+            col_order: [1, 0, 5, 2, 3, 7, 4, 6, 8, 9],
+            ..AppConfig::default()
+        };
+
+        let ini = cfg.to_ini();
+        let loaded = AppConfig::from_ini(&ini);
+        assert_eq!(loaded.view_mode, ViewMode::Thumbnails);
+        assert_eq!(loaded.thumb_size, 192);
+        assert!(loaded.alternate_row_color);
+        assert_eq!(loaded.window_opacity, 85);
+        assert!(loaded.single_click_open);
+        assert_eq!(loaded.col_visible, cfg.col_visible);
+        assert_eq!(loaded.col_widths, cfg.col_widths);
+        assert_eq!(loaded.col_order, cfg.col_order);
+
+        let bad_order_ini = "[Columns]\norder = 0,0,1,2,3,4,5,6,7,8\n";
+        let fallback = AppConfig::from_ini(bad_order_ini);
+        assert_eq!(fallback.col_order, DEFAULT_COL_ORDER);
+    }
+
+    #[test]
+    fn app_launcher_config_roundtrip_and_parsers() {
+        let def = AppConfig::default();
+        assert!(def.app_sort_by_run_count);
+        assert_eq!(def.app_portable_exts, "exe;bat;cmd");
+        assert!(def.app_exclude_kbuild_cmd);
+        assert_eq!(def.app_exclude_patterns, "");
+        assert!(def.app_show_script_ext);
+        assert!(def.app_preserve_version_name);
+        assert_eq!(def.app_supplement_limit, 512);
+        assert!(def.app_include_run_history);
+
+        let cfg = AppConfig {
+            app_sort_by_run_count: false,
+            app_portable_exts: "*.EXE; .bat, cmd ps1;exe".into(),
+            app_exclude_kbuild_cmd: false,
+            app_exclude_patterns: "*setup*;*\\backup\\*;".into(),
+            app_show_script_ext: false,
+            app_preserve_version_name: false,
+            app_supplement_limit: 99999,
+            app_include_run_history: false,
+            ..AppConfig::default()
+        };
+        let ini = cfg.to_ini();
+        let loaded = AppConfig::from_ini(&ini);
+        assert!(!loaded.app_sort_by_run_count);
+        assert_eq!(loaded.app_portable_exts, "*.EXE; .bat, cmd ps1;exe");
+        assert!(!loaded.app_exclude_kbuild_cmd);
+        assert_eq!(loaded.app_exclude_patterns, "*setup*;*\\backup\\*;");
+        assert!(!loaded.app_show_script_ext);
+        assert!(!loaded.app_preserve_version_name);
+        assert_eq!(loaded.app_supplement_limit, 2000);
+        assert!(!loaded.app_include_run_history);
+
+        assert_eq!(
+            parse_app_portable_exts("*.EXE; .bat, cmd ps1;exe"),
+            vec!["exe", "bat", "cmd", "ps1"]
+        );
+        assert!(parse_app_portable_exts("  ; . * ").is_empty());
+        assert_eq!(
+            parse_app_exclude_patterns(" *Setup* ; D:/backup/ ; *setup* "),
+            vec!["*setup*", "d:/backup/"]
+        );
     }
 }

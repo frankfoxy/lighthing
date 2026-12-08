@@ -509,6 +509,7 @@ pub fn filter_accent_color(idx: usize, dark: bool) -> u32 {
             7 => rgb(244, 114, 182), // Image - pink
             8 => rgb(248, 113, 113), // Video - coral
             9 => rgb(45, 212, 191),  // Code/EDA - teal
+            10 => rgb(129, 140, 248), // Application (APP) - indigo
             _ => rgb(156, 163, 175), // All - gray
         }
     } else {
@@ -522,6 +523,7 @@ pub fn filter_accent_color(idx: usize, dark: bool) -> u32 {
             7 => rgb(219, 39, 119),
             8 => rgb(220, 38, 38),
             9 => rgb(13, 148, 136),
+            10 => rgb(79, 70, 229),
             _ => rgb(100, 116, 139),
         }
     }
@@ -636,7 +638,7 @@ fn draw_filter_icon_aa(cv: &mut Canvas, x0: f32, y0: f32, sz: f32, idx: usize, c
             cv.stroke_round_rect_aa(ax, ay, bx, by, 1.4 * s, (1.25 * s).max(1.0), color, 1.0);
             cv.fill_poly_aa(&[p(5.7, 4.9), p(9.6, 7.0), p(5.7, 9.1)], color, 1.0);
         }
-        _ => {
+        9 => {
             // Code / EDA: </>
             let sw = (1.3 * s).max(1.0);
             cv.stroke_polyline_aa(&[p(4.6, 4.1), p(1.8, 7.0), p(4.6, 9.9)], false, sw, color, 1.0);
@@ -644,6 +646,21 @@ fn draw_filter_icon_aa(cv: &mut Canvas, x0: f32, y0: f32, sz: f32, idx: usize, c
             let (lx0, ly0) = p(7.9, 3.1);
             let (lx1, ly1) = p(6.1, 10.9);
             cv.stroke_line_aa(lx0, ly0, lx1, ly1, sw, color, 1.0);
+        }
+        _ => {
+            // Application (APP): 4-tile launcher badge (3 filled rounded tiles + top-right accent diamond)
+            let r = 1.0 * s;
+            let (ax, ay) = p(1.8, 1.8);
+            let (bx, by) = p(6.2, 6.2);
+            cv.fill_round_rect_aa(ax, ay, bx, by, r, color, 0.85);
+            let (ax, ay) = p(1.8, 7.8);
+            let (bx, by) = p(6.2, 12.2);
+            cv.fill_round_rect_aa(ax, ay, bx, by, r, color, 0.55);
+            let (ax, ay) = p(7.8, 7.8);
+            let (bx, by) = p(12.2, 12.2);
+            cv.fill_round_rect_aa(ax, ay, bx, by, r, color, 0.85);
+            let diamond = [p(10.0, 1.2), p(12.8, 4.0), p(10.0, 6.8), p(7.2, 4.0)];
+            cv.fill_poly_aa(&diamond, color, 1.0);
         }
     }
 }
@@ -1154,7 +1171,7 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
                 if dark { rgb(250, 204, 21) } else { rgb(202, 138, 4) },
                 true,
             ),
-            SyncPhase::Compacting | SyncPhase::Rebuilding => (
+            SyncPhase::CatchingUp | SyncPhase::Compacting | SyncPhase::Rebuilding => (
                 if dark { rgb(56, 189, 248) } else { rgb(2, 132, 199) },
                 true,
             ),
@@ -1401,6 +1418,7 @@ pub fn paint_status_bar(hdc: HDC, w: i32, h: i32, ctx: &StatusDrawContext<'_>) {
                     SyncPhase::BurstCooldown
                         | SyncPhase::Throttled
                         | SyncPhase::DiskBusyDefer
+                        | SyncPhase::CatchingUp
                         | SyncPhase::Compacting
                         | SyncPhase::Rebuilding
                 ) {

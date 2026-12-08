@@ -11,7 +11,8 @@ use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    GetFileAttributesExW, GetFileExInfoStandard, FIND_FIRST_EX_LARGE_FETCH,
+    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 
 use crate::VolumeSource;
@@ -139,6 +140,150 @@ fn filetime_to_unix_sec(low: u32, high: u32) -> u32 {
     } else {
         ((raw - FILETIME_UNIX_DIFF_100NS) / 10_000_000).min(u32::MAX as u64) as u32
     }
+}
+
+pub(crate) struct Win32DirItem {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_reparse: bool,
+    pub hidden_sys: bool,
+    pub size: Option<u64>,
+    pub mtime_sec: u32,
+    pub ctime_sec: u32,
+}
+
+#[inline]
+fn with_long_path_prefix(clean_path: &str) -> String {
+    if clean_path.len() >= 240 && !clean_path.starts_with(r"\\?\") {
+        format!(r"\\?\{clean_path}")
+    } else {
+        clean_path.to_string()
+    }
+}
+
+pub(crate) fn query_dir_mtime_ctime_win32(clean_dir: &str) -> Option<(u32, u32)> {
+    let base = if clean_dir.len() == 2
+        && clean_dir.as_bytes()[0].is_ascii_alphabetic()
+        && clean_dir.as_bytes()[1] == b':'
+    {
+        format!("{clean_dir}\\")
+    } else {
+        clean_dir.to_string()
+    };
+    let query_path = with_long_path_prefix(&base);
+    let wide = to_wide_null(Path::new(&query_path));
+    let mut fad: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileAttributesExW(
+            wide.as_ptr(),
+            GetFileExInfoStandard,
+            &mut fad as *mut _ as *mut _,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mtime = filetime_to_unix_sec(
+        fad.ftLastWriteTime.dwLowDateTime,
+        fad.ftLastWriteTime.dwHighDateTime,
+    );
+    let ctime = filetime_to_unix_sec(
+        fad.ftCreationTime.dwLowDateTime,
+        fad.ftCreationTime.dwHighDateTime,
+    );
+    Some((mtime, ctime))
+}
+
+pub(crate) fn list_dir_win32(clean_dir: &str) -> io::Result<Vec<Win32DirItem>> {
+    let base = clean_dir.trim_end_matches('\\');
+    let pattern_raw = format!("{base}\\*");
+    let pattern = with_long_path_prefix(&pattern_raw);
+    let wpat = to_wide_null(Path::new(&pattern));
+
+    unsafe {
+        let mut fd: WIN32_FIND_DATAW = std::mem::zeroed();
+        let h: HANDLE = FindFirstFileExW(
+            wpat.as_ptr(),
+            FindExInfoBasic,
+            &mut fd as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            std::ptr::null_mut(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        struct FindGuard(HANDLE);
+        impl Drop for FindGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+        let _find_guard = FindGuard(h);
+
+        let mut items = Vec::with_capacity(32);
+        loop {
+            let len = fd
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(fd.cFileName.len());
+            let name = String::from_utf16_lossy(&fd.cFileName[..len]);
+            if !name.is_empty() && name != "." && name != ".." {
+                let attrs = fd.dwFileAttributes;
+                let is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0;
+                let is_reparse = (attrs & FILE_ATTR_REPARSE_POINT) != 0;
+                let hidden_sys = (attrs & (FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)) != 0;
+                let size = if is_dir {
+                    None
+                } else {
+                    Some(((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64))
+                };
+                let mtime_sec = filetime_to_unix_sec(
+                    fd.ftLastWriteTime.dwLowDateTime,
+                    fd.ftLastWriteTime.dwHighDateTime,
+                );
+                let ctime_sec = filetime_to_unix_sec(
+                    fd.ftCreationTime.dwLowDateTime,
+                    fd.ftCreationTime.dwHighDateTime,
+                );
+                items.push(Win32DirItem {
+                    name,
+                    is_dir,
+                    is_reparse,
+                    hidden_sys,
+                    size,
+                    mtime_sec,
+                    ctime_sec,
+                });
+            }
+            if FindNextFileW(h, &mut fd) == 0 {
+                break;
+            }
+        }
+        Ok(items)
+    }
+}
+
+pub(crate) fn walk_subtree_single_thread(
+    root: &Path,
+    filter: &CompiledExclude,
+    stop: Option<&AtomicBool>,
+) -> Vec<RawInputEntry> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut subdirs = Vec::with_capacity(32);
+    while let Some(dir) = stack.pop() {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            break;
+        }
+        subdirs.clear();
+        scan_single_dir(&dir, filter, None, stop, &mut out, &mut subdirs);
+        stack.append(&mut subdirs);
+    }
+    out
 }
 
 fn scan_single_dir(

@@ -32,8 +32,8 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     ImageLockModeRead, InterpolationModeHighQualityBicubic, Rect as GpRect,
 };
 use windows_sys::Win32::System::Com::{
-    CLSIDFromString, CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    CLSIDFromString, CoCreateInstance, CoFreeUnusedLibrariesEx, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -1235,6 +1235,7 @@ fn load_image_gdiplus(path: &Path, _max_dim: u32) -> Option<DecodedImage> {
     }
     unsafe {
         let pstm = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
+        drop(bytes);
         if pstm.is_null() {
             return None;
         }
@@ -1311,6 +1312,25 @@ fn load_image_gdiplus(path: &Path, _max_dim: u32) -> Option<DecodedImage> {
         GdipDisposeImage(dst_bmp as *mut GpImage);
         out
     }
+}
+
+pub struct ThumbBgra {
+    pub width: i32,
+    pub height: i32,
+    pub bgra: Vec<u8>,
+}
+
+pub fn load_shell_thumbnail_bgra(
+    path: &Path,
+    target_px: i32,
+    allow_icon_fallback: bool,
+) -> Option<ThumbBgra> {
+    let img = load_shell_thumbnail(path, target_px.clamp(64, 320), allow_icon_fallback)?;
+    Some(ThumbBgra {
+        width: img.width,
+        height: img.height,
+        bgra: img.bgra,
+    })
 }
 
 fn load_shell_thumbnail(path: &Path, target_px: i32, allow_icon_fallback: bool) -> Option<DecodedImage> {
@@ -1748,6 +1768,9 @@ fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<P
                 match rx.recv_timeout(Duration::from_secs(10)) {
                     Ok(m) => m,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        unsafe {
+                            CoFreeUnusedLibrariesEx(0, 0);
+                        }
                         lighthing_core::trim_process_heap();
                         needs_reclaim = false;
                         continue;
@@ -1780,6 +1803,9 @@ fn spawn_preview_worker(owner: HWND, gen_slot: Arc<AtomicU64>) -> mpsc::Sender<P
             }
 
             if do_reclaim && latest_req.is_none() {
+                unsafe {
+                    CoFreeUnusedLibrariesEx(0, 0);
+                }
                 lighthing_core::trim_process_heap();
                 needs_reclaim = false;
                 continue;

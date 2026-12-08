@@ -29,10 +29,38 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release
 
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            foreach ($cand in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+          }
+          $verified = $false
+          if (Get-Command iscc -ErrorAction SilentlyContinue) { $verified = $true }
+          foreach ($cand in @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )) {
+            if (Test-Path $cand) { $verified = $true }
+          }
+          if (-not $verified) {
+            throw "Inno Setup 6 (ISCC.exe) is not available after installation"
+          }
+
       - name: Package release assets
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.5.2" }
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.5.4" }
+          $version = $tag.TrimStart('v', 'V')
           New-Item -ItemType Directory -Force -Path dist, release-pkg | Out-Null
           Copy-Item target\release\lighthing-gui.exe release-pkg\
           Copy-Item target\release\lighthing-cli.exe release-pkg\
@@ -40,8 +68,10 @@ jobs:
           $zipPath = "dist/lighthing-$tag-windows-x64.zip"
           Compress-Archive -Path release-pkg\* -DestinationPath $zipPath -Force
           Copy-Item target\release\lighthing-gui.exe dist\lighthing-gui.exe -Force
+          .\packaging\windows\build-installer.ps1 -Version $version -Tag $tag -BinDir target\release -OutDir dist
+          $setupName = "lighthing-$tag-windows-x64-setup.exe"
           Push-Location dist
-          Get-FileHash -Algorithm SHA256 lighthing-gui.exe, "lighthing-$tag-windows-x64.zip" |
+          Get-FileHash -Algorithm SHA256 lighthing-gui.exe, "lighthing-$tag-windows-x64.zip", $setupName |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content -Encoding Ascii SHA256SUMS.txt
           Pop-Location
@@ -55,4 +85,5 @@ jobs:
           files: |
             dist/lighthing-gui.exe
             dist/lighthing-*.zip
+            dist/lighthing-*-setup.exe
             dist/SHA256SUMS.txt

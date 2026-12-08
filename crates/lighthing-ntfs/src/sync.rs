@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
@@ -13,14 +14,23 @@ use lighthing_core::filter::CompiledExclude;
 use lighthing_core::overlay::{
     normalize_win_path, split_parent_and_name, SharedOverlay,
 };
-use lighthing_core::{HybridEngine, IndexWal};
+use lighthing_core::{trim_process_heap_thorough, HybridEngine, IndexWal};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetSystemTimes, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
     THREAD_MODE_BACKGROUND_END,
 };
 
-use crate::walk::WalkdirSource;
+use crate::mft::diff_mft_dirs_against_base;
+use crate::usn::{
+    extract_drive_root_letter, now_unix_sec, query_volume_usn_journal,
+    scan_changed_dirs_mft_since_usn, scan_changed_dirs_unprivileged, UsnCatchupScan,
+    UsnCursorStore, UsnVolumeCursor,
+};
+use crate::volumes::is_ntfs_admin_available;
+use crate::walk::{
+    list_dir_win32, query_dir_mtime_ctime_win32, walk_subtree_single_thread, WalkdirSource,
+};
 use crate::watcher::{DirChangeWatcher, FsChangeEvent, FsChangeKind};
 
 const MAX_PENDING_PATHS: usize = 100_000;
@@ -80,6 +90,7 @@ pub enum SyncPhase {
     BurstCooldown,
     Throttled,
     DiskBusyDefer,
+    CatchingUp,
     Compacting,
     Rebuilding,
     Paused,
@@ -127,6 +138,24 @@ pub struct ChangedItem {
 }
 
 #[derive(Clone, Debug)]
+pub struct DriveCatchupStatus {
+    pub drive: char,
+    pub method: String,
+    pub dirs_checked: usize,
+    pub changes_applied: usize,
+    pub cursor_v2_saved: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CatchupSummary {
+    pub running: bool,
+    pub finished: bool,
+    pub elapsed_ms: u64,
+    pub total_changes: usize,
+    pub drives: Vec<DriveCatchupStatus>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SyncSnapshot {
     pub phase: SyncPhase,
     pub backend: String,
@@ -145,6 +174,7 @@ pub struct SyncSnapshot {
     pub wal_bytes: u64,
     pub rebuild_scanned: u64,
     pub last_error: Option<String>,
+    pub catchup: CatchupSummary,
 }
 
 impl Default for SyncSnapshot {
@@ -167,6 +197,7 @@ impl Default for SyncSnapshot {
             wal_bytes: 0,
             rebuild_scanned: 0,
             last_error: None,
+            catchup: CatchupSummary::default(),
         }
     }
 }
@@ -257,6 +288,7 @@ impl SyncCoordinatorCore {
         self.flushed_live_keys.clear();
         self.flushed_live_keys.shrink_to_fit();
         self.maybe_shrink_pending();
+        self.maybe_shrink_rate_windows();
     }
 
     fn maybe_shrink_pending(&mut self) {
@@ -265,6 +297,15 @@ impl SyncCoordinatorCore {
         }
         if self.modify_pending.is_empty() && self.modify_pending.capacity() > 1024 {
             self.modify_pending.shrink_to_fit();
+        }
+    }
+
+    fn maybe_shrink_rate_windows(&mut self) {
+        if self.struct_rate_window.is_empty() && self.struct_rate_window.capacity() > 1024 {
+            self.struct_rate_window.shrink_to(512);
+        }
+        if self.modify_rate_window.is_empty() && self.modify_rate_window.capacity() > 1024 {
+            self.modify_rate_window.shrink_to(512);
         }
     }
 
@@ -532,6 +573,7 @@ pub struct LiveSyncHandle {
     rebuild_scanned: Arc<AtomicU64>,
     snapshot: Arc<RwLock<SyncSnapshot>>,
     recent_changes: Arc<Mutex<(Vec<ChangedItem>, bool)>>,
+    catchup_thread: Option<JoinHandle<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -547,7 +589,7 @@ impl LiveSyncHandle {
         policy: SyncThrottlePolicy,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
-        Self::start_with_priority(
+        Self::start_with_catchup(
             roots,
             ignore_dir,
             engine,
@@ -556,6 +598,8 @@ impl LiveSyncHandle {
             filter,
             policy,
             None,
+            None,
+            0,
             on_change,
         )
     }
@@ -570,6 +614,35 @@ impl LiveSyncHandle {
         filter: CompiledExclude,
         policy: SyncThrottlePolicy,
         priority_gate: Option<Arc<SearchPriorityGate>>,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        Self::start_with_catchup(
+            roots,
+            ignore_dir,
+            engine,
+            overlay,
+            wal,
+            filter,
+            policy,
+            priority_gate,
+            None,
+            0,
+            on_change,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_catchup(
+        roots: Vec<PathBuf>,
+        ignore_dir: Option<PathBuf>,
+        engine: Arc<RwLock<HybridEngine>>,
+        overlay: Arc<SharedOverlay>,
+        wal: Arc<Mutex<IndexWal>>,
+        filter: CompiledExclude,
+        policy: SyncThrottlePolicy,
+        priority_gate: Option<Arc<SearchPriorityGate>>,
+        usn_cursor_path: Option<PathBuf>,
+        index_mtime_unix_sec: u64,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel::<FsChangeEvent>();
@@ -592,14 +665,73 @@ impl LiveSyncHandle {
         let busy_override = Arc::new(RwLock::new(None));
         let rebuild_scanned = Arc::new(AtomicU64::new(0));
         let recent_changes = Arc::new(Mutex::new((Vec::new(), false)));
+        let catchup_active = Arc::new(AtomicBool::new(usn_cursor_path.is_some()));
+        let caught_up_drives = Arc::new(Mutex::new(HashSet::<char>::new()));
+        let cursor_file_lock = Arc::new(Mutex::new(()));
+        let catchup_summary = Arc::new(Mutex::new(CatchupSummary {
+            running: usn_cursor_path.is_some(),
+            finished: usn_cursor_path.is_none(),
+            elapsed_ms: 0,
+            total_changes: 0,
+            drives: Vec::new(),
+        }));
+        let catchup_seq = Arc::new(AtomicU64::new(0));
+
         let init_snap = SyncSnapshot {
-            phase: SyncPhase::Live,
+            phase: if usn_cursor_path.is_some() {
+                SyncPhase::CatchingUp
+            } else {
+                SyncPhase::Live
+            },
             backend: backend_str.clone(),
             watched_roots: active_roots.clone(),
             last_error: err_opt.clone(),
+            catchup: catchup_summary.lock().unwrap().clone(),
             ..Default::default()
         };
         let snapshot = Arc::new(RwLock::new(init_snap));
+
+        let catchup_thread = usn_cursor_path.clone().and_then(|cpath| {
+            let roots_bg = active_roots.clone();
+            let stop_bg = Arc::clone(&stop_flag);
+            let catchup_bg = Arc::clone(&catchup_active);
+            let caught_drives_bg = Arc::clone(&caught_up_drives);
+            let cur_lock_bg = Arc::clone(&cursor_file_lock);
+            let summary_bg = Arc::clone(&catchup_summary);
+            let cseq_bg = Arc::clone(&catchup_seq);
+            let ignore_bg = ignore_dir.clone();
+            let eng_bg = Arc::clone(&engine);
+            let ov_bg = Arc::clone(&overlay);
+            let wal_bg = Arc::clone(&wal);
+            let filter_bg = filter.clone();
+            let gate_bg = priority_gate.clone();
+            let changes_bg = Arc::clone(&recent_changes);
+            let on_chg_bg = Arc::clone(&on_change);
+            thread::Builder::new()
+                .name("startup-usn-catchup".to_string())
+                .spawn(move || {
+                    run_startup_catchup(
+                        &roots_bg,
+                        &cpath,
+                        index_mtime_unix_sec,
+                        ignore_bg.as_deref(),
+                        &stop_bg,
+                        &catchup_bg,
+                        &caught_drives_bg,
+                        &cur_lock_bg,
+                        &summary_bg,
+                        &cseq_bg,
+                        &eng_bg,
+                        &ov_bg,
+                        &wal_bg,
+                        &filter_bg,
+                        gate_bg.as_deref(),
+                        &changes_bg,
+                        &*on_chg_bg,
+                    );
+                })
+                .ok()
+        });
 
         let stop_bg = Arc::clone(&stop_flag);
         let pause_bg = Arc::clone(&paused_flag);
@@ -608,6 +740,11 @@ impl LiveSyncHandle {
         let scanned_bg = Arc::clone(&rebuild_scanned);
         let snap_bg = Arc::clone(&snapshot);
         let changes_bg = Arc::clone(&recent_changes);
+        let catchup_bg = Arc::clone(&catchup_active);
+        let caught_drives_bg = Arc::clone(&caught_up_drives);
+        let cur_lock_bg = Arc::clone(&cursor_file_lock);
+        let summary_bg = Arc::clone(&catchup_summary);
+        let cseq_bg = Arc::clone(&catchup_seq);
 
         let jh = thread::spawn(move || {
             run_coordinator_loop(
@@ -620,6 +757,12 @@ impl LiveSyncHandle {
                 scanned_bg,
                 snap_bg,
                 changes_bg,
+                catchup_bg,
+                caught_drives_bg,
+                cur_lock_bg,
+                summary_bg,
+                cseq_bg,
+                usn_cursor_path,
                 ignore_dir,
                 engine,
                 overlay,
@@ -639,6 +782,7 @@ impl LiveSyncHandle {
             rebuild_scanned,
             snapshot,
             recent_changes,
+            catchup_thread,
             thread: Some(jh),
         })
     }
@@ -686,6 +830,9 @@ impl LiveSyncHandle {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(j) = self.catchup_thread.take() {
+            let _ = j.join();
+        }
         if let Some(j) = self.thread.take() {
             let _ = j.join();
         }
@@ -713,6 +860,12 @@ fn run_coordinator_loop(
     rebuild_scanned: Arc<AtomicU64>,
     snapshot: Arc<RwLock<SyncSnapshot>>,
     recent_changes: Arc<Mutex<(Vec<ChangedItem>, bool)>>,
+    catchup_active: Arc<AtomicBool>,
+    caught_up_drives: Arc<Mutex<HashSet<char>>>,
+    cursor_file_lock: Arc<Mutex<()>>,
+    catchup_summary: Arc<Mutex<CatchupSummary>>,
+    catchup_seq: Arc<AtomicU64>,
+    usn_cursor_path: Option<PathBuf>,
     ignore_dir: Option<PathBuf>,
     engine: Arc<RwLock<HybridEngine>>,
     overlay: Arc<SharedOverlay>,
@@ -729,16 +882,30 @@ fn run_coordinator_loop(
     let mut core = SyncCoordinatorCore::new(policy, ignore_dir.as_deref(), filter.clone(), start_now);
     let mut cpu_sampler = CpuSampler::new();
     let mut last_cpu_tick = start_now;
+    let mut last_cursor_save = start_now;
+    let mut cursor_dirty = false;
     let mut cpu_pct = 0u8;
     let mut last_display_phase = SyncPhase::Live;
     let mut last_pending = (0usize, 0usize);
     let mut last_rebuild_scanned = 0u64;
+    let mut last_catchup_seq = u64::MAX;
     let mut first_pub = true;
+    let mut dirty_since_trim = false;
+    let mut rayon_dirty = false;
+    let mut last_heap_trim = start_now;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if reset_live_keys_flag.swap(false, Ordering::AcqRel) {
             core.reset_after_base_swap();
             lighthing_core::trim_process_heap();
+            dirty_since_trim = false;
+            rayon_dirty = false;
+            last_heap_trim = Instant::now();
+            if let Some(ref cpath) = usn_cursor_path {
+                checkpoint_usn_cursors(cpath, &caught_up_drives, &cursor_file_lock, &engine);
+                last_cursor_save = Instant::now();
+                cursor_dirty = false;
+            }
         }
         let had_events = match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(first) => {
@@ -770,20 +937,67 @@ fn run_coordinator_loop(
             .is_some_and(|g| g.is_search_prioritized(350));
         let (calc_phase, ops) =
             core.evaluate_phase_and_flush(now, cpu_pct, effective_pause, defer_flush);
-        let display_phase = override_phase.unwrap_or(calc_phase);
+        let display_phase = override_phase.unwrap_or_else(|| {
+            if catchup_active.load(Ordering::Relaxed)
+                && ops.is_empty()
+                && calc_phase == SyncPhase::Live
+            {
+                SyncPhase::CatchingUp
+            } else {
+                calc_phase
+            }
+        });
 
         let mut changed_items = Vec::new();
         if !ops.is_empty() {
             let use_bg_prio = calc_phase == SyncPhase::Throttled;
-            changed_items = apply_flushed_ops(&ops, &engine, &overlay, &wal, &filter, use_bg_prio);
+            let (items, used_rayon) =
+                apply_flushed_ops(&ops, &engine, &overlay, &wal, &filter, use_bg_prio);
+            changed_items = items;
+            dirty_since_trim = true;
+            rayon_dirty |= used_rayon;
+            if !changed_items.is_empty() {
+                cursor_dirty = true;
+            }
+        }
+
+        if dirty_since_trim
+            && ops.is_empty()
+            && core.struct_pending.is_empty()
+            && !defer_flush
+            && now.duration_since(last_heap_trim) >= Duration::from_secs(10)
+        {
+            core.maybe_shrink_pending();
+            core.maybe_shrink_rate_windows();
+            if rayon_dirty {
+                lighthing_core::trim_process_heap_thorough();
+            } else {
+                lighthing_core::trim_process_heap();
+            }
+            dirty_since_trim = false;
+            rayon_dirty = false;
+            last_heap_trim = now;
+        }
+
+        if cursor_dirty
+            && core.struct_pending.is_empty()
+            && now.duration_since(last_cursor_save) >= Duration::from_secs(30)
+        {
+            if let Some(ref cpath) = usn_cursor_path {
+                checkpoint_usn_cursors(cpath, &caught_up_drives, &cursor_file_lock, &engine);
+            }
+            last_cursor_save = now;
+            cursor_dirty = false;
         }
 
         let cur_pending = (core.struct_pending.len(), core.modify_pending.len());
         let rb_scanned = rebuild_scanned.load(Ordering::Relaxed);
+        let cur_cseq = catchup_seq.load(Ordering::Acquire);
         let need_pub = first_pub
             || had_events
             || !ops.is_empty()
             || cpu_updated
+            || cur_cseq != last_catchup_seq
             || display_phase != last_display_phase
             || cur_pending != last_pending
             || (display_phase == SyncPhase::Rebuilding && rb_scanned != last_rebuild_scanned);
@@ -793,6 +1007,7 @@ fn run_coordinator_loop(
             last_display_phase = display_phase;
             last_pending = cur_pending;
             last_rebuild_scanned = rb_scanned;
+            last_catchup_seq = cur_cseq;
 
             let ov_snap = overlay.snapshot();
             let (ov_added, ov_deleted) = (ov_snap.live_added_count(), ov_snap.deleted_count());
@@ -800,6 +1015,7 @@ fn run_coordinator_loop(
                 let w = wal.lock().unwrap();
                 (w.frames_written(), w.file_bytes())
             };
+            let cu_snap = catchup_summary.lock().unwrap().clone();
 
             let mut sn = snapshot.write().unwrap();
             sn.phase = display_phase;
@@ -816,23 +1032,19 @@ fn run_coordinator_loop(
             sn.wal_frames = wal_frames;
             sn.wal_bytes = wal_bytes;
             sn.rebuild_scanned = rb_scanned;
+            sn.catchup = cu_snap;
         }
 
         if !changed_items.is_empty() {
-            {
-                let mut rc = recent_changes.lock().unwrap();
-                if rc.0.len() + changed_items.len() > 2048 {
-                    rc.0.clear();
-                    rc.1 = true;
-                } else if !rc.1 {
-                    rc.0.extend(changed_items);
-                }
-            }
+            push_recent_changes(&recent_changes, changed_items);
             on_change();
         }
     }
 
     watcher.stop();
+    if let Some(ref cpath) = usn_cursor_path {
+        checkpoint_usn_cursors(cpath, &caught_up_drives, &cursor_file_lock, &engine);
+    }
 }
 
 enum PreparedOp {
@@ -866,7 +1078,7 @@ fn apply_flushed_ops(
     wal: &Mutex<IndexWal>,
     filter: &CompiledExclude,
     bg_io_prio: bool,
-) -> Vec<ChangedItem> {
+) -> (Vec<ChangedItem>, bool) {
     struct BgPrioGuard(bool);
     impl Drop for BgPrioGuard {
         fn drop(&mut self) {
@@ -939,8 +1151,26 @@ fn apply_flushed_ops(
         }
     }
 
+    apply_prepared_ops_ex(prepared, engine, overlay, wal)
+}
+
+fn apply_prepared_ops(
+    prepared: Vec<PreparedOp>,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+) -> Vec<ChangedItem> {
+    apply_prepared_ops_ex(prepared, engine, overlay, wal).0
+}
+
+fn apply_prepared_ops_ex(
+    prepared: Vec<PreparedOp>,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+) -> (Vec<ChangedItem>, bool) {
     if prepared.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     let lookup_paths: Vec<&str> = prepared
@@ -952,8 +1182,13 @@ fn apply_flushed_ops(
         })
         .collect();
 
-    let resolve_phase2 = |eng: &HybridEngine| -> (u64, Vec<(Vec<u32>, bool, u16)>) {
+    let mut used_rayon = lookup_paths.len() > 2048;
+
+    type Phase2MetaRow = (Vec<u32>, bool, u16);
+    let resolve_phase2 = |eng: &HybridEngine| -> (u64, Vec<Phase2MetaRow>, bool) {
         let base_sig = eng.snapshot_signature();
+        let total_entries = eng.total_entries();
+        let mut phase_rayon = lookup_paths.len() > 2048;
         let mut all_base_ids = eng.find_all_entry_ids_by_paths_batch(&lookup_paths);
         let mut meta_rows = Vec::with_capacity(prepared.len());
         for (i, p) in prepared.iter().enumerate() {
@@ -964,6 +1199,9 @@ fn apply_flushed_ops(
                     let has_base_dir = entry_is_dir
                         || (ids.is_empty() && eng.find_dir_id_by_path(full_path).is_some());
                     if has_base_dir {
+                        if total_entries >= 200_000 {
+                            phase_rayon = true;
+                        }
                         ids.extend(eng.collect_dir_descendant_ids(full_path));
                         if ids.len() > 1 {
                             ids.sort_unstable();
@@ -986,17 +1224,18 @@ fn apply_flushed_ops(
                 }
             }
         }
-        (base_sig, meta_rows)
+        (base_sig, meta_rows, phase_rayon)
     };
 
     // Phase 2 & 3 with base-signature check so concurrent hot-swap cannot apply stale base_ids.
     let mut wal_ops = Vec::new();
     let mut changed = Vec::new();
     for attempt in 0..2 {
-        let (base_sig, meta_rows) = {
+        let (base_sig, meta_rows, phase_rayon) = {
             let eng = engine.read().unwrap();
             resolve_phase2(&eng)
         };
+        used_rayon |= phase_rayon;
         let mut stale = false;
         overlay.mutate(|ov| {
             let ov_sig = ov.base_signature();
@@ -1087,7 +1326,1302 @@ fn apply_flushed_ops(
         }
     }
 
+    (changed, used_rayon)
+}
+
+enum KnownPreparedOp {
+    Upsert {
+        full_path: String,
+        is_dir: bool,
+        size: Option<u64>,
+        mtime_sec: u32,
+        known_base_ids: Option<Vec<u32>>,
+    },
+    Remove {
+        full_path: String,
+        known_base_ids: Option<Vec<u32>>,
+        rem_is_dir_hint: bool,
+    },
+}
+
+fn known_to_prepared(ops: Vec<KnownPreparedOp>) -> Vec<PreparedOp> {
+    ops.into_iter()
+        .map(|op| match op {
+            KnownPreparedOp::Upsert {
+                full_path,
+                is_dir,
+                size,
+                mtime_sec,
+                ..
+            } => PreparedOp::Upsert {
+                full_path,
+                is_dir,
+                size,
+                mtime_sec,
+            },
+            KnownPreparedOp::Remove { full_path, .. } => PreparedOp::Remove { full_path },
+        })
+        .collect()
+}
+
+fn apply_known_prepared_ops(
+    ops: Vec<KnownPreparedOp>,
+    expected_base_sig: u64,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+) -> Vec<ChangedItem> {
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    if expected_base_sig == 0 || ops.iter().any(|op| match op {
+        KnownPreparedOp::Upsert { known_base_ids, .. }
+        | KnownPreparedOp::Remove { known_base_ids, .. } => known_base_ids.is_none(),
+    }) {
+        // Resolve only the unknown paths if mixed, or fall back directly when sig is absent.
+        let need_lookup: Vec<(usize, &str)> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| match op {
+                KnownPreparedOp::Upsert {
+                    full_path,
+                    known_base_ids: None,
+                    ..
+                }
+                | KnownPreparedOp::Remove {
+                    full_path,
+                    known_base_ids: None,
+                    ..
+                } => Some((i, full_path.as_str())),
+                _ => None,
+            })
+            .collect();
+
+        if expected_base_sig == 0 || need_lookup.len() == ops.len() {
+            return apply_prepared_ops(known_to_prepared(ops), engine, overlay, wal);
+        }
+
+        let lookup_strs: Vec<&str> = need_lookup.iter().map(|&(_, p)| p).collect();
+        let mut resolved_unknown = vec![Vec::new(); ops.len()];
+        let actual_sig = {
+            let eng = engine.read().unwrap();
+            let sig = eng.snapshot_signature();
+            if sig != expected_base_sig {
+                drop(eng);
+                return apply_prepared_ops(known_to_prepared(ops), engine, overlay, wal);
+            }
+            let found = eng.find_all_entry_ids_by_paths_batch(&lookup_strs);
+            for ((orig_i, _), ids) in need_lookup.into_iter().zip(found.into_iter()) {
+                resolved_unknown[orig_i] = ids;
+            }
+            sig
+        };
+        let patched: Vec<KnownPreparedOp> = ops
+            .into_iter()
+            .enumerate()
+            .map(|(i, op)| match op {
+                KnownPreparedOp::Upsert {
+                    full_path,
+                    is_dir,
+                    size,
+                    mtime_sec,
+                    known_base_ids,
+                } => KnownPreparedOp::Upsert {
+                    full_path,
+                    is_dir,
+                    size,
+                    mtime_sec,
+                    known_base_ids: Some(
+                        known_base_ids.unwrap_or_else(|| std::mem::take(&mut resolved_unknown[i])),
+                    ),
+                },
+                KnownPreparedOp::Remove {
+                    full_path,
+                    known_base_ids,
+                    rem_is_dir_hint,
+                } => KnownPreparedOp::Remove {
+                    full_path,
+                    known_base_ids: Some(
+                        known_base_ids.unwrap_or_else(|| std::mem::take(&mut resolved_unknown[i])),
+                    ),
+                    rem_is_dir_hint,
+                },
+            })
+            .collect();
+        return apply_known_prepared_ops(patched, actual_sig, engine, overlay, wal);
+    }
+
+    let meta_rows: Vec<(Vec<u32>, bool, u16)> = {
+        let eng = engine.read().unwrap();
+        if eng.snapshot_signature() != expected_base_sig {
+            drop(eng);
+            return apply_prepared_ops(known_to_prepared(ops), engine, overlay, wal);
+        }
+        ops.iter()
+            .map(|op| match op {
+                KnownPreparedOp::Upsert {
+                    full_path,
+                    is_dir: false,
+                    known_base_ids,
+                    ..
+                } => {
+                    let (_, name) = split_parent_and_name(full_path);
+                    let ext_id = eng.find_ext_id(&name);
+                    (known_base_ids.clone().unwrap_or_default(), false, ext_id)
+                }
+                KnownPreparedOp::Upsert {
+                    is_dir: true,
+                    known_base_ids,
+                    ..
+                } => (known_base_ids.clone().unwrap_or_default(), true, 0u16),
+                KnownPreparedOp::Remove {
+                    full_path,
+                    known_base_ids,
+                    rem_is_dir_hint,
+                } => {
+                    let mut ids = known_base_ids.clone().unwrap_or_default();
+                    let entry_is_dir =
+                        *rem_is_dir_hint || ids.iter().any(|&gid| eng.is_entry_dir(gid as usize));
+                    let has_base_dir = entry_is_dir
+                        || (ids.is_empty() && eng.find_dir_id_by_path(full_path).is_some());
+                    if has_base_dir {
+                        ids.extend(eng.collect_dir_descendant_ids(full_path));
+                        if ids.len() > 1 {
+                            ids.sort_unstable();
+                            ids.dedup();
+                        }
+                    }
+                    (ids, has_base_dir, 0u16)
+                }
+            })
+            .collect()
+    };
+
+    let mut wal_ops = Vec::new();
+    let mut changed = Vec::new();
+    let mut stale = false;
+    overlay.mutate(|ov| {
+        let ov_sig = ov.base_signature();
+        if ov_sig != 0 && ov_sig != expected_base_sig {
+            stale = true;
+            return;
+        }
+        for (op, (base_ids, rem_is_dir, ext_id)) in ops.iter().zip(meta_rows.iter()) {
+            match op {
+                KnownPreparedOp::Upsert {
+                    full_path,
+                    is_dir,
+                    size,
+                    mtime_sec,
+                    ..
+                } => {
+                    if ov.apply_upsert_prepared(
+                        full_path,
+                        *is_dir,
+                        *size,
+                        *mtime_sec,
+                        *ext_id,
+                        base_ids,
+                    ) {
+                        wal_ops.push(WalOp::Upsert {
+                            full_path: full_path.clone(),
+                            is_dir: *is_dir,
+                            size: *size,
+                            mtime_sec: *mtime_sec,
+                        });
+                        changed.push(ChangedItem {
+                            full_path: full_path.clone(),
+                            is_dir: *is_dir,
+                            size: *size,
+                            mtime_sec: *mtime_sec,
+                            is_remove: false,
+                        });
+                    }
+                }
+                KnownPreparedOp::Remove { full_path, .. } => {
+                    if ov.apply_remove_prepared(full_path, base_ids) {
+                        wal_ops.push(WalOp::Delete {
+                            full_path: full_path.clone(),
+                        });
+                        changed.push(ChangedItem {
+                            full_path: full_path.clone(),
+                            is_dir: *rem_is_dir,
+                            size: None,
+                            mtime_sec: 0,
+                            is_remove: true,
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    if stale {
+        return apply_prepared_ops(known_to_prepared(ops), engine, overlay, wal);
+    }
+
+    if !wal_ops.is_empty() {
+        let mut w = wal.lock().unwrap();
+        let mut wal_dirty = false;
+        for wo in wal_ops {
+            match wo {
+                WalOp::Upsert {
+                    full_path,
+                    is_dir,
+                    size,
+                    mtime_sec,
+                } => {
+                    if w.append_upsert(&full_path, is_dir, size, mtime_sec).is_ok() {
+                        wal_dirty = true;
+                    }
+                }
+                WalOp::Delete { full_path } => {
+                    if w.append_delete(&full_path).is_ok() {
+                        wal_dirty = true;
+                    }
+                }
+            }
+        }
+        if wal_dirty {
+            let _ = w.flush();
+        }
+    }
+
     changed
+}
+
+fn fs_dir_path(clean_dir: &str) -> Cow<'_, str> {
+    let bytes = clean_dir.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Cow::Owned(format!("{clean_dir}\\"))
+    } else {
+        Cow::Borrowed(clean_dir)
+    }
+}
+
+fn is_ignored_clean_path(key_lower: &str, ignore_prefix_lower: Option<&str>) -> bool {
+    let Some(pref) = ignore_prefix_lower else {
+        return false;
+    };
+    key_lower == pref
+        || (key_lower.len() > pref.len()
+            && key_lower.starts_with(pref)
+            && key_lower.as_bytes()[pref.len()] == b'\\')
+}
+
+fn is_covered_by_walked(clean_low: &str, walked: &HashSet<String>) -> bool {
+    if walked.is_empty() {
+        return false;
+    }
+    if walked.contains(clean_low) {
+        return true;
+    }
+    for (idx, b) in clean_low.bytes().enumerate() {
+        if b == b'\\' && idx > 0 && walked.contains(&clean_low[..idx]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wait_while_search_busy(stop: Option<&AtomicBool>, gate: Option<&SearchPriorityGate>) -> bool {
+    while gate.is_some_and(|g| g.is_search_prioritized(350)) {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(35));
+    }
+    !stop.is_some_and(|s| s.load(Ordering::Relaxed))
+}
+
+fn push_recent_changes(
+    recent_changes: &Mutex<(Vec<ChangedItem>, bool)>,
+    changed_items: Vec<ChangedItem>,
+) {
+    if changed_items.is_empty() {
+        return;
+    }
+    let mut rc = recent_changes.lock().unwrap();
+    if rc.0.len() + changed_items.len() > 2048 {
+        rc.0.clear();
+        rc.1 = true;
+    } else if !rc.1 {
+        rc.0.extend(changed_items);
+    }
+}
+
+fn update_usn_cursor_for_drive(
+    cursor_path: &Path,
+    lock: &Mutex<()>,
+    engine: &RwLock<HybridEngine>,
+    cursor: UsnVolumeCursor,
+) {
+    let _g = lock.lock().unwrap();
+    let sig = engine.read().unwrap().snapshot_signature();
+    let mut store = UsnCursorStore::load(cursor_path).unwrap_or_default();
+    store.base_sig = sig;
+    store.cursors.insert(cursor.drive.to_ascii_uppercase(), cursor);
+    let _ = store.save_atomic(cursor_path);
+}
+
+fn checkpoint_usn_cursors(
+    cursor_path: &Path,
+    caught_up_drives: &Mutex<HashSet<char>>,
+    lock: &Mutex<()>,
+    engine: &RwLock<HybridEngine>,
+) {
+    let drives: Vec<char> = {
+        let g = caught_up_drives.lock().unwrap();
+        g.iter().copied().collect()
+    };
+    if drives.is_empty() {
+        return;
+    }
+    let _g = lock.lock().unwrap();
+    let sig = engine.read().unwrap().snapshot_signature();
+    let mut store = UsnCursorStore::load(cursor_path).unwrap_or_default();
+    store.base_sig = sig;
+    let now_sec = now_unix_sec();
+    for drv in drives {
+        if let Ok(info) = query_volume_usn_journal(drv) {
+            store.cursors.insert(
+                drv.to_ascii_uppercase(),
+                UsnVolumeCursor {
+                    drive: drv.to_ascii_uppercase(),
+                    journal_id: info.journal_id,
+                    next_usn: info.next_usn,
+                    saved_unix_sec: now_sec,
+                },
+            );
+        }
+    }
+    let _ = store.save_atomic(cursor_path);
+}
+
+/// Reconciles `dirs` against `engine + overlay`, applying only genuine creates/updates/deletes.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_changed_dirs(
+    dirs: &[String],
+    ignore_prefix_lower: Option<&str>,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+    filter: &CompiledExclude,
+    stop: Option<&AtomicBool>,
+    priority_gate: Option<&SearchPriorityGate>,
+) -> Vec<ChangedItem> {
+    reconcile_changed_dirs_ex(
+        dirs,
+        ignore_prefix_lower,
+        engine,
+        overlay,
+        wal,
+        filter,
+        stop,
+        priority_gate,
+        0,
+        &|_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_changed_dirs_ex(
+    dirs: &[String],
+    ignore_prefix_lower: Option<&str>,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+    filter: &CompiledExclude,
+    stop: Option<&AtomicBool>,
+    priority_gate: Option<&SearchPriorityGate>,
+    cutoff_unix_sec: u64,
+    on_batch: &dyn Fn(Vec<ChangedItem>),
+) -> Vec<ChangedItem> {
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    let mut deduped: Vec<String> = Vec::with_capacity(dirs.len());
+    let mut seen_dirs: HashSet<String> = HashSet::with_capacity(dirs.len());
+    for raw in dirs {
+        let mut clean = normalize_win_path(raw);
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.contains('~') {
+            let fp = fs_dir_path(&clean);
+            if let Ok(canon) = fs::canonicalize(fp.as_ref()) {
+                let long = normalize_win_path(&canon.to_string_lossy());
+                if !long.is_empty() {
+                    clean = long;
+                }
+            }
+        }
+        let low = clean.to_lowercase();
+        if is_ignored_clean_path(&low, ignore_prefix_lower)
+            || filter.is_under_excluded_folder(&clean)
+        {
+            continue;
+        }
+        if seen_dirs.insert(low) {
+            deduped.push(clean);
+        }
+    }
+    // Sort parent directories before children so nested brand-new directories are walked once.
+    deduped.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+
+    let mut all_changed = Vec::new();
+    let mut walked_new_dirs: HashSet<String> = HashSet::new();
+
+    for raw_chunk in deduped.chunks(1024) {
+        if !wait_while_search_busy(stop, priority_gate) {
+            break;
+        }
+        let chunk: Vec<String> = raw_chunk
+            .iter()
+            .filter(|d| !is_covered_by_walked(&d.to_lowercase(), &walked_new_dirs))
+            .cloned()
+            .collect();
+        if chunk.is_empty() {
+            continue;
+        }
+
+        // (full_path, is_dir, size, mtime_sec, base_gid_opt)
+        type IndexedChildMap = HashMap<String, (String, bool, Option<u64>, u32, Option<u32>)>;
+        let mut indexed: Vec<IndexedChildMap> = vec![HashMap::new(); chunk.len()];
+        let mut dir_to_slot: HashMap<String, usize> = HashMap::with_capacity(chunk.len());
+        for (slot, d) in chunk.iter().enumerate() {
+            dir_to_slot.insert(d.to_lowercase(), slot);
+        }
+
+        let ov_snap = overlay.snapshot();
+        let base_sig = {
+            let dir_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let eng = engine.read().unwrap();
+            let sig = eng.snapshot_signature();
+            let child_lists =
+                eng.collect_direct_children_info_batch(&dir_refs, |gid| ov_snap.is_deleted(gid));
+            for (slot, infos) in child_lists.into_iter().enumerate() {
+                let dir_clean = &chunk[slot];
+                let bucket = &mut indexed[slot];
+                bucket.reserve(infos.len());
+                for info in infos {
+                    let full = if dir_clean.is_empty() {
+                        info.name.clone()
+                    } else {
+                        format!("{dir_clean}\\{}", info.name)
+                    };
+                    bucket.insert(
+                        info.name.to_lowercase(),
+                        (full, info.is_dir, info.size, info.mtime_sec, Some(info.base_gid)),
+                    );
+                }
+            }
+            sig
+        };
+        for i in 0..ov_snap.added_len() {
+            let Some(de) = ov_snap.added_get(i) else {
+                continue;
+            };
+            if de.deleted {
+                continue;
+            }
+            let (parent, name) = split_parent_and_name(de.full_path());
+            if let Some(&slot) = dir_to_slot.get(&parent.to_lowercase()) {
+                indexed[slot].insert(
+                    name.to_lowercase(),
+                    (
+                        de.full_path().to_string(),
+                        de.is_dir,
+                        de.size,
+                        de.mtime_sec,
+                        None,
+                    ),
+                );
+            }
+        }
+
+        let mut prepared: Vec<KnownPreparedOp> = Vec::new();
+        for (slot, dir_clean) in chunk.iter().enumerate() {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
+            }
+            let dir_low = dir_clean.to_lowercase();
+            if is_covered_by_walked(&dir_low, &walked_new_dirs) {
+                continue;
+            }
+            let fs_path = fs_dir_path(dir_clean);
+            let items = match list_dir_win32(fs_path.as_ref()) {
+                Ok(list) => list,
+                Err(_) => {
+                    if !Path::new(fs_path.as_ref()).exists() {
+                        prepared.push(KnownPreparedOp::Remove {
+                            full_path: dir_clean.clone(),
+                            known_base_ids: None,
+                            rem_is_dir_hint: true,
+                        });
+                    }
+                    continue;
+                }
+            };
+
+            let prev_map = &indexed[slot];
+            let mut disk_seen: HashSet<String> = HashSet::with_capacity(items.len().max(16));
+            for item in items {
+                let low_fname = item.name.to_lowercase();
+                disk_seen.insert(low_fname.clone());
+
+                let child_clean = format!("{dir_clean}\\{}", item.name);
+                if is_ignored_clean_path(&child_clean.to_lowercase(), ignore_prefix_lower) {
+                    continue;
+                }
+                if !filter.allows_entry(&child_clean, &item.name, item.is_dir, item.hidden_sys) {
+                    continue;
+                }
+
+                let prev_entry = prev_map.get(&low_fname);
+                let unchanged = match prev_entry {
+                    Some((_, prev_dir, prev_size, prev_mtime, _)) => {
+                        let mft_stub_untouched = *prev_dir == item.is_dir
+                            && prev_size.is_none()
+                            && *prev_mtime == 0
+                            && cutoff_unix_sec > 0
+                            && (item.mtime_sec as u64) < cutoff_unix_sec
+                            && (item.ctime_sec as u64) < cutoff_unix_sec;
+                        mft_stub_untouched
+                            || (*prev_dir == item.is_dir
+                                && (*prev_dir
+                                    || (*prev_size == item.size
+                                        && prev_mtime.abs_diff(item.mtime_sec) <= 1)))
+                    }
+                    None => false,
+                };
+                if unchanged {
+                    continue;
+                }
+
+                let is_brand_new_dir = item.is_dir && prev_entry.is_none();
+                let known_base_ids = match prev_entry {
+                    Some((_, _, _, _, Some(gid))) => Some(vec![*gid]),
+                    Some((_, _, _, _, None)) => Some(Vec::new()),
+                    None => None,
+                };
+                let child_clean_check = child_clean.clone();
+                prepared.push(KnownPreparedOp::Upsert {
+                    full_path: child_clean,
+                    is_dir: item.is_dir,
+                    size: item.size,
+                    mtime_sec: item.mtime_sec,
+                    known_base_ids,
+                });
+                if is_brand_new_dir && !item.is_reparse {
+                    walked_new_dirs.insert(child_clean_check.to_lowercase());
+                    let root_known_absent = engine
+                        .read()
+                        .unwrap()
+                        .find_dir_id_by_path(&child_clean_check)
+                        .is_none();
+                    let children = walk_subtree_single_thread(
+                        Path::new(&child_clean_check),
+                        filter,
+                        stop,
+                    );
+                    for child in children {
+                        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                            break;
+                        }
+                        if !child.full_path.eq_ignore_ascii_case(&child_clean_check) {
+                            let child_low = child.full_path.to_lowercase();
+                            if is_ignored_clean_path(&child_low, ignore_prefix_lower) {
+                                continue;
+                            }
+                            prepared.push(KnownPreparedOp::Upsert {
+                                full_path: child.full_path,
+                                is_dir: child.is_dir,
+                                size: child.size,
+                                mtime_sec: child.mtime_sec,
+                                known_base_ids: if root_known_absent {
+                                    Some(Vec::new())
+                                } else {
+                                    None
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+
+            for (low_name, (old_full, prev_dir, _, _, base_gid)) in prev_map {
+                if !disk_seen.contains(low_name) {
+                    prepared.push(KnownPreparedOp::Remove {
+                        full_path: old_full.clone(),
+                        known_base_ids: Some(base_gid.iter().copied().collect()),
+                        rem_is_dir_hint: *prev_dir,
+                    });
+                }
+            }
+
+            if prepared.len() >= 2048 {
+                let batch_ops = std::mem::take(&mut prepared);
+                let chg =
+                    apply_known_prepared_ops(batch_ops, base_sig, engine, overlay, wal);
+                if !chg.is_empty() {
+                    on_batch(chg.clone());
+                    all_changed.extend(chg);
+                }
+            }
+        }
+
+        if !prepared.is_empty() {
+            let chg = apply_known_prepared_ops(prepared, base_sig, engine, overlay, wal);
+            if !chg.is_empty() {
+                on_batch(chg.clone());
+                all_changed.extend(chg);
+            }
+        }
+    }
+    all_changed
+}
+
+fn reconcile_standalone_files(
+    files: &[(String, bool, Option<u64>, u32)],
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+) -> Vec<ChangedItem> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let ov_snap = overlay.snapshot();
+    let mut ov_by_path: HashMap<String, (bool, Option<u64>, u32)> = HashMap::new();
+    for i in 0..ov_snap.added_len() {
+        if let Some(de) = ov_snap.added_get(i) {
+            if !de.deleted {
+                ov_by_path.insert(
+                    de.full_path().to_lowercase(),
+                    (de.is_dir, de.size, de.mtime_sec),
+                );
+            }
+        }
+    }
+
+    let mut need_engine_idx = Vec::new();
+    let mut lookup_paths: Vec<String> = Vec::new();
+    for (i, (p, ..)) in files.iter().enumerate() {
+        if !ov_by_path.contains_key(&p.to_lowercase()) {
+            need_engine_idx.push(i);
+            lookup_paths.push(p.clone());
+        }
+    }
+
+    let mut base_match: Vec<Option<(bool, Option<u64>, u32)>> = vec![None; files.len()];
+    if !lookup_paths.is_empty() {
+        let eng = engine.read().unwrap();
+        let refs: Vec<&str> = lookup_paths.iter().map(String::as_str).collect();
+        let id_lists = eng.find_all_entry_ids_by_paths_batch(&refs);
+        for (k, ids) in id_lists.into_iter().enumerate() {
+            let orig_i = need_engine_idx[k];
+            for &gid in &ids {
+                if !ov_snap.is_deleted(gid as usize) {
+                    let h = eng.materialize_entry(gid, None);
+                    base_match[orig_i] = Some((h.is_dir, h.size, h.mtime_sec));
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut prepared = Vec::new();
+    for (i, (full, is_dir, size, mtime_sec)) in files.iter().enumerate() {
+        let existing = ov_by_path
+            .get(&full.to_lowercase())
+            .copied()
+            .or(base_match[i]);
+        let unchanged = existing.is_some_and(|(pd, ps, pm)| {
+            pd == *is_dir && (pd || (ps == *size && pm.abs_diff(*mtime_sec) <= 1))
+        });
+        if !unchanged {
+            prepared.push(PreparedOp::Upsert {
+                full_path: full.clone(),
+                is_dir: *is_dir,
+                size: *size,
+                mtime_sec: *mtime_sec,
+            });
+        }
+    }
+    apply_prepared_ops(prepared, engine, overlay, wal)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_root_since_timestamp(
+    root: &Path,
+    cutoff_unix_sec: u64,
+    ignore_prefix_lower: Option<&str>,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+    filter: &CompiledExclude,
+    stop: &AtomicBool,
+    priority_gate: Option<&SearchPriorityGate>,
+    on_batch: &dyn Fn(Vec<ChangedItem>),
+) -> bool {
+    let root_clean = normalize_win_path(&root.to_string_lossy());
+    if root_clean.is_empty() {
+        return true;
+    }
+    let mut stack: Vec<String> = vec![root_clean];
+    let mut dirty_dirs: Vec<String> = Vec::with_capacity(256);
+    let mut dirty_files: Vec<(String, bool, Option<u64>, u32)> = Vec::with_capacity(256);
+
+    while let Some(dir_clean) = stack.pop() {
+        if !wait_while_search_busy(Some(stop), priority_gate) {
+            return false;
+        }
+        if is_ignored_clean_path(&dir_clean.to_lowercase(), ignore_prefix_lower)
+            || filter.is_under_excluded_folder(&dir_clean)
+        {
+            continue;
+        }
+
+        let dir_meta = query_dir_mtime_ctime_win32(&dir_clean);
+        let dir_dirty = cutoff_unix_sec == 0
+            || dir_meta.is_some_and(|(mt, ct)| {
+                (mt as u64) >= cutoff_unix_sec || (ct as u64) >= cutoff_unix_sec
+            });
+        if dir_dirty {
+            dirty_dirs.push(dir_clean.clone());
+        }
+
+        let fs_path = fs_dir_path(&dir_clean);
+        if let Ok(items) = list_dir_win32(fs_path.as_ref()) {
+            for item in items {
+                if stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let child_clean = format!("{dir_clean}\\{}", item.name);
+                if is_ignored_clean_path(&child_clean.to_lowercase(), ignore_prefix_lower) {
+                    continue;
+                }
+                if !filter.allows_entry(&child_clean, &item.name, item.is_dir, item.hidden_sys) {
+                    continue;
+                }
+                if item.is_dir {
+                    if !item.is_reparse {
+                        stack.push(child_clean);
+                    }
+                } else if !dir_dirty
+                    && ((item.mtime_sec as u64) >= cutoff_unix_sec
+                        || (item.ctime_sec as u64) >= cutoff_unix_sec)
+                {
+                    dirty_files.push((child_clean, false, item.size, item.mtime_sec));
+                }
+            }
+        }
+
+        if dirty_dirs.len() >= 256 {
+            let batch = std::mem::take(&mut dirty_dirs);
+            let _ = reconcile_changed_dirs_ex(
+                &batch,
+                ignore_prefix_lower,
+                engine,
+                overlay,
+                wal,
+                filter,
+                Some(stop),
+                priority_gate,
+                cutoff_unix_sec,
+                on_batch,
+            );
+        }
+        if dirty_files.len() >= 256 {
+            let batch = std::mem::take(&mut dirty_files);
+            let chg = reconcile_standalone_files(&batch, engine, overlay, wal);
+            if !chg.is_empty() {
+                on_batch(chg);
+            }
+        }
+    }
+
+    if !dirty_dirs.is_empty() && !stop.load(Ordering::Relaxed) {
+        let _ = reconcile_changed_dirs_ex(
+            &dirty_dirs,
+            ignore_prefix_lower,
+            engine,
+            overlay,
+            wal,
+            filter,
+            Some(stop),
+            priority_gate,
+            cutoff_unix_sec,
+            on_batch,
+        );
+    }
+    if !dirty_files.is_empty() && !stop.load(Ordering::Relaxed) {
+        let chg = reconcile_standalone_files(&dirty_files, engine, overlay, wal);
+        if !chg.is_empty() {
+            on_batch(chg);
+        }
+    }
+
+    !stop.load(Ordering::Relaxed)
+}
+
+struct DeferredCatchup {
+    root: PathBuf,
+    drive: Option<char>,
+    saved_low_usn: Option<i64>,
+    new_cursor: Option<UsnVolumeCursor>,
+    cutoff_unix_sec: u64,
+}
+
+fn record_drive_catchup(
+    summary: &Mutex<CatchupSummary>,
+    seq: &AtomicU64,
+    drive: char,
+    method: &str,
+    dirs_checked: usize,
+    changes_applied: usize,
+    cursor_v2_saved: bool,
+) {
+    let mut g = summary.lock().unwrap();
+    g.total_changes = g.total_changes.saturating_add(changes_applied);
+    let drv = drive.to_ascii_uppercase();
+    if let Some(existing) = g.drives.iter_mut().find(|d| d.drive == drv) {
+        existing.method = method.to_string();
+        existing.dirs_checked = existing.dirs_checked.saturating_add(dirs_checked);
+        existing.changes_applied = existing.changes_applied.saturating_add(changes_applied);
+        existing.cursor_v2_saved = existing.cursor_v2_saved || cursor_v2_saved;
+    } else {
+        g.drives.push(DriveCatchupStatus {
+            drive: drv,
+            method: method.to_string(),
+            dirs_checked,
+            changes_applied,
+            cursor_v2_saved,
+        });
+        g.drives.sort_by_key(|d| d.drive);
+    }
+    seq.fetch_add(1, Ordering::Release);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_startup_catchup(
+    roots: &[PathBuf],
+    cursor_path: &Path,
+    index_mtime_unix_sec: u64,
+    ignore_dir: Option<&Path>,
+    stop: &AtomicBool,
+    catchup_active: &AtomicBool,
+    caught_up_drives: &Mutex<HashSet<char>>,
+    cursor_file_lock: &Mutex<()>,
+    catchup_summary: &Mutex<CatchupSummary>,
+    catchup_seq: &AtomicU64,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+    filter: &CompiledExclude,
+    priority_gate: Option<&SearchPriorityGate>,
+    recent_changes: &Mutex<(Vec<ChangedItem>, bool)>,
+    on_change: &(dyn Fn() + Send + Sync),
+) {
+    struct FinishGuard<'a> {
+        active: &'a AtomicBool,
+        summary: &'a Mutex<CatchupSummary>,
+        seq: &'a AtomicU64,
+        started: Instant,
+        on_change: &'a (dyn Fn() + Send + Sync),
+    }
+    impl Drop for FinishGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+            trim_process_heap_thorough();
+            {
+                let mut g = self.summary.lock().unwrap();
+                g.running = false;
+                g.finished = true;
+                g.elapsed_ms = self.started.elapsed().as_millis() as u64;
+            }
+            self.seq.fetch_add(1, Ordering::Release);
+            self.active.store(false, Ordering::SeqCst);
+            (self.on_change)();
+        }
+    }
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+    let started = Instant::now();
+    let _finish = FinishGuard {
+        active: catchup_active,
+        summary: catchup_summary,
+        seq: catchup_seq,
+        started,
+        on_change,
+    };
+    let ignore_lower = ignore_dir.map(|p| normalize_win_path(&p.to_string_lossy()).to_lowercase());
+    let cur_sig = engine.read().unwrap().snapshot_signature();
+    let saved_store = {
+        let _g = cursor_file_lock.lock().unwrap();
+        UsnCursorStore::load(cursor_path)
+    }
+    .filter(|s| s.base_sig == 0 || cur_sig == 0 || s.base_sig == cur_sig);
+    let on_batch = |items: Vec<ChangedItem>| {
+        if !items.is_empty() {
+            push_recent_changes(recent_changes, items);
+            on_change();
+        }
+    };
+
+    let admin_avail = is_ntfs_admin_available();
+    let mut deferred: Vec<DeferredCatchup> = Vec::new();
+
+    // Pass 1: fast unprivileged USN scan across all volumes so recent edits appear in <1s.
+    for root in roots {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(drive) = extract_drive_root_letter(root) {
+            let saved_cursor = saved_store
+                .as_ref()
+                .and_then(|s| s.cursors.get(&drive).copied());
+            match scan_changed_dirs_unprivileged(
+                drive,
+                saved_cursor,
+                index_mtime_unix_sec,
+                ignore_dir,
+                filter,
+                Some(stop),
+            ) {
+                Ok(UsnCatchupScan::Exact {
+                    changed_dirs,
+                    new_cursor,
+                    ..
+                }) => {
+                    let dirs_checked = changed_dirs.len();
+                    let chg_cnt = if !changed_dirs.is_empty() {
+                        reconcile_changed_dirs_ex(
+                            &changed_dirs,
+                            ignore_lower.as_deref(),
+                            engine,
+                            overlay,
+                            wal,
+                            filter,
+                            Some(stop),
+                            priority_gate,
+                            index_mtime_unix_sec.saturating_sub(300),
+                            &on_batch,
+                        )
+                        .len()
+                    } else {
+                        0
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if saved_cursor.is_none() && admin_avail {
+                        record_drive_catchup(
+                            catchup_summary,
+                            catchup_seq,
+                            drive,
+                            "Exact USN",
+                            dirs_checked,
+                            chg_cnt,
+                            false,
+                        );
+                        // First upgrade without v2 cursor: queue deep MFT dir-tree diff so older gaps
+                        // (even across prior index compactions) are verified once.
+                        deferred.push(DeferredCatchup {
+                            root: root.clone(),
+                            drive: Some(drive),
+                            saved_low_usn: None,
+                            new_cursor: Some(new_cursor),
+                            cutoff_unix_sec: index_mtime_unix_sec.saturating_sub(300),
+                        });
+                    } else {
+                        caught_up_drives.lock().unwrap().insert(drive);
+                        update_usn_cursor_for_drive(
+                            cursor_path,
+                            cursor_file_lock,
+                            engine,
+                            new_cursor,
+                        );
+                        record_drive_catchup(
+                            catchup_summary,
+                            catchup_seq,
+                            drive,
+                            "Exact USN",
+                            dirs_checked,
+                            chg_cnt,
+                            true,
+                        );
+                    }
+                }
+                Ok(UsnCatchupScan::Wrapped {
+                    recent_changed_dirs,
+                    new_cursor,
+                    cutoff_unix_sec,
+                    saved_low_usn,
+                    ..
+                }) => {
+                    let dirs_checked = recent_changed_dirs.len();
+                    let chg_cnt = if !recent_changed_dirs.is_empty() {
+                        reconcile_changed_dirs_ex(
+                            &recent_changed_dirs,
+                            ignore_lower.as_deref(),
+                            engine,
+                            overlay,
+                            wal,
+                            filter,
+                            Some(stop),
+                            priority_gate,
+                            cutoff_unix_sec,
+                            &on_batch,
+                        )
+                        .len()
+                    } else {
+                        0
+                    };
+                    record_drive_catchup(
+                        catchup_summary,
+                        catchup_seq,
+                        drive,
+                        "USN Wrapped",
+                        dirs_checked,
+                        chg_cnt,
+                        false,
+                    );
+                    deferred.push(DeferredCatchup {
+                        root: root.clone(),
+                        drive: Some(drive),
+                        saved_low_usn,
+                        new_cursor: Some(new_cursor),
+                        cutoff_unix_sec,
+                    });
+                }
+                Err(_) => {
+                    deferred.push(DeferredCatchup {
+                        root: root.clone(),
+                        drive: Some(drive),
+                        saved_low_usn: None,
+                        new_cursor: None,
+                        cutoff_unix_sec: index_mtime_unix_sec.saturating_sub(300),
+                    });
+                }
+            }
+        } else {
+            deferred.push(DeferredCatchup {
+                root: root.clone(),
+                drive: None,
+                saved_low_usn: None,
+                new_cursor: None,
+                cutoff_unix_sec: index_mtime_unix_sec.saturating_sub(300),
+            });
+        }
+    }
+
+    // Pass 2: deep catch-up — user/data volumes FIRST, SystemDrive (C:) LAST.
+    let sys_drive = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+    deferred.sort_by_key(|item| match item.drive {
+        Some(d) if d.to_ascii_uppercase() == sys_drive => 1u8,
+        Some(_) => 0u8,
+        None => 2u8,
+    });
+
+    for item in deferred {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(drive) = item.drive {
+            if admin_avail {
+                if let (Some(low_usn), Some(cur)) = (item.saved_low_usn, item.new_cursor) {
+                    if let Ok(Some(dirs)) = scan_changed_dirs_mft_since_usn(
+                        drive,
+                        low_usn,
+                        cur.next_usn,
+                        ignore_dir,
+                        filter,
+                        Some(stop),
+                    ) {
+                        let dirs_checked = dirs.len();
+                        let chg_cnt = if !dirs.is_empty() {
+                            reconcile_changed_dirs_ex(
+                                &dirs,
+                                ignore_lower.as_deref(),
+                                engine,
+                                overlay,
+                                wal,
+                                filter,
+                                Some(stop),
+                                priority_gate,
+                                item.cutoff_unix_sec,
+                                &on_batch,
+                            )
+                            .len()
+                        } else {
+                            0
+                        };
+                        if !stop.load(Ordering::Relaxed) {
+                            caught_up_drives.lock().unwrap().insert(drive);
+                            update_usn_cursor_for_drive(
+                                cursor_path,
+                                cursor_file_lock,
+                                engine,
+                                cur,
+                            );
+                            record_drive_catchup(
+                                catchup_summary,
+                                catchup_seq,
+                                drive,
+                                "MFT LowUsn",
+                                dirs_checked,
+                                chg_cnt,
+                                true,
+                            );
+                        }
+                        trim_process_heap_thorough();
+                        continue;
+                    }
+                }
+
+                // Streaming MFT dir-tree diff (handles no-v2-cursor upgrades, journal wrap/reset, and >25k dirs).
+                let ov_snap = overlay.snapshot();
+                let now_u32 = now_unix_sec().min(u32::MAX as u64) as u32;
+                let base_summary = {
+                    let eng = engine.read().unwrap();
+                    eng.collect_drive_dir_summary(drive, now_u32, |gid| ov_snap.is_deleted(gid))
+                };
+                if let Ok(diff) = diff_mft_dirs_against_base(
+                    drive,
+                    base_summary,
+                    &ov_snap,
+                    item.cutoff_unix_sec,
+                    ignore_lower.as_deref(),
+                    engine,
+                    filter,
+                    stop,
+                ) {
+                    let dirs_checked = diff.dirty_dirs.len() + diff.deleted_dirs.len();
+                    let mut chg_cnt = 0usize;
+                    if !diff.dirty_dirs.is_empty() && !stop.load(Ordering::Relaxed) {
+                        chg_cnt += reconcile_changed_dirs_ex(
+                            &diff.dirty_dirs,
+                            ignore_lower.as_deref(),
+                            engine,
+                            overlay,
+                            wal,
+                            filter,
+                            Some(stop),
+                            priority_gate,
+                            item.cutoff_unix_sec,
+                            &on_batch,
+                        )
+                        .len();
+                    }
+                    if !diff.deleted_dirs.is_empty() && !stop.load(Ordering::Relaxed) {
+                        for chunk in diff.deleted_dirs.chunks(512) {
+                            if !wait_while_search_busy(Some(stop), priority_gate) {
+                                break;
+                            }
+                            let rem_ops: Vec<PreparedOp> = chunk
+                                .iter()
+                                .map(|p| PreparedOp::Remove {
+                                    full_path: p.clone(),
+                                })
+                                .collect();
+                            let chg = apply_prepared_ops(rem_ops, engine, overlay, wal);
+                            chg_cnt += chg.len();
+                            if !chg.is_empty() {
+                                on_batch(chg);
+                            }
+                        }
+                    }
+                    if !stop.load(Ordering::Relaxed) {
+                        caught_up_drives.lock().unwrap().insert(drive);
+                        update_usn_cursor_for_drive(
+                            cursor_path,
+                            cursor_file_lock,
+                            engine,
+                            UsnVolumeCursor {
+                                drive,
+                                journal_id: diff.journal_state.journal_id,
+                                next_usn: diff.journal_state.next_usn,
+                                saved_unix_sec: now_unix_sec(),
+                            },
+                        );
+                        record_drive_catchup(
+                            catchup_summary,
+                            catchup_seq,
+                            drive,
+                            "MFT DirDiff",
+                            dirs_checked,
+                            chg_cnt,
+                            true,
+                        );
+                    }
+                    trim_process_heap_thorough();
+                    continue;
+                }
+            }
+
+            // Non-admin (or MFT fallback): fast Win32 FindFirstFileExW walk.
+            let walk_changes = Arc::new(AtomicU64::new(0));
+            let wc_ref = Arc::clone(&walk_changes);
+            let on_walk_batch = |items: Vec<ChangedItem>| {
+                if !items.is_empty() {
+                    wc_ref.fetch_add(items.len() as u64, Ordering::Relaxed);
+                    on_batch(items);
+                }
+            };
+            let done = reconcile_root_since_timestamp(
+                &item.root,
+                item.cutoff_unix_sec,
+                ignore_lower.as_deref(),
+                engine,
+                overlay,
+                wal,
+                filter,
+                stop,
+                priority_gate,
+                &on_walk_batch,
+            );
+            if done && !stop.load(Ordering::Relaxed) {
+                caught_up_drives.lock().unwrap().insert(drive);
+                let mut saved = false;
+                if let Some(cur) = item.new_cursor {
+                    update_usn_cursor_for_drive(cursor_path, cursor_file_lock, engine, cur);
+                    saved = true;
+                }
+                record_drive_catchup(
+                    catchup_summary,
+                    catchup_seq,
+                    drive,
+                    "Win32 Walk",
+                    0,
+                    walk_changes.load(Ordering::Relaxed) as usize,
+                    saved,
+                );
+            }
+            trim_process_heap_thorough();
+        } else {
+            let _ = reconcile_root_since_timestamp(
+                &item.root,
+                item.cutoff_unix_sec,
+                ignore_lower.as_deref(),
+                engine,
+                overlay,
+                wal,
+                filter,
+                stop,
+                priority_gate,
+                &on_batch,
+            );
+            trim_process_heap_thorough();
+        }
+    }
 }
 
 struct RescanResolved {
@@ -1227,7 +2761,9 @@ impl CpuSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lighthing_core::{DeltaOverlay, ExcludeConfig, IndexBuilder, SearchOptions, StorageMode};
+    use lighthing_core::{
+        DeltaOverlay, ExcludeConfig, IndexBuilder, RawInputEntry, SearchOptions, StorageMode,
+    };
 
     #[test]
     fn burst_cooldown_coalescing_and_modify_debounce() {
@@ -1609,5 +3145,261 @@ mod tests {
         core.reset_after_base_swap();
         assert!(core.flushed_live_keys.is_empty());
         assert_eq!(core.flushed_live_keys.capacity(), 0);
+    }
+
+    #[test]
+    fn startup_offline_catchup_detects_created_nested_modified_and_deleted_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "lighthing_offline_catchup_test_{}",
+            std::process::id()
+        ));
+        let root = dir.join("watched");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(root.join("sub")).unwrap();
+
+        let keep_file = root.join("unchanged.txt");
+        let mod_file = root.join("modify_me.txt");
+        let del_file = root.join("delete_me.txt");
+        fs::write(&keep_file, b"same").unwrap();
+        fs::write(&mod_file, b"v1").unwrap();
+        fs::write(&del_file, b"gone").unwrap();
+
+        let filter = CompiledExclude::from_config(&ExcludeConfig::default());
+        let entries = WalkdirSource::new(&root)
+            .enumerate_with_filter(&filter, None, None)
+            .unwrap();
+        let idx_path = dir.join("index.lthg");
+        IndexBuilder::build_with_filter(entries, &idx_path, Some(&filter)).unwrap();
+        let base_sig;
+        let wal_path = IndexWal::default_wal_path_for(&idx_path);
+        let (eng, ov, wal) = {
+            let e = HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap();
+            base_sig = e.snapshot_signature();
+            let mut init_ov = DeltaOverlay::new(e.total_entries());
+            let (wal_inst, _) =
+                IndexWal::open_and_replay(&wal_path, &e, &mut init_ov, &filter).unwrap();
+            (
+                Arc::new(RwLock::new(e)),
+                Arc::new(SharedOverlay::new(init_ov)),
+                Arc::new(Mutex::new(wal_inst)),
+            )
+        };
+        let mut init_ov2 = DeltaOverlay::new(eng.read().unwrap().total_entries());
+        init_ov2.set_base_signature(base_sig);
+        ov.mutate(|o| *o = init_ov2);
+
+        // Simulate offline edits while Lighthing is closed!
+        std::thread::sleep(Duration::from_millis(20));
+        let new_file = root.join("argus_offline.exe");
+        let nested_dir = root.join("sub\\nested_new");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_file = nested_dir.join("deep.exe");
+        fs::write(&new_file, b"exe123").unwrap();
+        fs::write(&nested_file, b"deepexe").unwrap();
+        fs::write(&mod_file, b"updated_longer_content").unwrap();
+        fs::remove_file(&del_file).unwrap();
+
+        let changed = reconcile_changed_dirs(
+            &[
+                root.to_string_lossy().into_owned(),
+                root.join("sub").to_string_lossy().into_owned(),
+            ],
+            None,
+            &eng,
+            &ov,
+            &wal,
+            &filter,
+            None,
+            None,
+        );
+        assert!(changed.iter().any(|c| c.full_path.ends_with("argus_offline.exe")));
+        assert!(changed.iter().any(|c| c.full_path.ends_with("deep.exe")));
+        assert!(changed.iter().any(|c| c.full_path.ends_with("modify_me.txt")));
+        assert!(changed.iter().any(|c| c.full_path.ends_with("delete_me.txt") && c.is_remove));
+        // Unchanged file must NOT be spuriously re-upserted.
+        assert!(!changed.iter().any(|c| c.full_path.ends_with("unchanged.txt")));
+
+        {
+            let e = eng.read().unwrap();
+            let o = ov.snapshot();
+            let q_new = e.search(
+                &SearchOptions { query: "argus_offline.exe".into(), limit: 10, ..Default::default() },
+                Some(&o),
+            );
+            assert_eq!(q_new.total_hits, 1);
+            let q_nested = e.search(
+                &SearchOptions { query: "deep.exe".into(), limit: 10, ..Default::default() },
+                Some(&o),
+            );
+            assert_eq!(q_nested.total_hits, 1);
+            let q_del = e.search(
+                &SearchOptions { query: "delete_me.txt".into(), limit: 10, ..Default::default() },
+                Some(&o),
+            );
+            assert_eq!(q_del.total_hits, 0);
+        }
+
+        // Verify WAL persisted all offline changes cleanly across reload!
+        drop(wal);
+        let eng_re = HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap();
+        let mut ov_re = DeltaOverlay::new(eng_re.total_entries());
+        let (_wal_re, _stat) =
+            IndexWal::open_and_replay(&wal_path, &eng_re, &mut ov_re, &filter).unwrap();
+        let snap_re = ov_re.snapshot();
+        let q_re = eng_re.search(
+            &SearchOptions { query: "argus_offline.exe".into(), limit: 10, ..Default::default() },
+            Some(&snap_re),
+        );
+        assert_eq!(q_re.total_hits, 1);
+
+        drop(eng_re);
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_deduplicates_nested_new_dirs_and_respects_mft_stubs() {
+        let dir = std::env::temp_dir().join(format!(
+            "lighthing_mft_stub_dedup_test_{}",
+            std::process::id()
+        ));
+        let root_raw = dir.join("watched");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&root_raw).unwrap();
+        let root_canon = fs::canonicalize(&root_raw).unwrap_or(root_raw);
+        let root_str = normalize_win_path(&root_canon.to_string_lossy());
+        let root = PathBuf::from(&root_str);
+
+        let untouched = root.join("untouched_stub.txt");
+        let touched = root.join("touched_stub.txt");
+        fs::write(&untouched, b"hello").unwrap();
+        fs::write(&touched, b"v1").unwrap();
+        let untouched_sec = fs::symlink_metadata(&untouched)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+
+        let entries = vec![
+            RawInputEntry {
+                full_path: normalize_win_path(&root.to_string_lossy()),
+                is_dir: true,
+                size: None,
+                mtime_sec: 0,
+            },
+            RawInputEntry {
+                full_path: normalize_win_path(&untouched.to_string_lossy()),
+                is_dir: false,
+                size: None,
+                mtime_sec: 0,
+            },
+            RawInputEntry {
+                full_path: normalize_win_path(&touched.to_string_lossy()),
+                is_dir: false,
+                size: None,
+                mtime_sec: 0,
+            },
+        ];
+        let filter = CompiledExclude::from_config(&ExcludeConfig::default());
+        let idx_path = dir.join("index.lthg");
+        IndexBuilder::build_with_filter(entries, &idx_path, Some(&filter)).unwrap();
+
+        let eng = Arc::new(RwLock::new(
+            HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap(),
+        ));
+        let sig = eng.read().unwrap().snapshot_signature();
+        let mut init_ov = DeltaOverlay::new(eng.read().unwrap().total_entries());
+        init_ov.set_base_signature(sig);
+        let wal_inst = IndexWal::open_and_replay(
+            &IndexWal::default_wal_path_for(&idx_path),
+            &eng.read().unwrap(),
+            &mut init_ov,
+            &filter,
+        )
+        .unwrap()
+        .0;
+        let ov = Arc::new(SharedOverlay::new(init_ov));
+        let wal = Arc::new(Mutex::new(wal_inst));
+
+        while now_unix_sec() <= untouched_sec {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let cutoff_after_untouched = untouched_sec + 1;
+        let new_parent = root.join("target");
+        let new_child = new_parent.join("debug");
+        fs::create_dir_all(&new_child).unwrap();
+        let exe_path = new_child.join("argus.exe");
+        fs::write(&exe_path, b"MZ...").unwrap();
+        fs::write(&touched, b"v2_modified").unwrap();
+
+        let changed = reconcile_changed_dirs_ex(
+            &[
+                root.to_string_lossy().into_owned(),
+                new_parent.to_string_lossy().into_owned(),
+                new_child.to_string_lossy().into_owned(),
+            ],
+            None,
+            &eng,
+            &ov,
+            &wal,
+            &filter,
+            None,
+            None,
+            cutoff_after_untouched,
+            &|_| {},
+        );
+        assert!(
+            !changed.iter().any(|c| c.full_path.ends_with("untouched_stub.txt")),
+            "untouched MFT stub must not flood overlay: {changed:?}"
+        );
+        assert!(changed.iter().any(|c| c.full_path.ends_with("touched_stub.txt")));
+        assert_eq!(
+            changed.iter().filter(|c| c.full_path.ends_with("argus.exe")).count(),
+            1,
+            "nested new dirs in same batch must only emit argus.exe once"
+        );
+
+        drop(wal);
+        drop(ov);
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rate_windows_shrink_after_burst_drain() {
+        let start = Instant::now();
+        let filter = CompiledExclude::from_config(&ExcludeConfig::default());
+        let mut core = SyncCoordinatorCore::new(
+            SyncThrottlePolicy::default(),
+            None,
+            filter,
+            start,
+        );
+        for i in 0..4096 {
+            core.ingest(
+                FsChangeEvent {
+                    full_path: format!(r"C:\tmp\f_{i}.txt"),
+                    kind: FsChangeKind::Added,
+                },
+                start,
+            );
+            core.ingest(
+                FsChangeEvent {
+                    full_path: format!(r"C:\tmp\m_{i}.txt"),
+                    kind: FsChangeKind::Modified,
+                },
+                start,
+            );
+        }
+        assert!(core.struct_rate_window.capacity() > 1024);
+        assert!(core.modify_rate_window.capacity() > 1024);
+
+        core.trim_rate_windows(start + Duration::from_secs(2));
+        assert!(core.struct_rate_window.is_empty());
+        assert!(core.modify_rate_window.is_empty());
+
+        core.maybe_shrink_rate_windows();
+        assert!(core.struct_rate_window.capacity() <= 1024);
+        assert!(core.modify_rate_window.capacity() <= 1024);
     }
 }

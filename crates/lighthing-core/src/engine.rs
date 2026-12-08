@@ -18,7 +18,7 @@ use crate::format::{
     FLAG_NON_ASCII, FLAG_SIZE_OVERFLOW, FLAG_SIZE_UNKNOWN, FORMAT_VERSION, LTHG_MAGIC,
     PARENT_MASK, union_sorted_u16,
 };
-use crate::overlay::{normalize_win_path, DeltaSnapshot};
+use crate::overlay::{normalize_win_path, path_hash128_step, DeltaSnapshot, PATH_HASH128_INIT};
 use crate::pinyin::{letter_mask_of_name, PinyinIndex};
 use crate::query::{
     as_single_ext_query, as_single_text_query, build_trigram_plan, compile_expr_with_opts,
@@ -44,6 +44,21 @@ impl StorageMode {
             Self::SsdDirectCold => "Direct-Disk",
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct DirectChildInfo {
+    pub base_gid: u32,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+    pub mtime_sec: u32,
+}
+
+pub struct DriveDirBaseSummary {
+    /// Maps 128-bit case-insensitive dir path hash -> (dir_id, direct_child_count, max_child_mtime_sec).
+    pub dirs: HashMap<(u64, u64), (u32, u32, u32)>,
+    pub base_sig: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1318,6 +1333,21 @@ impl HybridEngine {
         self.pinyin_index = OnceLock::new();
     }
 
+    /// Drops optional lazily-built auxiliary caches (`dir_rank`, `pinyin_index`) when unused.
+    /// Returns `true` if any cache was actually freed.
+    pub fn evict_optional_caches(&mut self, keep_dir_rank: bool, keep_pinyin: bool) -> bool {
+        let mut freed = false;
+        if !keep_dir_rank && self.dir_rank.get().is_some() {
+            self.dir_rank = OnceLock::new();
+            freed = true;
+        }
+        if !keep_pinyin && self.pinyin_index.get().is_some() {
+            self.pinyin_index = OnceLock::new();
+            freed = true;
+        }
+        freed
+    }
+
     /// Atomically replaces `target_path` from validated `tmp_path` and hot-swaps the active
     /// `HybridEngine` (keeping write lock duration sub-millisecond even in `InMemory` mode by
     /// preparing the RAM block cache unlocked ahead of acquiring the write lock).
@@ -1505,6 +1535,32 @@ impl HybridEngine {
         raw: &mut Vec<u8>,
         dir_buf: &mut String,
     ) -> Vec<u32> {
+        let mut cached_block = None;
+        self.find_all_entry_ids_by_path_cached(full_path, decomp, raw, &mut cached_block, dir_buf)
+    }
+
+    fn decompress_block_cached(
+        &self,
+        b_idx: usize,
+        decomp: &mut zstd::bulk::Decompressor<'_>,
+        raw: &mut Vec<u8>,
+        cached_block: &mut Option<usize>,
+    ) {
+        if *cached_block == Some(b_idx) {
+            return;
+        }
+        self.decompress_block_into(b_idx, decomp, raw);
+        *cached_block = Some(b_idx);
+    }
+
+    fn find_all_entry_ids_by_path_cached(
+        &self,
+        full_path: &str,
+        decomp: &mut zstd::bulk::Decompressor<'_>,
+        raw: &mut Vec<u8>,
+        cached_block: &mut Option<usize>,
+        dir_buf: &mut String,
+    ) -> Vec<u32> {
         let norm_buf = crate::overlay::normalize_win_path(full_path);
         let trimmed = if norm_buf.len() == 3
             && norm_buf.as_bytes()[1] == b':'
@@ -1541,7 +1597,7 @@ impl HybridEngine {
         let mut hi = nb;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            self.decompress_block_into(mid, decomp, raw);
+            self.decompress_block_cached(mid, decomp, raw, cached_block);
             let first = entry_name_from_block(raw, 0);
             if cmp_ascii_ci_only(first, name_target) == std::cmp::Ordering::Less {
                 lo = mid + 1;
@@ -1553,7 +1609,7 @@ impl HybridEngine {
         let mut matches = Vec::new();
 
         for b_idx in start_b..nb {
-            self.decompress_block_into(b_idx, decomp, raw);
+            self.decompress_block_cached(b_idx, decomp, raw, cached_block);
             let base_idx = b_idx * BLOCK_SIZE;
             let mut start = 0usize;
             for (local, pos) in memchr::memchr_iter(0, raw).enumerate() {
@@ -1593,16 +1649,31 @@ impl HybridEngine {
         if clean_paths.is_empty() || self.header.num_blocks() == 0 {
             return vec![Vec::new(); clean_paths.len()];
         }
-        if clean_paths.len() <= 64 {
-            let mut decomp = zstd::bulk::Decompressor::new().unwrap();
-            let mut raw = Vec::with_capacity(32 * 1024);
-            let mut dir_buf = String::with_capacity(260);
-            return clean_paths
+        if clean_paths.len() <= 2048 {
+            let mut sorted_idx: Vec<(usize, &str)> = clean_paths
                 .iter()
-                .map(|p| {
-                    self.find_all_entry_ids_by_path_with_decomp(p, &mut decomp, &mut raw, &mut dir_buf)
+                .enumerate()
+                .map(|(i, &p)| {
+                    let fname = p.rsplit('\\').next().unwrap_or(p);
+                    (i, fname)
                 })
                 .collect();
+            sorted_idx.sort_unstable_by(|a, b| cmp_ascii_ci_only(a.1.as_bytes(), b.1.as_bytes()));
+            let mut decomp = zstd::bulk::Decompressor::new().unwrap();
+            let mut raw = Vec::with_capacity(32 * 1024);
+            let mut cached_block = None;
+            let mut dir_buf = String::with_capacity(260);
+            let mut out = vec![Vec::new(); clean_paths.len()];
+            for (orig_i, _) in sorted_idx {
+                out[orig_i] = self.find_all_entry_ids_by_path_cached(
+                    clean_paths[orig_i],
+                    &mut decomp,
+                    &mut raw,
+                    &mut cached_block,
+                    &mut dir_buf,
+                );
+            }
+            return out;
         }
 
         struct BatchPathQuery {
@@ -1916,7 +1987,19 @@ impl HybridEngine {
         self.collect_dir_descendant_ids_from_roots(&[root_did])
     }
 
-    pub fn collect_dir_descendant_ids_batch(&self, clean_dir_candidates: &[&str]) -> Vec<u32> {
+    fn resolve_dir_ids_batch(&self, clean_dir_candidates: &[&str]) -> Vec<(u32, usize)> {
+        self.resolve_dir_ids_batch_inner(clean_dir_candidates, true)
+    }
+
+    fn resolve_dir_ids_batch_seq(&self, clean_dir_candidates: &[&str]) -> Vec<(u32, usize)> {
+        self.resolve_dir_ids_batch_inner(clean_dir_candidates, false)
+    }
+
+    fn resolve_dir_ids_batch_inner(
+        &self,
+        clean_dir_candidates: &[&str],
+        parallel: bool,
+    ) -> Vec<(u32, usize)> {
         if clean_dir_candidates.is_empty() {
             return Vec::new();
         }
@@ -1927,6 +2010,7 @@ impl HybridEngine {
         }
 
         struct DirCand {
+            orig_idx: usize,
             clean: String,
             clean_lower: Option<String>,
         }
@@ -1935,7 +2019,7 @@ impl HybridEngine {
         let mut min_leaf_len = usize::MAX;
         let mut max_leaf_len = 0usize;
 
-        for raw in clean_dir_candidates {
+        for (orig_idx, raw) in clean_dir_candidates.iter().enumerate() {
             let mut clean = crate::overlay::normalize_win_path(raw);
             if clean.len() == 3 && clean.as_bytes()[1] == b':' && clean.ends_with('\\') {
                 clean.pop();
@@ -1956,7 +2040,11 @@ impl HybridEngine {
                 Some(clean.to_lowercase())
             };
             let idx = cands.len();
-            cands.push(DirCand { clean, clean_lower });
+            cands.push(DirCand {
+                orig_idx,
+                clean,
+                clean_lower,
+            });
             leaf_map.entry(leaf_bytes_lower).or_default().push(idx);
         }
 
@@ -1964,7 +2052,7 @@ impl HybridEngine {
             return Vec::new();
         }
 
-        let scan_dir_range = |start: usize, end: usize| -> Vec<u32> {
+        let scan_dir_range = |start: usize, end: usize| -> Vec<(u32, usize)> {
             let mut hits = Vec::new();
             let mut leaf_buf = Vec::with_capacity(max_leaf_len.min(260));
             let mut dir_buf = String::with_capacity(260);
@@ -1991,8 +2079,7 @@ impl HybridEngine {
                             }
                         };
                         if eq {
-                            hits.push(d as u32);
-                            break;
+                            hits.push((d as u32, cand.orig_idx));
                         }
                     }
                 }
@@ -2000,7 +2087,7 @@ impl HybridEngine {
             hits
         };
 
-        let matched_root_dids: Vec<u32> = if m >= 65_536 {
+        if parallel && m >= 65_536 {
             let chunk = 65_536usize;
             let num_chunks = m.div_ceil(chunk);
             (0..num_chunks)
@@ -2013,13 +2100,324 @@ impl HybridEngine {
                 .collect()
         } else {
             scan_dir_range(0, m)
+        }
+    }
+
+    pub fn collect_dir_descendant_ids_batch(&self, clean_dir_candidates: &[&str]) -> Vec<u32> {
+        let mut matched_root_dids: Vec<u32> = self
+            .resolve_dir_ids_batch(clean_dir_candidates)
+            .into_iter()
+            .map(|(did, _)| did)
+            .collect();
+        if matched_root_dids.is_empty() {
+            return Vec::new();
+        }
+        matched_root_dids.sort_unstable();
+        matched_root_dids.dedup();
+        self.collect_dir_descendant_ids_from_roots(&matched_root_dids)
+    }
+
+    /// Returns direct child base entry IDs for each directory in `clean_dirs`
+    /// in a single parallel pass over `paf`.
+    pub fn collect_direct_children_batch(&self, clean_dirs: &[&str]) -> Vec<Vec<u32>> {
+        let mut out = vec![Vec::new(); clean_dirs.len()];
+        if clean_dirs.is_empty() {
+            return out;
+        }
+        let matches = self.resolve_dir_ids_batch(clean_dirs);
+        if matches.is_empty() {
+            return out;
+        }
+        let (dp, _, _) = self.dir_slices();
+        let m = dp.len();
+        let mut did_bits = vec![0u8; m.div_ceil(8)];
+        let mut did_to_slots: HashMap<u32, Vec<usize>> = HashMap::with_capacity(matches.len());
+        for (did, slot) in matches {
+            let di = did as usize;
+            if di < m {
+                did_bits[di >> 3] |= 1u8 << (di & 7);
+                did_to_slots.entry(did).or_default().push(slot);
+            }
+        }
+
+        let paf = self.paf_slice();
+        let n = self.header.num_entries();
+        let pairs: Vec<(u32, u32)> = if n >= 200_000 {
+            let chunk = 262_144usize;
+            let num_chunks = n.div_ceil(chunk);
+            (0..num_chunks)
+                .into_par_iter()
+                .flat_map_iter(|c| {
+                    let s = c * chunk;
+                    let e = (s + chunk).min(n);
+                    let mut local = Vec::new();
+                    for (off, &f) in paf[s..e].iter().enumerate() {
+                        let pid = f & PARENT_MASK;
+                        let pi = pid as usize;
+                        if pi < m && (did_bits[pi >> 3] & (1u8 << (pi & 7))) != 0 {
+                            local.push((pid, (s + off) as u32));
+                        }
+                    }
+                    local
+                })
+                .collect()
+        } else {
+            let mut local = Vec::new();
+            for (gid, &f) in paf[..n].iter().enumerate() {
+                let pid = f & PARENT_MASK;
+                let pi = pid as usize;
+                if pi < m && (did_bits[pi >> 3] & (1u8 << (pi & 7))) != 0 {
+                    local.push((pid, gid as u32));
+                }
+            }
+            local
         };
 
-        if matched_root_dids.is_empty() {
-            Vec::new()
-        } else {
-            self.collect_dir_descendant_ids_from_roots(&matched_root_dids)
+        for (pid, gid) in pairs {
+            if let Some(slots) = did_to_slots.get(&pid) {
+                for &slot in slots {
+                    out[slot].push(gid);
+                }
+            }
         }
+        out
+    }
+
+    /// Collects non-deleted direct child metadata & decoded names for `clean_dirs` using a single
+    /// sequential scan over `paf` and decompressing each touched name block at most once.
+    pub fn collect_direct_children_info_batch(
+        &self,
+        clean_dirs: &[&str],
+        is_deleted: impl Fn(usize) -> bool,
+    ) -> Vec<Vec<DirectChildInfo>> {
+        let mut out = vec![Vec::new(); clean_dirs.len()];
+        if clean_dirs.is_empty() {
+            return out;
+        }
+        let matches = self.resolve_dir_ids_batch_seq(clean_dirs);
+        if matches.is_empty() {
+            return out;
+        }
+        let (dp, _, _) = self.dir_slices();
+        let m = dp.len();
+        let mut did_bits = vec![0u8; m.div_ceil(8)];
+        let mut did_to_slots: HashMap<u32, Vec<usize>> = HashMap::with_capacity(matches.len());
+        for (did, slot) in matches {
+            let di = did as usize;
+            if di < m {
+                did_bits[di >> 3] |= 1u8 << (di & 7);
+                did_to_slots.entry(did).or_default().push(slot);
+            }
+        }
+
+        let paf = self.paf_slice();
+        let mtimes = self.mtime_sec_slice();
+        let n = self.header.num_entries().min(paf.len()).min(mtimes.len());
+        let mut items: Vec<(u32, u32)> = Vec::new();
+        for (gid, &f) in paf[..n].iter().enumerate() {
+            let pid = f & PARENT_MASK;
+            let pi = pid as usize;
+            if pi < m && (did_bits[pi >> 3] & (1u8 << (pi & 7))) != 0 && !is_deleted(gid) {
+                items.push((gid as u32, pid));
+            }
+        }
+        if items.is_empty() {
+            return out;
+        }
+
+        // Already ordered by ascending `gid` from sequential scan above.
+        let mut decomp = zstd::bulk::Decompressor::new().unwrap();
+        let mut raw = Vec::with_capacity(32 * 1024);
+        let mut cur_block = usize::MAX;
+        let mut cur_local = 0usize;
+        let mut cur_pos = 0usize;
+
+        for (gid, pid) in items {
+            let gi = gid as usize;
+            let b_idx = gi / BLOCK_SIZE;
+            let target_local = gi % BLOCK_SIZE;
+            if b_idx != cur_block {
+                self.decompress_block_into(b_idx, &mut decomp, &mut raw);
+                cur_block = b_idx;
+                cur_local = 0;
+                cur_pos = 0;
+            }
+            while cur_local < target_local {
+                if let Some(rel) = memchr::memchr(0, &raw[cur_pos..]) {
+                    cur_pos += rel + 1;
+                    cur_local += 1;
+                } else {
+                    cur_pos = raw.len();
+                    break;
+                }
+            }
+            let name = if cur_local == target_local && cur_pos < raw.len() {
+                let end = memchr::memchr(0, &raw[cur_pos..])
+                    .map_or(raw.len(), |rel| cur_pos + rel);
+                let s = String::from_utf8_lossy(&raw[cur_pos..end]).into_owned();
+                cur_pos = (end + 1).min(raw.len());
+                cur_local += 1;
+                s
+            } else {
+                String::new()
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let info = DirectChildInfo {
+                base_gid: gid,
+                name,
+                is_dir: (paf[gi] & FLAG_IS_DIR) != 0,
+                size: self.entry_size(gi),
+                mtime_sec: mtimes[gi],
+            };
+            if let Some(slots) = did_to_slots.get(&pid) {
+                if slots.len() == 1 {
+                    out[slots[0]].push(info);
+                } else {
+                    for &slot in slots {
+                        out[slot].push(info.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn dir_parent_id(&self, dir_id: u32) -> Option<u32> {
+        let (dp, _, _) = self.dir_slices();
+        let p = *dp.get(dir_id as usize)?;
+        if p == u32::MAX || p == dir_id {
+            None
+        } else {
+            Some(p)
+        }
+    }
+
+    pub fn reconstruct_dir_paths_by_ids(&self, dir_ids: &[u32]) -> Vec<String> {
+        let mut out = Vec::with_capacity(dir_ids.len());
+        let mut buf = String::with_capacity(260);
+        for &did in dir_ids {
+            self.reconstruct_dir_path(did, &mut buf);
+            if !buf.is_empty() {
+                out.push(buf.clone());
+            }
+        }
+        out
+    }
+
+    /// Computes a compact per-directory base summary for a drive letter (`C`..`Z`):
+    /// maps 128-bit case-insensitive dir path hash -> `(dir_id, direct_child_count, max_child_mtime_sec)`.
+    pub fn collect_drive_dir_summary(
+        &self,
+        drive: char,
+        now_unix_sec: u32,
+        is_deleted: impl Fn(usize) -> bool,
+    ) -> DriveDirBaseSummary {
+        let (dp, dno, dnb) = self.dir_slices();
+        let m = dp.len();
+        let base_sig = self.snapshot_signature();
+        if m == 0 {
+            return DriveDirBaseSummary {
+                dirs: HashMap::new(),
+                base_sig,
+            };
+        }
+
+        let target_drv = [drive.to_ascii_uppercase() as u8, b':'];
+        let mut states = vec![0u8; m]; // 0=unvisited, 1=belongs, 2=other/invalid, 3=visiting
+        let mut hashes = vec![(0u64, 0u64); m];
+        let mut chain: Vec<u32> = Vec::with_capacity(64);
+
+        for d in 0..m {
+            if states[d] == 1 || states[d] == 2 {
+                continue;
+            }
+            chain.clear();
+            let mut cur = d as u32;
+            let (root_belongs, mut cur_hash) = loop {
+                let ci = cur as usize;
+                if ci >= m {
+                    break (false, (0, 0));
+                }
+                match states[ci] {
+                    1 => break (true, hashes[ci]),
+                    2 | 3 => break (false, (0, 0)),
+                    _ => {}
+                }
+                states[ci] = 3;
+                chain.push(cur);
+                let p = dp[ci];
+                if p == u32::MAX || p == cur {
+                    let s = dno[ci] as usize;
+                    let e = dno[ci + 1] as usize;
+                    let leaf = if s <= e && e <= dnb.len() {
+                        &dnb[s..e]
+                    } else {
+                        b""
+                    };
+                    if leaf.eq_ignore_ascii_case(&target_drv) {
+                        break (true, PATH_HASH128_INIT);
+                    } else {
+                        break (false, (0, 0));
+                    }
+                }
+                cur = p;
+            };
+
+            if !root_belongs {
+                for &node in &chain {
+                    states[node as usize] = 2;
+                }
+            } else {
+                for &node in chain.iter().rev() {
+                    let ni = node as usize;
+                    let s = dno[ni] as usize;
+                    let e = dno[ni + 1] as usize;
+                    let leaf_str = if s <= e && e <= dnb.len() {
+                        std::str::from_utf8(&dnb[s..e]).unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    cur_hash = path_hash128_step(cur_hash, leaf_str);
+                    hashes[ni] = cur_hash;
+                    states[ni] = 1;
+                }
+            }
+        }
+
+        let mut counts = vec![0u32; m];
+        let mut max_mtime = vec![0u32; m];
+        let paf = self.paf_slice();
+        let mtimes = self.mtime_sec_slice();
+        let n = self.header.num_entries().min(paf.len()).min(mtimes.len());
+        let valid_upper = if now_unix_sec > 0 {
+            now_unix_sec.saturating_add(300)
+        } else {
+            u32::MAX
+        };
+
+        for gid in 0..n {
+            let pid = paf[gid] & PARENT_MASK;
+            let pi = pid as usize;
+            if pi < m && states[pi] == 1 && !is_deleted(gid) {
+                counts[pi] = counts[pi].saturating_add(1);
+                let mt = mtimes[gid];
+                if mt <= valid_upper && mt > max_mtime[pi] {
+                    max_mtime[pi] = mt;
+                }
+            }
+        }
+
+        let drive_dir_count = states.iter().filter(|&&s| s == 1).count();
+        let mut dirs = HashMap::with_capacity(drive_dir_count);
+        for d in 0..m {
+            if states[d] == 1 {
+                dirs.insert(hashes[d], (d as u32, counts[d], max_mtime[d]));
+            }
+        }
+        DriveDirBaseSummary { dirs, base_sig }
     }
 
     pub fn resolve_remove_base_ids(&self, clean_path: &str, hint_is_dir: bool) -> (Vec<u32>, bool) {
@@ -2799,16 +3197,16 @@ impl HybridEngine {
                                 (
                                     DirectHandle::open(&self.path).ok(),
                                     AlignedBuf::new(2 * 1024 * 1024 + 65536),
-                                    zstd::bulk::Decompressor::new().unwrap(),
-                                    Vec::with_capacity(32 * 1024),
+                                    None::<zstd::bulk::Decompressor<'_>>,
+                                    Vec::<u8>::new(),
                                     ChunkAcc::new(opts, keep_limit),
                                     Vec::with_capacity(64),
                                 )
                             },
-                            |(dh_opt, mut io_buf, mut decomp, mut raw_buf, mut acc, mut local_ids),
+                            |(dh_opt, mut io_buf, mut decomp_opt, mut raw_buf, mut acc, mut local_ids),
                              (bs, be)| {
                                 if is_cancelled(cancel) {
-                                    return (dh_opt, io_buf, decomp, raw_buf, acc, local_ids);
+                                    return (dh_opt, io_buf, decomp_opt, raw_buf, acc, local_ids);
                                 }
                                 let off_s = self.block_offsets[bs];
                                 let off_e = self.block_offsets[be];
@@ -2835,7 +3233,14 @@ impl HybridEngine {
                                         continue;
                                     }
                                     let rlen = self.raw_block_lens[b_idx] as usize;
+                                    let target_cap = rlen.max(32 * 1024);
+                                    if raw_buf.capacity() < target_cap {
+                                        raw_buf.reserve(target_cap - raw_buf.len());
+                                    }
                                     raw_buf.resize(rlen, 0);
+                                    let decomp = decomp_opt.get_or_insert_with(|| {
+                                        zstd::bulk::Decompressor::new().unwrap()
+                                    });
                                     let Ok(got) = decomp
                                         .decompress_to_buffer(&chunk_bytes[rel_s..rel_e], &mut raw_buf)
                                     else {
@@ -2857,7 +3262,7 @@ impl HybridEngine {
                                         &mut acc,
                                     );
                                 }
-                                (dh_opt, io_buf, decomp, raw_buf, acc, local_ids)
+                                (dh_opt, io_buf, decomp_opt, raw_buf, acc, local_ids)
                             },
                         )
                         .map(|(_, _, _, _, acc, _)| acc)
@@ -2875,15 +3280,15 @@ impl HybridEngine {
                         .fold(
                             || {
                                 (
-                                    zstd::bulk::Decompressor::new().unwrap(),
-                                    Vec::with_capacity(32 * 1024),
+                                    None::<zstd::bulk::Decompressor<'_>>,
+                                    Vec::<u8>::new(),
                                     Vec::with_capacity(64),
                                     ChunkAcc::new(opts, keep_limit),
                                 )
                             },
-                            |(mut decomp, mut raw_buf, mut local_ids, mut acc), c| {
+                            |(mut decomp_opt, mut raw_buf, mut local_ids, mut acc), c| {
                                 if is_cancelled(cancel) {
-                                    return (decomp, raw_buf, local_ids, acc);
+                                    return (decomp_opt, raw_buf, local_ids, acc);
                                 }
                                 let bs = c * chunk_blocks;
                                 let be = (bs + chunk_blocks).min(nb);
@@ -2918,7 +3323,14 @@ impl HybridEngine {
                                     let s = self.block_offsets[b_idx] as usize;
                                     let e = self.block_offsets[b_idx + 1] as usize;
                                     let rlen = self.raw_block_lens[b_idx] as usize;
+                                    let target_cap = rlen.max(32 * 1024);
+                                    if raw_buf.capacity() < target_cap {
+                                        raw_buf.reserve(target_cap - raw_buf.len());
+                                    }
                                     raw_buf.resize(rlen, 0);
+                                    let decomp = decomp_opt.get_or_insert_with(|| {
+                                        zstd::bulk::Decompressor::new().unwrap()
+                                    });
                                     let Ok(got) = decomp
                                         .decompress_to_buffer(&blob[s..e], &mut raw_buf)
                                     else {
@@ -2940,7 +3352,7 @@ impl HybridEngine {
                                         &mut acc,
                                     );
                                 }
-                                (decomp, raw_buf, local_ids, acc)
+                                (decomp_opt, raw_buf, local_ids, acc)
                             },
                         )
                         .map(|(_, _, _, acc)| acc)
@@ -2990,35 +3402,47 @@ impl HybridEngine {
                         .fold(
                             || {
                                 (
-                                    DirectHandle::open(&self.path).ok(),
-                                    AlignedBuf::new(1024 * 1024 + 65536),
-                                    zstd::bulk::Decompressor::new().unwrap(),
-                                    Vec::with_capacity(32 * 1024),
+                                    None::<Option<DirectHandle>>,
+                                    None::<AlignedBuf>,
+                                    None::<zstd::bulk::Decompressor<'_>>,
+                                    Vec::<u8>::new(),
                                     Vec::with_capacity(64),
                                     ChunkAcc::new(opts, keep_limit),
                                 )
                             },
-                            |(dh_opt, mut io_buf, mut decomp, mut raw_buf, mut local_ids, mut acc),
+                            |(mut dh_opt, mut io_buf_opt, mut decomp_opt, mut raw_buf, mut local_ids, mut acc),
                              (si, sj)| {
                                 if is_cancelled(cancel) {
-                                    return (dh_opt, io_buf, decomp, raw_buf, local_ids, acc);
+                                    return (dh_opt, io_buf_opt, decomp_opt, raw_buf, local_ids, acc);
                                 }
                                 let first_b = cands[si] as usize;
                                 let last_b = cands[sj - 1] as usize;
                                 let off_s = self.block_offsets[first_b];
                                 let off_e = self.block_offsets[last_b + 1];
                                 let need_len = (off_e.saturating_sub(off_s)) as usize;
-                                let bytes: &[u8] = if let Some(ref dh) = dh_opt {
-                                    match dh.read_unbuffered(blob_base + off_s, need_len, &mut io_buf)
-                                    {
-                                        Ok((b, r)) => {
-                                            ssd_bytes.fetch_add(r, AtomicOrd::Relaxed);
-                                            b
+                                let need_name_bytes = !meta_only && single_ext.is_none();
+                                let bytes: &[u8] = if need_name_bytes {
+                                    let dh_slot = dh_opt
+                                        .get_or_insert_with(|| DirectHandle::open(&self.path).ok());
+                                    if let Some(ref dh) = dh_slot {
+                                        let io_buf = io_buf_opt.get_or_insert_with(|| {
+                                            AlignedBuf::new(1024 * 1024 + 65536)
+                                        });
+                                        match dh.read_unbuffered(blob_base + off_s, need_len, io_buf)
+                                        {
+                                            Ok((b, r)) => {
+                                                ssd_bytes.fetch_add(r, AtomicOrd::Relaxed);
+                                                b
+                                            }
+                                            Err(_) => {
+                                                self.mmap.slice_bytes(blob_base + off_s, need_len)
+                                            }
                                         }
-                                        Err(_) => self.mmap.slice_bytes(blob_base + off_s, need_len),
+                                    } else {
+                                        self.mmap.slice_bytes(blob_base + off_s, need_len)
                                     }
                                 } else {
-                                    self.mmap.slice_bytes(blob_base + off_s, need_len)
+                                    &[]
                                 };
                                 for &b_u16 in &cands[si..sj] {
                                     if is_cancelled(cancel) {
@@ -3058,7 +3482,14 @@ impl HybridEngine {
                                         continue;
                                     }
                                     let rlen = self.raw_block_lens[b_idx] as usize;
+                                    let target_cap = rlen.max(32 * 1024);
+                                    if raw_buf.capacity() < target_cap {
+                                        raw_buf.reserve(target_cap - raw_buf.len());
+                                    }
                                     raw_buf.resize(rlen, 0);
+                                    let decomp = decomp_opt.get_or_insert_with(|| {
+                                        zstd::bulk::Decompressor::new().unwrap()
+                                    });
                                     let Ok(got) =
                                         decomp.decompress_to_buffer(&bytes[rel_s..rel_e], &mut raw_buf)
                                     else {
@@ -3080,7 +3511,7 @@ impl HybridEngine {
                                         &mut acc,
                                     );
                                 }
-                                (dh_opt, io_buf, decomp, raw_buf, local_ids, acc)
+                                (dh_opt, io_buf_opt, decomp_opt, raw_buf, local_ids, acc)
                             },
                         )
                         .map(|(_, _, _, _, _, acc)| acc)
@@ -3096,15 +3527,15 @@ impl HybridEngine {
                         .fold(
                             || {
                                 (
-                                    zstd::bulk::Decompressor::new().unwrap(),
-                                    Vec::with_capacity(32 * 1024),
+                                    None::<zstd::bulk::Decompressor<'_>>,
+                                    Vec::<u8>::new(),
                                     Vec::with_capacity(64),
                                     ChunkAcc::new(opts, keep_limit),
                                 )
                             },
-                            |(mut decomp, mut raw_buf, mut local_ids, mut acc), grp| {
+                            |(mut decomp_opt, mut raw_buf, mut local_ids, mut acc), grp| {
                                 if is_cancelled(cancel) {
-                                    return (decomp, raw_buf, local_ids, acc);
+                                    return (decomp_opt, raw_buf, local_ids, acc);
                                 }
                                 for &b_u16 in grp {
                                     if is_cancelled(cancel) {
@@ -3141,7 +3572,14 @@ impl HybridEngine {
                                     let s = self.block_offsets[b_idx] as usize;
                                     let e = self.block_offsets[b_idx + 1] as usize;
                                     let rlen = self.raw_block_lens[b_idx] as usize;
+                                    let target_cap = rlen.max(32 * 1024);
+                                    if raw_buf.capacity() < target_cap {
+                                        raw_buf.reserve(target_cap - raw_buf.len());
+                                    }
                                     raw_buf.resize(rlen, 0);
+                                    let decomp = decomp_opt.get_or_insert_with(|| {
+                                        zstd::bulk::Decompressor::new().unwrap()
+                                    });
                                     let Ok(got) = decomp
                                         .decompress_to_buffer(&blob[s..e], &mut raw_buf)
                                     else {
@@ -3163,7 +3601,7 @@ impl HybridEngine {
                                         &mut acc,
                                     );
                                 }
-                                (decomp, raw_buf, local_ids, acc)
+                                (decomp_opt, raw_buf, local_ids, acc)
                             },
                         )
                         .map(|(_, _, _, acc)| acc)
@@ -4831,7 +5269,10 @@ impl ChunkAcc {
             ChunkAccMode::SmallTopK => self.topk.push(entry),
             ChunkAccMode::LargeFlat => {
                 self.flat.push(entry);
-                let cap = self.limit.saturating_mul(2);
+                let cap = self
+                    .limit
+                    .saturating_add((self.limit / 2).min(65_536))
+                    .max(self.limit.saturating_add(1));
                 if self.flat.len() >= cap {
                     self.flat.select_nth_unstable(self.limit);
                     self.flat.truncate(self.limit);
@@ -4899,7 +5340,10 @@ impl ChunkAcc {
             }
             ChunkAccMode::LargeFlat => {
                 self.flat.append(&mut other.flat);
-                let cap = self.limit.saturating_mul(2);
+                let cap = self
+                    .limit
+                    .saturating_add((self.limit / 2).min(65_536))
+                    .max(self.limit.saturating_add(1));
                 if self.flat.len() >= cap {
                     self.flat.select_nth_unstable(self.limit);
                     self.flat.truncate(self.limit);
@@ -5720,6 +6164,203 @@ mod tests {
         assert_eq!(hits.hits[0].name, "only_in_v2.txt");
 
         drop(eng2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_direct_children_batch_matches_exact_direct_children() {
+        let dir = std::env::temp_dir().join("lighthing_direct_children_batch_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("test.lthg");
+
+        let entries = vec![
+            RawInputEntry { full_path: r"D:".into(), is_dir: true, size: None, mtime_sec: 1 },
+            RawInputEntry { full_path: r"D:\top.txt".into(), is_dir: false, size: Some(10), mtime_sec: 2 },
+            RawInputEntry { full_path: r"D:\Work".into(), is_dir: true, size: None, mtime_sec: 3 },
+            RawInputEntry { full_path: r"D:\Work\项目".into(), is_dir: true, size: None, mtime_sec: 4 },
+            RawInputEntry { full_path: r"D:\Work\a.rs".into(), is_dir: false, size: Some(20), mtime_sec: 5 },
+            RawInputEntry { full_path: r"D:\Work\项目\deep.exe".into(), is_dir: false, size: Some(99), mtime_sec: 6 },
+            RawInputEntry { full_path: r"D:\EmptyDir".into(), is_dir: true, size: None, mtime_sec: 7 },
+        ];
+        IndexBuilder::build(entries, &idx).unwrap();
+        let eng = HybridEngine::open(&idx, StorageMode::SsdMmap).unwrap();
+
+        let batch = eng.collect_direct_children_batch(&[
+            r"D:\",
+            r"D:\Work",
+            r"D:\Work\项目",
+            r"D:\EmptyDir",
+            r"D:\Missing",
+        ]);
+        assert_eq!(batch.len(), 5);
+
+        let names = |ids: &[u32]| -> Vec<String> {
+            let mut v: Vec<String> = ids
+                .iter()
+                .map(|&id| eng.materialize_entry(id, None).name)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names(&batch[0]), vec!["EmptyDir", "Work", "top.txt"]);
+        assert_eq!(names(&batch[1]), vec!["a.rs", "项目"]);
+        assert_eq!(names(&batch[2]), vec!["deep.exe"]);
+        assert!(batch[3].is_empty());
+        assert!(batch[4].is_empty());
+
+        let infos = eng.collect_direct_children_info_batch(
+            &[r"D:\", r"D:\Work", r"D:\Work\项目"],
+            |_| false,
+        );
+        assert_eq!(infos[0].len(), 3);
+        let work_a = infos[1].iter().find(|c| c.name == "a.rs").unwrap();
+        assert_eq!(work_a.size, Some(20));
+        assert_eq!(work_a.mtime_sec, 5);
+        assert!(!work_a.is_dir);
+        let deep = infos[2].iter().find(|c| c.name == "deep.exe").unwrap();
+        assert_eq!(deep.size, Some(99));
+
+        let summary = eng.collect_drive_dir_summary('d', 1000, |_| false);
+        assert_eq!(summary.dirs.len(), 4);
+        let root_sum = summary.dirs.get(&crate::overlay::path_hash128_full(r"D:\")).unwrap();
+        assert_eq!(root_sum.1, 3);
+        assert_eq!(root_sum.2, 7);
+        let work_sum = summary.dirs.get(&crate::overlay::path_hash128_full(r"D:\work")).unwrap();
+        assert_eq!(work_sum.1, 2);
+        assert_eq!(work_sum.2, 5);
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_hash128_and_large_batch_lookup_match() {
+        assert_eq!(
+            crate::overlay::path_hash128_full(r"D:\"),
+            crate::overlay::path_hash128_step(PATH_HASH128_INIT, "d:")
+        );
+        let h_work = crate::overlay::path_hash128_step(
+            crate::overlay::path_hash128_step(PATH_HASH128_INIT, "D:"),
+            "项目",
+        );
+        let h_work2 = path_hash128_step(h_work, "SubDir");
+        assert_eq!(
+            h_work2,
+            crate::overlay::path_hash128_full(r"d:\项目\subdir")
+        );
+
+        let dir = std::env::temp_dir().join("lighthing_large_batch_lookup_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("test.lthg");
+
+        let mut entries = vec![RawInputEntry {
+            full_path: r"D:".into(),
+            is_dir: true,
+            size: None,
+            mtime_sec: 1,
+        }];
+        let mut query_paths = Vec::new();
+        for i in 0..120 {
+            let p = format!(r"D:\file_{i:03}.txt");
+            query_paths.push(p.clone());
+            entries.push(RawInputEntry {
+                full_path: p,
+                is_dir: false,
+                size: Some(i as u64 + 1),
+                mtime_sec: 100 + i as u32,
+            });
+        }
+        IndexBuilder::build(entries, &idx).unwrap();
+        let eng = HybridEngine::open(&idx, StorageMode::SsdMmap).unwrap();
+        let refs: Vec<&str> = query_paths.iter().map(String::as_str).collect();
+        let res = eng.find_all_entry_ids_by_paths_batch(&refs);
+        assert_eq!(res.len(), 120);
+        for (i, ids) in res.iter().enumerate() {
+            assert_eq!(ids.len(), 1, "missing path index {i}");
+        }
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evict_optional_caches_clears_and_rebuilds_transparently() {
+        let dir = std::env::temp_dir().join("lighthing_evict_optional_caches_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("test.lthg");
+
+        let entries = vec![
+            RawInputEntry {
+                full_path: r"D:\Work".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: 10,
+            },
+            RawInputEntry {
+                full_path: r"D:\Work\测试文档.txt".into(),
+                is_dir: false,
+                size: Some(123),
+                mtime_sec: 20,
+            },
+            RawInputEntry {
+                full_path: r"D:\Work\alpha.rs".into(),
+                is_dir: false,
+                size: Some(456),
+                mtime_sec: 30,
+            },
+        ];
+        IndexBuilder::build(entries, &idx).unwrap();
+        let mut eng = HybridEngine::open(&idx, StorageMode::SsdMmap).unwrap();
+
+        assert!(eng.dir_rank.get().is_none());
+        assert!(eng.pinyin_indexed_entries().is_none());
+        assert!(!eng.evict_optional_caches(false, false));
+
+        let path_opts = SearchOptions {
+            query: String::new(),
+            limit: 16,
+            sort: SortKey::Path,
+            ascending: true,
+            ..Default::default()
+        };
+        let path_res1 = eng.search(&path_opts, None);
+        assert!(eng.dir_rank.get().is_some());
+
+        let py_opts = SearchOptions {
+            query: "cs".into(),
+            limit: 16,
+            pinyin: true,
+            ..Default::default()
+        };
+        let py_res1 = eng.search(&py_opts, None);
+        assert_eq!(py_res1.hits.len(), 1);
+        assert!(eng.pinyin_indexed_entries().is_some());
+
+        // Keeping both returns false.
+        assert!(!eng.evict_optional_caches(true, true));
+        assert!(eng.dir_rank.get().is_some());
+        assert!(eng.pinyin_indexed_entries().is_some());
+
+        // Evict only pinyin, keep dir_rank.
+        assert!(eng.evict_optional_caches(true, false));
+        assert!(eng.dir_rank.get().is_some());
+        assert!(eng.pinyin_indexed_entries().is_none());
+
+        // Evict dir_rank as well.
+        assert!(eng.evict_optional_caches(false, false));
+        assert!(eng.dir_rank.get().is_none());
+        assert!(!eng.evict_optional_caches(false, false));
+
+        // Both rebuild transparently with identical results.
+        let path_res2 = eng.search(&path_opts, None);
+        let py_res2 = eng.search(&py_opts, None);
+        assert_eq!(path_res1.hits.len(), path_res2.hits.len());
+        assert_eq!(py_res2.hits.len(), 1);
+        assert_eq!(py_res2.hits[0].name, "测试文档.txt");
+
+        drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }
 }

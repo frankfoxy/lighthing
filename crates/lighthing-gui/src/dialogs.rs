@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
 
 use lighthing_core::{DeltaSnapshot, HybridEngine, ProcessMem};
-use lighthing_ntfs::{SyncPhase, SyncSnapshot};
+use lighthing_ntfs::{SyncPhase, SyncSnapshot, UsnCursorStore};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
@@ -119,6 +119,15 @@ const CDIS_HOT: u32 = 0x0040;
 const CDRF_SKIPDEFAULT: LRESULT = 0x0000_0004;
 const WM_SETREDRAW: u32 = 0x000B;
 const COLOR_WINDOW: i32 = 5;
+pub(crate) const DM_GETDEFID: u32 = 0x0400;
+const DC_HASDEFID: usize = 0x534B;
+const IDOK_CMD: usize = 1;
+const IDCANCEL_CMD: usize = 2;
+
+#[inline]
+pub(crate) const fn def_id_result(btn_id: usize) -> LRESULT {
+    ((DC_HASDEFID << 16) | (btn_id & 0xFFFF)) as LRESULT
+}
 
 const ID_INFO_EDIT: usize = 101;
 const ID_INFO_OK: usize = 102;
@@ -678,8 +687,10 @@ unsafe extern "system" fn info_wnd_proc(
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            DM_GETDEFID => def_id_result(ID_INFO_OK),
             WM_COMMAND => {
-                if (wparam & 0xFFFF) == ID_INFO_OK {
+                let id = wparam & 0xFFFF;
+                if matches!(id, ID_INFO_OK | IDOK_CMD | IDCANCEL_CMD) {
                     DestroyWindow(hwnd);
                 }
                 0
@@ -1341,9 +1352,10 @@ unsafe extern "system" fn card_wnd_proc(
                 }
                 0
             }
+            DM_GETDEFID => def_id_result(ID_CARD_OK),
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
-                if id == ID_CARD_OK {
+                if matches!(id, ID_CARD_OK | IDOK_CMD | IDCANCEL_CMD) {
                     DestroyWindow(hwnd);
                 } else if id >= ID_CARD_ACTION_BASE {
                     let idx = id - ID_CARD_ACTION_BASE;
@@ -1499,6 +1511,68 @@ fn show_card_page_window(
     }
 }
 
+fn format_catchup_and_cursor(
+    sync_snap: Option<&SyncSnapshot>,
+    index_path: &Path,
+    is_zh: bool,
+) -> (String, String, bool) {
+    let catchup_str = if let Some(c) = sync_snap.map(|s| &s.catchup) {
+        let mut drives: Vec<String> = c
+            .drives
+            .iter()
+            .map(|d| format!("{}:{} (+{})", d.drive, d.method, d.changes_applied))
+            .collect();
+        drives.sort();
+        let detail = if drives.is_empty() {
+            String::from("-")
+        } else {
+            drives.join(", ")
+        };
+        if c.running {
+            if is_zh {
+                format!("进行中 (已耗时 {} ms, 变更 {}): {detail}", c.elapsed_ms, c.total_changes)
+            } else {
+                format!("Running ({} ms, {} changes): {detail}", c.elapsed_ms, c.total_changes)
+            }
+        } else if c.finished {
+            if is_zh {
+                format!("完成于 {} ms (变更 {}): {detail}", c.elapsed_ms, c.total_changes)
+            } else {
+                format!("Done in {} ms ({} changes): {detail}", c.elapsed_ms, c.total_changes)
+            }
+        } else {
+            String::from("-")
+        }
+    } else {
+        String::from("-")
+    };
+
+    let cpath = UsnCursorStore::default_path_for(index_path);
+    if let Some(store) = UsnCursorStore::load(&cpath) {
+        if !store.cursors.is_empty() {
+            let mut drives: Vec<char> = store.cursors.keys().copied().collect();
+            drives.sort_unstable();
+            let list: String = drives
+                .into_iter()
+                .map(|d| format!("{d}:"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let msg = if is_zh {
+                format!("v2 正常 ({list})")
+            } else {
+                format!("v2 OK ({list})")
+            };
+            return (catchup_str, msg, true);
+        }
+    }
+    let fallback = if is_zh {
+        String::from("无 / 旧版格式")
+    } else {
+        String::from("None / Legacy")
+    };
+    (catchup_str, fallback, false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_index_info_window(
     parent: HWND,
@@ -1556,7 +1630,7 @@ pub fn show_index_info_window(
         SyncPhase::Live => CardBadgeTone::Success,
         SyncPhase::BurstCooldown | SyncPhase::Throttled => CardBadgeTone::Warn,
         SyncPhase::DiskBusyDefer | SyncPhase::Paused => CardBadgeTone::Info,
-        SyncPhase::Compacting | SyncPhase::Rebuilding => CardBadgeTone::Accent,
+        SyncPhase::CatchingUp | SyncPhase::Compacting | SyncPhase::Rebuilding => CardBadgeTone::Accent,
         SyncPhase::Off => CardBadgeTone::Neutral,
     };
     let phase_lbl = i18n.t(match sync_phase {
@@ -1564,7 +1638,7 @@ pub fn show_index_info_window(
         SyncPhase::BurstCooldown => "status.sync.cool",
         SyncPhase::Throttled => "status.sync.slow",
         SyncPhase::DiskBusyDefer => "status.sync.io",
-        SyncPhase::Compacting | SyncPhase::Rebuilding => "status.sync.sync",
+        SyncPhase::CatchingUp | SyncPhase::Compacting | SyncPhase::Rebuilding => "status.sync.sync",
         SyncPhase::Paused => "status.sync.pause",
         SyncPhase::Off => "status.sync.off",
     });
@@ -1858,18 +1932,37 @@ pub fn show_index_info_window(
                         dimmed: false,
                     },
                 ],
-                kv_rows: vec![
-                    (
-                        bi(i18n, "实时监听根目录", "Watched Roots").to_string(),
-                        roots_str,
-                        None,
-                    ),
-                    (
-                        bi(i18n, "同步引擎后端", "Sync Backend").to_string(),
-                        format!("{phase_lbl}  •  {backend_str}"),
-                        Some(sync_tone),
-                    ),
-                ],
+                kv_rows: {
+                    let is_zh = i18n.lang_code().starts_with("zh");
+                    let (catchup_str, cursor_str, cursor_ok) =
+                        format_catchup_and_cursor(sync_snap, index_path, is_zh);
+                    vec![
+                        (
+                            bi(i18n, "实时监听根目录", "Watched Roots").to_string(),
+                            roots_str,
+                            None,
+                        ),
+                        (
+                            bi(i18n, "同步引擎后端", "Sync Backend").to_string(),
+                            format!("{phase_lbl}  •  {backend_str}"),
+                            Some(sync_tone),
+                        ),
+                        (
+                            bi(i18n, "启动增量追赶", "Startup Catch-Up").to_string(),
+                            catchup_str,
+                            None,
+                        ),
+                        (
+                            bi(i18n, "USN 游标状态", "USN Cursor (v2)").to_string(),
+                            cursor_str,
+                            Some(if cursor_ok {
+                                CardBadgeTone::Success
+                            } else {
+                                CardBadgeTone::Warn
+                            }),
+                        ),
+                    ]
+                },
             },
             CardSection::KeyValue {
                 icon: CardIconKind::Shield,
@@ -1939,6 +2032,12 @@ pub fn show_shortcuts_window(parent: HWND, cfg: &AppConfig, dark: bool, i18n: &I
     } else {
         cfg.global_hotkey.clone()
     };
+    let hk_app_global =
+        if cfg.global_hotkey_app.eq_ignore_ascii_case("none") || cfg.global_hotkey_app.is_empty() {
+            bi(i18n, "未绑定", "Disabled").to_string()
+        } else {
+            cfg.global_hotkey_app.clone()
+        };
 
     let spec = CardPageSpec {
         title: i18n.t("dlg.shortcuts.title").to_string(),
@@ -1990,6 +2089,7 @@ pub fn show_shortcuts_window(parent: HWND, cfg: &AppConfig, dark: bool, i18n: &I
                     (sc.toggle_folder_only.clone(), bi(i18n, "循环切换 仅文件夹 / 仅文件 / 全部", "Cycle Filter: Folder / File / All").into()),
                     (sc.toggle_media_filter.clone(), bi(i18n, "循环切换 视频 / 图片 / 音频 / 全部", "Cycle Media: Video / Image / Audio / All").into()),
                     (sc.toggle_work_filter.clone(), bi(i18n, "循环切换 文档 / 代码 / 压缩包 / 全部", "Cycle Work: Document / Code / Compressed / All").into()),
+                    (sc.toggle_app_filter.clone(), bi(i18n, "切换 APP 应用快速启动筛选（拼音 / 模糊 / 中英互搜）", "Toggle APP Application Quick-Launcher Filter").into()),
                     (sc.toggle_match_path.clone(), bi(i18n, "切换匹配完整路径", "Toggle Match Full Path").into()),
                     (sc.toggle_whole_word.clone(), bi(i18n, "循环切换 普通 / 全词 / 整名匹配", "Cycle Whole Match: Off / Word / Full Name").into()),
                     (sc.toggle_match_case.clone(), bi(i18n, "切换区分大小写", "Toggle Match Case").into()),
@@ -2018,6 +2118,7 @@ pub fn show_shortcuts_window(parent: HWND, cfg: &AppConfig, dark: bool, i18n: &I
                     (format!("{} / Ctrl+Shift+I", sc.index_info), bi(i18n, "查看索引统计与实时监控健康度", "Index Statistics & Health").into()),
                     (format!("{} / {} / {}", sc.open_index, sc.focus_search, sc.refresh), bi(i18n, "打开索引 / 聚焦搜框 / 刷新列表", "Open Index / Focus Search / Refresh").into()),
                     (hk_global, bi(i18n, "全局呼出 / 隐藏主窗口热键", "Global Show/Hide Window Hotkey").into()),
+                    (hk_app_global, bi(i18n, "全局呼出 / 隐藏主窗口（自动切换 APP 应用启动器）", "Global Toggle Window in APP Application Filter").into()),
                 ],
             },
         ],
@@ -2035,7 +2136,7 @@ pub fn show_shortcuts_window(parent: HWND, cfg: &AppConfig, dark: bool, i18n: &I
 }
 
 pub fn show_about_window(parent: HWND, dark: bool, i18n: &I18n) {
-    let ver = env!("CARGO_PKG_VERSION");
+    let ver = env!("LIGHTHING_APP_VERSION");
     let sha = option_env!("LIGHTHING_GIT_SHA").unwrap_or("dev");
     let spec = CardPageSpec {
         title: i18n.t("dlg.about.title").to_string(),
@@ -4590,9 +4691,10 @@ unsafe extern "system" fn rename_wnd_proc(
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            DM_GETDEFID => def_id_result(ID_REN_OK),
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
-                if id == ID_REN_OK {
+                if id == ID_REN_OK || id == IDOK_CMD {
                     let apply_info = rc
                         .try_borrow()
                         .ok()
@@ -4609,7 +4711,7 @@ unsafe extern "system" fn rename_wnd_proc(
                         }
                     }
                     DestroyWindow(hwnd);
-                } else if id == ID_REN_CANCEL {
+                } else if id == ID_REN_CANCEL || id == IDCANCEL_CMD {
                     DestroyWindow(hwnd);
                 }
                 0
@@ -4895,9 +4997,10 @@ unsafe extern "system" fn run_count_wnd_proc(
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            DM_GETDEFID => def_id_result(ID_RC_OK),
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
-                if id == ID_RC_OK {
+                if id == ID_RC_OK || id == IDOK_CMD {
                     let apply_info = rc.try_borrow().ok().map(|st| {
                         (st.hwnd_edit, st.owner, st.full_path.clone(), st.init_count)
                     });
@@ -4912,7 +5015,7 @@ unsafe extern "system" fn run_count_wnd_proc(
                     DestroyWindow(hwnd);
                     return 0;
                 }
-                if id == ID_RC_CANCEL {
+                if id == ID_RC_CANCEL || id == IDCANCEL_CMD {
                     DestroyWindow(hwnd);
                     return 0;
                 }
@@ -5086,6 +5189,7 @@ pub fn format_index_info_body(
         SyncPhase::BurstCooldown => "Burst Cooldown",
         SyncPhase::Throttled => "Throttled",
         SyncPhase::DiskBusyDefer => "Deferred",
+        SyncPhase::CatchingUp => "Catching Up",
         SyncPhase::Compacting => "Compacting",
         SyncPhase::Rebuilding => "Rebuilding",
         SyncPhase::Paused => "Paused",
@@ -5103,7 +5207,7 @@ pub fn format_index_info_body(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("-"));
 
-    i18n.tf(
+    let mut body = i18n.tf(
         "dlg.index_info.body",
         &[
             ("path", &index_path.display().to_string()),
@@ -5145,7 +5249,13 @@ pub fn format_index_info_body(
             ("excl_on", if cfg.exclude.enable_exclude { "ON" } else { "OFF" }),
             ("excl_files", &cfg.exclude.exclude_files),
         ],
-    )
+    );
+    let is_zh = i18n.lang_code().starts_with("zh");
+    let (catchup_str, cursor_str, _) = format_catchup_and_cursor(sync_snap, index_path, is_zh);
+    body.push_str(&format!(
+        "\r\n[Startup Catch-Up]\r\nCatch-Up: {catchup_str}\r\nUSN Cursor: {cursor_str}\r\n"
+    ));
+    body
 }
 
 #[cfg(test)]
@@ -5195,5 +5305,12 @@ mod tests {
         // Forward Ctrl+Delete
         assert_eq!(apply_ctrl_delete_at("yesterday *.MP4", 0), "*.MP4");
         assert_eq!(apply_ctrl_delete_at("   abc", 0), "abc");
+    }
+
+    #[test]
+    fn dm_getdefid_encodes_dc_hasdefid_and_control_id() {
+        let res = def_id_result(ID_REN_OK) as usize;
+        assert_eq!((res >> 16) & 0xFFFF, DC_HASDEFID);
+        assert_eq!(res & 0xFFFF, ID_REN_OK);
     }
 }

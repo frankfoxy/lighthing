@@ -115,7 +115,7 @@ impl I18n {
     }
 
     pub fn filter_name(&self, idx: usize) -> &str {
-        const KEYS: [&str; 10] = [
+        const KEYS: [&str; 11] = [
             "filter.everything",
             "filter.folder",
             "filter.files",
@@ -126,6 +126,7 @@ impl I18n {
             "filter.image",
             "filter.video",
             "filter.code_eda",
+            "filter.application",
         ];
         KEYS.get(idx).map(|k| self.t(k)).unwrap_or("All")
     }
@@ -205,12 +206,14 @@ mod tests {
         assert_eq!(en.filter_name(0), "All");
         assert_eq!(en.filter_name(1), "Folder");
         assert_eq!(en.filter_name(2), "File");
+        assert_eq!(en.filter_name(10), "APP (Application)");
         assert_eq!(en.filter_name(99), "All");
 
         let zh = I18n::load_with_dir("zh-CN", &dir);
         assert_eq!(zh.filter_name(0), "全部 (All)");
         assert_eq!(zh.filter_name(1), "文件夹 (Folder)");
         assert_eq!(zh.filter_name(2), "文件 (File)");
+        assert_eq!(zh.filter_name(10), "APP (应用)");
 
         // Path-traversal locale tag must not read outside locales directory
         let evil_dir = std::env::temp_dir().join("lighthing_i18n_traversal_test");

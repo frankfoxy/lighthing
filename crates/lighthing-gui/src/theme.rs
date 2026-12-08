@@ -36,7 +36,9 @@ pub struct ThemePalette {
     pub edit_bg: u32,
     pub edit_fg: u32,
     pub list_bg: u32,
+    pub list_alt_bg: u32,
     pub list_fg: u32,
+    pub cut_fg: u32,
     pub sel_bg: u32,
     pub sel_unfocused_bg: u32,
     pub sel_fg: u32,
@@ -63,7 +65,9 @@ impl ThemePalette {
                 edit_bg: rgb(17, 17, 17),
                 edit_fg: rgb(255, 255, 255),
                 list_bg: rgb(0, 0, 0),
+                list_alt_bg: rgb(28, 31, 38),
                 list_fg: rgb(212, 212, 212),
+                cut_fg: rgb(118, 122, 130),
                 sel_bg: rgb(38, 92, 168),
                 sel_unfocused_bg: rgb(34, 62, 102),
                 sel_fg: rgb(255, 255, 255),
@@ -83,7 +87,9 @@ impl ThemePalette {
                 edit_bg: rgb(255, 255, 255),
                 edit_fg: rgb(0, 0, 0),
                 list_bg: rgb(255, 255, 255),
+                list_alt_bg: rgb(236, 240, 246),
                 list_fg: rgb(34, 34, 34),
+                cut_fg: rgb(150, 154, 162),
                 sel_bg: rgb(204, 232, 255),
                 sel_unfocused_bg: rgb(225, 234, 244),
                 sel_fg: rgb(0, 0, 0),
@@ -104,6 +110,15 @@ impl ThemePalette {
         let mut pal = Self::for_mode(dark, cfg.highlight_style);
         if let Some(c) = cfg.color_list_bg {
             pal.list_bg = c;
+            let r = c & 0xFF;
+            let g = (c >> 8) & 0xFF;
+            let b = (c >> 16) & 0xFF;
+            let lum = r * 299 + g * 587 + b * 114;
+            let shift = |ch: u32, delta: i32| -> u8 {
+                (ch as i32 + delta).clamp(0, 255) as u8
+            };
+            let delta = if lum < 128_000 { 26 } else { -18 };
+            pal.list_alt_bg = rgb(shift(r, delta), shift(g, delta), shift(b, delta));
         }
         if let Some(c) = cfg.color_list_fg {
             pal.list_fg = c;
@@ -477,5 +492,49 @@ pub fn enable_dark_menus(dark: bool) {
             let flush: unsafe extern "system" fn() = std::mem::transmute(proc_136);
             flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    fn unpack_rgb(c: u32) -> (u8, u8, u8) {
+        ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8)
+    }
+
+    #[test]
+    fn alternate_row_colors_have_visible_contrast() {
+        let dark = ThemePalette::for_mode(true, HighlightStyle::BoldSubtle);
+        let (dr0, dg0, db0) = unpack_rgb(dark.list_bg);
+        let (dr1, dg1, db1) = unpack_rgb(dark.list_alt_bg);
+        assert!(dr1.abs_diff(dr0) >= 24 && dg1.abs_diff(dg0) >= 24 && db1.abs_diff(db0) >= 24);
+        assert_ne!(dark.list_alt_bg, dark.sel_bg);
+        assert_ne!(dark.list_alt_bg, dark.sel_unfocused_bg);
+
+        let light = ThemePalette::for_mode(false, HighlightStyle::BoldSubtle);
+        let (lr0, lg0, lb0) = unpack_rgb(light.list_bg);
+        let (lr1, lg1, lb1) = unpack_rgb(light.list_alt_bg);
+        assert!(lr0.abs_diff(lr1) >= 15 || lg0.abs_diff(lg1) >= 15 || lb0.abs_diff(lb1) >= 15);
+        assert_ne!(light.list_alt_bg, light.sel_bg);
+
+        let custom_dark = ThemePalette::for_config(
+            true,
+            &AppConfig {
+                color_list_bg: Some(rgb(20, 22, 26)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(unpack_rgb(custom_dark.list_alt_bg), (46, 48, 52));
+
+        let custom_light = ThemePalette::for_config(
+            false,
+            &AppConfig {
+                color_list_bg: Some(rgb(240, 242, 244)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(unpack_rgb(custom_light.list_alt_bg), (222, 224, 226));
     }
 }

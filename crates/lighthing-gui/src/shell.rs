@@ -1,22 +1,31 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, POINT, WPARAM};
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
-use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    WIN32_FILE_ATTRIBUTE_DATA,
+};
+use windows_sys::Win32::System::Com::{
+    CoFreeUnusedLibrariesEx, CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Controls::{LVM_SETIMAGELIST, LVSIL_SMALL};
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    SHFileOperationW, SHGetFileInfoW, ShellExecuteExW, ShellExecuteW, DROPFILES, SHELLEXECUTEINFOW,
-    SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+    ILFree, SHFileOperationW, SHGetFileInfoW, SHParseDisplayName, ShellExecuteExW, ShellExecuteW,
+    DROPFILES, SHELLEXECUTEINFOW, SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_PIDL, SHGFI_SMALLICON,
+    SHGFI_SYSICONINDEX, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, SW_SHOWNORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SendMessageW, SW_SHOWNORMAL};
 
 use crate::theme::wide;
 
@@ -24,19 +33,62 @@ const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const GMEM_MOVEABLE: u32 = 0x0002;
+const FO_MOVE: u32 = 1;
+const FO_COPY: u32 = 2;
 const FO_DELETE: u32 = 3;
 const FOF_ALLOWUNDO: u16 = 0x0040;
 const FOF_WANTNUKEWARNING: u16 = 0x4000;
 const SEE_MASK_INVOKEIDLIST: u32 = 0x0000_000C;
 
+pub enum AppIconProbe {
+    FilePath {
+        launch_path: String,
+        resolved_exe: Option<String>,
+    },
+    UwpAumid {
+        aumid: String,
+    },
+}
+
+struct AppIconWorkerState {
+    queue: Mutex<VecDeque<(String, AppIconProbe)>>,
+    cvar: Condvar,
+    ready: Mutex<Vec<(String, i32)>>,
+    notify_posted: AtomicBool,
+    shutdown: AtomicBool,
+}
+
+impl AppIconWorkerState {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::with_capacity(256)),
+            cvar: Condvar::new(),
+            ready: Mutex::new(Vec::with_capacity(64)),
+            notify_posted: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+}
+
 pub struct IconCache {
     folder_icon: i32,
     default_file_icon: i32,
+    default_exe_icon: i32,
     ext_icons: HashMap<String, i32>,
+    path_icons: HashMap<String, i32>,
+    pending_icons: HashSet<String>,
+    worker: Arc<AppIconWorkerState>,
+}
+
+impl Drop for IconCache {
+    fn drop(&mut self) {
+        self.worker.shutdown.store(true, Ordering::SeqCst);
+        self.worker.cvar.notify_all();
+    }
 }
 
 impl IconCache {
-    pub fn attach(hwnd_list: HWND) -> Self {
+    pub fn attach(hwnd_list: HWND, hwnd_notify: HWND, ready_msg: u32) -> Self {
         let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
         let dummy = wide("folder");
         let himl = unsafe {
@@ -49,16 +101,29 @@ impl IconCache {
             )
         };
         let folder_icon = sfi.iIcon;
-        if himl != 0 {
+        if himl != 0 && !hwnd_list.is_null() {
             unsafe {
                 SendMessageW(hwnd_list, LVM_SETIMAGELIST, LVSIL_SMALL as WPARAM, himl as LPARAM);
             }
         }
         let default_file_icon = query_file_icon(".bin");
+        let default_exe_icon = query_file_icon(".exe");
+        let worker = Arc::new(AppIconWorkerState::new());
+        let hwnd_raw = hwnd_notify as isize;
+        if hwnd_raw != 0 && ready_msg != 0 {
+            let st = Arc::clone(&worker);
+            let _ = std::thread::Builder::new()
+                .name("app-icon-loader".to_string())
+                .spawn(move || run_app_icon_worker(st, hwnd_raw, ready_msg, default_exe_icon));
+        }
         Self {
             folder_icon,
             default_file_icon,
+            default_exe_icon,
             ext_icons: HashMap::with_capacity(256),
+            path_icons: HashMap::with_capacity(512),
+            pending_icons: HashSet::with_capacity(512),
+            worker,
         }
     }
 
@@ -82,6 +147,235 @@ impl IconCache {
         }
         idx
     }
+
+    /// Pure-memory O(1) lookup used on the UI paint/dispinfo path.
+    /// Cache misses return `default_exe_icon` immediately and enqueue the key at the front
+    /// of the background STA worker queue so visible rows resolve first without blocking scroll.
+    pub fn app_icon_nonblocking(
+        &mut self,
+        canonical_key: &str,
+        make_probe: impl FnOnce() -> AppIconProbe,
+    ) -> i32 {
+        if let Some(&idx) = self.path_icons.get(canonical_key) {
+            return idx;
+        }
+        if self.pending_icons.len() < 4096 && self.pending_icons.insert(canonical_key.to_string()) {
+            let mut q = self.worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_front((canonical_key.to_string(), make_probe()));
+            self.worker.cvar.notify_one();
+        }
+        self.default_exe_icon
+    }
+
+    /// Low-priority background pre-warm queued at the tail so cached icons are ready before scroll.
+    pub fn prewarm_app_icon(&mut self, canonical_key: &str, probe: AppIconProbe) {
+        if self.path_icons.contains_key(canonical_key) || self.pending_icons.len() >= 4096 {
+            return;
+        }
+        if self.pending_icons.insert(canonical_key.to_string()) {
+            let mut q = self.worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back((canonical_key.to_string(), probe));
+            self.worker.cvar.notify_one();
+        }
+    }
+
+    pub fn drain_ready_icons(&mut self) -> usize {
+        self.worker.notify_posted.store(false, Ordering::SeqCst);
+        let batch = {
+            let mut r = self.worker.ready.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *r)
+        };
+        let n = batch.len();
+        for (key, idx) in batch {
+            self.pending_icons.remove(&key);
+            if self.path_icons.len() < 8192 {
+                self.path_icons.insert(key, idx);
+            }
+        }
+        n
+    }
+}
+
+fn is_wrapper_target_path(exe_path: &str) -> bool {
+    let stem = Path::new(exe_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        stem.as_str(),
+        "powershell"
+            | "pwsh"
+            | "cmd"
+            | "wscript"
+            | "cscript"
+            | "chrome_proxy"
+            | "msedge_proxy"
+            | "javaw"
+            | "java"
+            | "python"
+            | "pythonw"
+    )
+}
+
+fn query_shell_file_icon(path: &str) -> Option<i32> {
+    if path.is_empty() || !Path::new(path).exists() {
+        return None;
+    }
+    let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let wp = wide(path);
+    let ok = unsafe {
+        SHGetFileInfoW(
+            wp.as_ptr(),
+            0,
+            &mut sfi,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+        ) != 0
+    };
+    if ok && sfi.iIcon >= 0 {
+        Some(sfi.iIcon)
+    } else {
+        None
+    }
+}
+
+fn resolve_app_icon_sync(probe: &AppIconProbe, default_exe_icon: i32) -> i32 {
+    match probe {
+        AppIconProbe::FilePath {
+            launch_path,
+            resolved_exe,
+        } => {
+            let prefer_launch = launch_path.to_ascii_lowercase().ends_with(".lnk")
+                && resolved_exe
+                    .as_deref()
+                    .is_none_or(is_wrapper_target_path);
+            if prefer_launch {
+                if let Some(i) = query_shell_file_icon(launch_path) {
+                    return i;
+                }
+            }
+            if let Some(exe) = resolved_exe.as_deref() {
+                if let Some(i) = query_shell_file_icon(exe) {
+                    return i;
+                }
+            }
+            if let Some(i) = query_shell_file_icon(launch_path) {
+                return i;
+            }
+            default_exe_icon
+        }
+        AppIconProbe::UwpAumid { aumid } => {
+            let full = format!("shell:AppsFolder\\{aumid}");
+            let wp = wide(&full);
+            let mut pidl: *mut ITEMIDLIST = null_mut();
+            let mut idx = default_exe_icon;
+            if unsafe { SHParseDisplayName(wp.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) } >= 0
+                && !pidl.is_null()
+            {
+                let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+                let ok = unsafe {
+                    SHGetFileInfoW(
+                        pidl as *const u16,
+                        0,
+                        &mut sfi,
+                        std::mem::size_of::<SHFILEINFOW>() as u32,
+                        SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+                    ) != 0
+                };
+                unsafe {
+                    ILFree(pidl);
+                }
+                if ok && sfi.iIcon >= 0 {
+                    idx = sfi.iIcon;
+                }
+            }
+            idx
+        }
+    }
+}
+
+fn run_app_icon_worker(
+    state: Arc<AppIconWorkerState>,
+    hwnd_raw: isize,
+    ready_msg: u32,
+    default_exe_icon: i32,
+) {
+    let hr_com = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    let mut last_notify = Instant::now();
+    let mut needs_reclaim = false;
+
+    loop {
+        let mut timed_out_reclaim = false;
+        let (job, queue_empty_after_pop) = {
+            let mut q = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while q.is_empty() && !state.shutdown.load(Ordering::Relaxed) {
+                if needs_reclaim {
+                    let (nq, res) = state
+                        .cvar
+                        .wait_timeout(q, Duration::from_secs(5))
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = nq;
+                    if q.is_empty() && res.timed_out() && !state.shutdown.load(Ordering::Relaxed) {
+                        timed_out_reclaim = true;
+                        break;
+                    }
+                } else {
+                    q = state.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            if state.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            if timed_out_reclaim {
+                (None, true)
+            } else {
+                let item = q.pop_front();
+                (item, q.is_empty())
+            }
+        };
+
+        if timed_out_reclaim {
+            unsafe {
+                CoFreeUnusedLibrariesEx(0, 0);
+            }
+            lighthing_core::trim_process_heap();
+            needs_reclaim = false;
+            continue;
+        }
+
+        let Some((key, probe)) = job else {
+            continue;
+        };
+        let idx = resolve_app_icon_sync(&probe, default_exe_icon);
+        needs_reclaim = true;
+        let ready_len = {
+            let mut r = state.ready.lock().unwrap_or_else(|e| e.into_inner());
+            r.push((key, idx));
+            r.len()
+        };
+
+        if queue_empty_after_pop
+            || ready_len >= 12
+            || last_notify.elapsed() >= Duration::from_millis(40)
+        {
+            if !state.notify_posted.swap(true, Ordering::SeqCst) {
+                unsafe {
+                    let _ = PostMessageW(hwnd_raw as HWND, ready_msg, 0, 0);
+                }
+            }
+            last_notify = Instant::now();
+        }
+    }
+
+    unsafe {
+        CoFreeUnusedLibrariesEx(0, 0);
+    }
+    lighthing_core::trim_process_heap();
+    if hr_com >= 0 {
+        unsafe {
+            CoUninitialize();
+        }
+    }
 }
 
 fn query_file_icon(ext_with_dot: &str) -> i32 {
@@ -100,8 +394,29 @@ fn query_file_icon(ext_with_dot: &str) -> i32 {
     sfi.iIcon
 }
 
+pub fn is_shell_apps_uri(path: &str) -> bool {
+    path.trim()
+        .to_ascii_lowercase()
+        .starts_with("shell:appsfolder\\")
+}
+
 pub fn open_item(hwnd: HWND, full_path: &str) {
     let verb = wide("open");
+    if is_shell_apps_uri(full_path) {
+        let exe = wide("explorer.exe");
+        let params = wide(full_path.trim());
+        unsafe {
+            ShellExecuteW(
+                hwnd,
+                verb.as_ptr(),
+                exe.as_ptr(),
+                params.as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        return;
+    }
     let file = wide(full_path);
     unsafe {
         ShellExecuteW(
@@ -118,7 +433,11 @@ pub fn open_item(hwnd: HWND, full_path: &str) {
 pub fn open_in_explorer(hwnd: HWND, full_path: &str) {
     let verb = wide("open");
     let exe = wide("explorer.exe");
-    let params = wide(&format!("/select,\"{full_path}\""));
+    let params = if is_shell_apps_uri(full_path) {
+        wide("shell:AppsFolder")
+    } else {
+        wide(&format!("/select,\"{full_path}\""))
+    };
     unsafe {
         ShellExecuteW(
             hwnd,
@@ -281,6 +600,10 @@ fn sanitize_win_shell_path(raw: &str) -> Option<String> {
 }
 
 pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) {
+    copy_or_cut_files_to_clipboard(hwnd, paths, false);
+}
+
+pub fn copy_or_cut_files_to_clipboard(hwnd: HWND, paths: &[String], cut: bool) {
     let mut list_u16: Vec<u16> = Vec::new();
     let mut count = 0usize;
     for raw in paths {
@@ -303,6 +626,10 @@ pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) {
     };
     let Some(total_bytes) = df_size.checked_add(list_bytes) else {
         return;
+    };
+    let fmt_drop_effect = unsafe {
+        let w = wide("Preferred DropEffect");
+        RegisterClipboardFormatW(w.as_ptr())
     };
     unsafe {
         if OpenClipboard(hwnd) == 0 {
@@ -333,8 +660,163 @@ pub fn copy_files_to_clipboard(hwnd: HWND, paths: &[String]) {
                 }
             }
         }
+        if fmt_drop_effect != 0 {
+            let h_eff = GlobalAlloc(GMEM_MOVEABLE, 4);
+            if !h_eff.is_null() {
+                let ptr = GlobalLock(h_eff) as *mut u8;
+                if ptr.is_null() {
+                    let _ = GlobalFree(h_eff);
+                } else {
+                    let effect: u32 = if cut { 2 } else { 1 };
+                    copy_nonoverlapping(&effect as *const u32 as *const u8, ptr, 4);
+                    GlobalUnlock(h_eff);
+                    if SetClipboardData(fmt_drop_effect, h_eff).is_null() {
+                        let _ = GlobalFree(h_eff);
+                    }
+                }
+            }
+        }
         CloseClipboard();
     }
+}
+
+pub fn transfer_files_to_folder(
+    hwnd: HWND,
+    paths: &[String],
+    dest_dir: &Path,
+    is_move: bool,
+) -> Result<Vec<(String, String)>, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut clean_sources: Vec<String> = Vec::with_capacity(paths.len());
+    let mut from_u16: Vec<u16> = Vec::new();
+    for raw in paths {
+        let Some(p) = sanitize_win_shell_path(raw) else {
+            continue;
+        };
+        from_u16.extend(std::ffi::OsStr::new(&p).encode_wide());
+        from_u16.push(0);
+        clean_sources.push(p);
+    }
+    if clean_sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    from_u16.push(0);
+
+    let dest_clean = dest_dir.to_string_lossy().into_owned();
+    let mut to_u16: Vec<u16> = std::ffi::OsStr::new(&dest_clean).encode_wide().collect();
+    to_u16.push(0);
+    to_u16.push(0);
+
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.hwnd = hwnd;
+    op.wFunc = if is_move { FO_MOVE } else { FO_COPY };
+    op.pFrom = from_u16.as_ptr();
+    op.pTo = to_u16.as_ptr();
+    op.fFlags = FOF_ALLOWUNDO;
+    let res = unsafe { SHFileOperationW(&mut op) };
+    if res != 0 || op.fAnyOperationsAborted != 0 {
+        if op.fAnyOperationsAborted != 0 {
+            return Err(String::from("Operation cancelled."));
+        }
+        return Err(format!("Shell operation failed (code {res})."));
+    }
+
+    let mut moved_pairs = Vec::with_capacity(clean_sources.len());
+    for src in clean_sources {
+        if let Some(fname) = Path::new(&src).file_name() {
+            let dst = dest_dir.join(fname);
+            if dst.exists() {
+                moved_pairs.push((src, dst.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    Ok(moved_pairs)
+}
+
+pub fn query_file_created_and_attrs(path: &str) -> Option<(u32, u32)> {
+    let clean = sanitize_win_shell_path(path)?;
+    let query_p = if clean.len() >= 240 && !clean.starts_with(r"\\?\") {
+        format!(r"\\?\{clean}")
+    } else {
+        clean
+    };
+    let wpath = wide(&query_p);
+    let mut fad: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileAttributesExW(
+            wpath.as_ptr(),
+            GetFileExInfoStandard,
+            &mut fad as *mut _ as *mut _,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let ft = ((fad.ftCreationTime.dwHighDateTime as u64) << 32)
+        | (fad.ftCreationTime.dwLowDateTime as u64);
+    const FILETIME_UNIX_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    let ctime_sec = if ft > FILETIME_UNIX_DIFF_100NS {
+        ((ft - FILETIME_UNIX_DIFF_100NS) / 10_000_000).min(u32::MAX as u64) as u32
+    } else {
+        0
+    };
+    Some((ctime_sec, fad.dwFileAttributes))
+}
+
+pub fn format_win_attributes(attrs: u32) -> String {
+    let mut s = String::with_capacity(8);
+    if (attrs & 0x0001) != 0 {
+        s.push('R');
+    }
+    if (attrs & 0x0002) != 0 {
+        s.push('H');
+    }
+    if (attrs & 0x0004) != 0 {
+        s.push('S');
+    }
+    if (attrs & 0x0010) != 0 {
+        s.push('D');
+    }
+    if (attrs & 0x0020) != 0 {
+        s.push('A');
+    }
+    if (attrs & 0x0400) != 0 {
+        s.push('L');
+    }
+    if (attrs & 0x0800) != 0 {
+        s.push('C');
+    }
+    s
+}
+
+pub fn query_shell_type_name(ext_with_dot: &str, is_dir: bool) -> String {
+    let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let (sample, attr) = if is_dir {
+        ("folder".to_string(), FILE_ATTRIBUTE_DIRECTORY)
+    } else if ext_with_dot.is_empty() {
+        ("file".to_string(), FILE_ATTRIBUTE_NORMAL)
+    } else {
+        (format!("file{ext_with_dot}"), FILE_ATTRIBUTE_NORMAL)
+    };
+    let ws = wide(&sample);
+    let ok = unsafe {
+        SHGetFileInfoW(
+            ws.as_ptr(),
+            attr,
+            &mut sfi,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
+        ) != 0
+    };
+    if !ok {
+        return String::new();
+    }
+    let len = sfi
+        .szTypeName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(sfi.szTypeName.len());
+    String::from_utf16_lossy(&sfi.szTypeName[..len])
 }
 
 pub fn delete_files(hwnd: HWND, paths: &[String], permanent: bool) {
@@ -1299,5 +1781,20 @@ mod tests {
         assert_eq!(windows_path_to_wsl_linux(r"D:\work\dir\"), None);
         assert_eq!(windows_path_to_wsl_linux(r"D:\work\dir/"), None);
         assert_eq!(windows_path_to_wsl_linux(r"D:\work\..\evil"), None);
+    }
+
+    #[test]
+    fn resolve_app_icon_sync_handles_system_exe_cleanly() {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| String::from(r"C:\Windows"));
+        let cmd_exe = format!(r"{sys_root}\System32\cmd.exe");
+        let fallback = query_file_icon(".exe");
+        let idx = resolve_app_icon_sync(
+            &AppIconProbe::FilePath {
+                launch_path: cmd_exe.clone(),
+                resolved_exe: Some(cmd_exe),
+            },
+            fallback,
+        );
+        assert!(idx >= 0, "expected valid system image list icon index, got {idx}");
     }
 }

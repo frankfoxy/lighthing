@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use lighthing_core::format::to_wide_null;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_NOTIFY_ENUM_DIR,
-    ERROR_OPERATION_ABORTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_OPERATION_ABORTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
@@ -187,6 +187,7 @@ fn watch_loop(
         | FILE_NOTIFY_CHANGE_DIR_NAME
         | FILE_NOTIFY_CHANGE_SIZE
         | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    let mut needs_trim = false;
 
     'watch: while !stop_flag.load(Ordering::Relaxed) {
         unsafe {
@@ -244,7 +245,16 @@ fn watch_loop(
         }
 
         let handles = [stop_ev, io_ev];
-        let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        let wait_res = loop {
+            let timeout = if needs_trim { 10_000 } else { INFINITE };
+            let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout) };
+            if r == WAIT_TIMEOUT && needs_trim {
+                lighthing_core::trim_process_heap();
+                needs_trim = false;
+                continue;
+            }
+            break r;
+        };
         if wait_res == WAIT_OBJECT_0
             || stop_flag.load(Ordering::Relaxed)
             || wait_res != WAIT_OBJECT_0 + 1
@@ -333,8 +343,10 @@ fn watch_loop(
                 _ => break,
             }
         }
+        needs_trim = true;
     }
 
+    lighthing_core::trim_process_heap();
     unsafe {
         CloseHandle(io_ev);
         CloseHandle(dir_h);

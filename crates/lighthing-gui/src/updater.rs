@@ -407,7 +407,13 @@ fn select_windows_asset(assets: &[serde_json::Value]) -> Option<UpdateAsset> {
             continue;
         }
         let low = name.to_ascii_lowercase();
-        if low.contains("arm64") || low.contains("x86") || low.contains("32bit") || low.contains("cli")
+        if low.contains("arm64")
+            || low.contains("x86")
+            || low.contains("32bit")
+            || low.contains("cli")
+            || low.contains("setup")
+            || low.contains("installer")
+            || low.contains("uninstall")
         {
             continue;
         }
@@ -556,7 +562,7 @@ unsafe fn open_winhttp_request(
         return Err(String::from("Refusing non-HTTPS update URL"));
     }
 
-    let agent = wide(&format!("Lighthing/{}", env!("CARGO_PKG_VERSION")));
+    let agent = wide(&format!("Lighthing/{}", env!("LIGHTHING_APP_VERSION")));
     let mut h_sess_raw = WinHttpOpen(
         agent.as_ptr(),
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -1224,7 +1230,7 @@ unsafe extern "system" fn update_dlg_proc(
                 let heading = st
                     .i18n
                     .tf("upd.dlg.heading", &[("version", &st.info.tag_name)]);
-                let cur_v = format!("v{}", env!("CARGO_PKG_VERSION"));
+                let cur_v = format!("v{}", env!("LIGHTHING_APP_VERSION"));
                 let meta = if let Some(ref a) = st.info.asset {
                     let sz = format_bytes_human(a.size);
                     st.i18n.tf(
@@ -1820,6 +1826,46 @@ mod tests {
         let asset = rel.asset.unwrap();
         assert_eq!(asset.name, "lighthing-gui.exe");
         assert!(!asset.is_zip);
+    }
+
+    #[test]
+    fn select_windows_asset_skips_setup_installer_exe() {
+        let with_gui = serde_json::json!([
+            {
+                "name": "lighthing-v0.5.4-windows-x64-setup.exe",
+                "browser_download_url": "https://example.com/lighthing-v0.5.4-windows-x64-setup.exe",
+                "size": 5200000
+            },
+            {
+                "name": "lighthing-v0.5.4-windows-x64.zip",
+                "browser_download_url": "https://example.com/lighthing-v0.5.4-windows-x64.zip",
+                "size": 4500000
+            },
+            {
+                "name": "lighthing-gui.exe",
+                "browser_download_url": "https://example.com/lighthing-gui.exe",
+                "size": 3200000
+            }
+        ]);
+        let picked = select_windows_asset(with_gui.as_array().unwrap()).unwrap();
+        assert_eq!(picked.name, "lighthing-gui.exe");
+        assert!(!picked.is_zip);
+
+        let zip_and_setup_only = serde_json::json!([
+            {
+                "name": "lighthing-v0.5.4-windows-x64-setup.exe",
+                "browser_download_url": "https://example.com/lighthing-v0.5.4-windows-x64-setup.exe",
+                "size": 5200000
+            },
+            {
+                "name": "lighthing-v0.5.4-windows-x64.zip",
+                "browser_download_url": "https://example.com/lighthing-v0.5.4-windows-x64.zip",
+                "size": 4500000
+            }
+        ]);
+        let picked_zip = select_windows_asset(zip_and_setup_only.as_array().unwrap()).unwrap();
+        assert_eq!(picked_zip.name, "lighthing-v0.5.4-windows-x64.zip");
+        assert!(picked_zip.is_zip);
     }
 
     #[test]

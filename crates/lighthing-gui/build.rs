@@ -113,10 +113,154 @@ fn read_git_short_sha(manifest_dir: &Path) -> (String, Option<PathBuf>) {
     (String::from("dev"), None)
 }
 
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= b as u64;
+        *hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+fn collect_dir_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    if !dir.is_dir() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_dir_files(&p, ext, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn compute_dev_app_version(manifest_dir: &Path, short_sha: &str) -> String {
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| String::from("0.0.0"));
+    let Some((prefix, num_str)) = pkg_ver.rsplit_once("-dev") else {
+        return pkg_ver;
+    };
+    let Ok(base_num) = num_str.parse::<u64>() else {
+        return pkg_ver;
+    };
+
+    println!("cargo:rerun-if-env-changed=LIGHTHING_BUMP_DEV");
+    let ws_root = manifest_dir.join("..").join("..");
+    let mut tracked: Vec<(String, PathBuf)> = Vec::new();
+    let mut raw_paths: Vec<PathBuf> = Vec::new();
+    let root_toml = ws_root.join("Cargo.toml");
+    if root_toml.is_file() {
+        raw_paths.push(root_toml);
+    }
+    let self_build = manifest_dir.join("build.rs");
+    if self_build.is_file() {
+        raw_paths.push(self_build);
+    }
+    let crates_dir = ws_root.join("crates");
+    if let Ok(rd) = fs::read_dir(&crates_dir) {
+        println!("cargo:rerun-if-changed={}", crates_dir.display());
+        for ent in rd.flatten() {
+            let cdir = ent.path();
+            if !cdir.is_dir() {
+                continue;
+            }
+            let ctoml = cdir.join("Cargo.toml");
+            if ctoml.is_file() {
+                raw_paths.push(ctoml);
+            }
+            collect_dir_files(&cdir.join("src"), "rs", &mut raw_paths);
+        }
+    }
+    collect_dir_files(&manifest_dir.join("locales"), "json", &mut raw_paths);
+
+    for abs in raw_paths {
+        let rel = abs
+            .strip_prefix(&ws_root)
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .replace('\\', "/");
+        tracked.push((rel, abs));
+    }
+    tracked.sort_by(|a, b| a.0.cmp(&b.0));
+    tracked.dedup_by(|a, b| a.0 == b.0);
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut hash, short_sha.as_bytes());
+    fnv1a_update(&mut hash, &[0]);
+    for (rel, abs) in &tracked {
+        println!("cargo:rerun-if-changed={}", abs.display());
+        fnv1a_update(&mut hash, rel.as_bytes());
+        fnv1a_update(&mut hash, &[0]);
+        if let Ok(bytes) = fs::read(abs) {
+            fnv1a_update(&mut hash, &bytes);
+        }
+        fnv1a_update(&mut hash, &[0xFF]);
+    }
+    let fp = format!("{hash:016x}");
+
+    let state_path = ws_root.join(".lighthing-dev-build");
+    let mut stored_base = String::new();
+    let mut stored_seq = 0u64;
+    let mut stored_fp = String::new();
+    let mut has_state = false;
+    if let Ok(text) = fs::read_to_string(&state_path) {
+        has_state = true;
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("base=") {
+                stored_base = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("seq=") {
+                stored_seq = v.trim().parse::<u64>().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("fingerprint=") {
+                stored_fp = v.trim().to_string();
+            }
+        }
+    }
+
+    let force_bump = env::var("LIGHTHING_BUMP_DEV").as_deref() == Ok("1");
+    let mut need_write = !has_state;
+    let seq = if !has_state || stored_base != prefix {
+        need_write = true;
+        base_num
+    } else {
+        let mut s = stored_seq.max(base_num);
+        if stored_fp != fp || force_bump {
+            s = s.saturating_add(1);
+            need_write = true;
+        } else if s != stored_seq {
+            need_write = true;
+        }
+        s
+    };
+
+    if need_write {
+        let body = format!("base={prefix}\nseq={seq}\nfingerprint={fp}\n");
+        let tmp_path = ws_root.join(".lighthing-dev-build.tmp");
+        if fs::write(&tmp_path, &body).is_ok() {
+            if fs::rename(&tmp_path, &state_path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::write(&state_path, &body);
+            }
+        } else {
+            let _ = fs::write(&state_path, &body);
+        }
+    }
+
+    format!("{prefix}-dev{seq}")
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let (short_sha, _) = read_git_short_sha(&manifest_dir);
+    let app_ver = compute_dev_app_version(&manifest_dir, &short_sha);
     println!("cargo:rustc-env=LIGHTHING_GIT_SHA={short_sha}");
+    println!("cargo:rustc-env=LIGHTHING_APP_VERSION={app_ver}");
     let manifest = manifest_dir.join("app.manifest");
     let assets = manifest_dir.join("assets");
     let ico_main = assets.join("lighthing.ico");

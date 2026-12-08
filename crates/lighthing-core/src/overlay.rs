@@ -96,6 +96,68 @@ fn hash_path_ci(s: &str) -> u64 {
     h
 }
 
+pub const PATH_HASH128_INIT: (u64, u64) = (
+    0xcbf2_9ce4_8422_2325,
+    0x8422_2325_cbf2_9ce4 ^ 0x9e37_79b9_7f4a_7c15,
+);
+
+#[inline(always)]
+fn mix_byte_hash128(mut h1: u64, mut h2: u64, b: u8) -> (u64, u64) {
+    h1 ^= b as u64;
+    h1 = h1.wrapping_mul(0x0100_0000_01b3);
+    h2 = (h2 ^ (b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .rotate_left(13)
+        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (h1, h2)
+}
+
+#[inline]
+fn feed_lower_utf8_hash128(mut state: (u64, u64), s: &str) -> (u64, u64) {
+    if s.is_ascii() {
+        for &b in s.as_bytes() {
+            state = mix_byte_hash128(state.0, state.1, b.to_ascii_lowercase());
+        }
+        return state;
+    }
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        for lc in ch.to_lowercase() {
+            for &b in lc.encode_utf8(&mut buf).as_bytes() {
+                state = mix_byte_hash128(state.0, state.1, b);
+            }
+        }
+    }
+    state
+}
+
+#[inline]
+pub fn path_hash128_step(parent_hash: (u64, u64), segment: &str) -> (u64, u64) {
+    let mut state = if parent_hash != PATH_HASH128_INIT {
+        mix_byte_hash128(parent_hash.0, parent_hash.1, b'\\')
+    } else {
+        parent_hash
+    };
+    state = feed_lower_utf8_hash128(state, segment);
+    state
+}
+
+#[inline]
+pub fn path_hash128_full(clean_path: &str) -> (u64, u64) {
+    let trimmed = clean_path.trim_matches(['\r', '\n', '\0']);
+    let no_verb = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let trimmed_slash = if no_verb.len() > 2 && (no_verb.ends_with('\\') || no_verb.ends_with('/')) {
+        no_verb.trim_end_matches(['\\', '/'])
+    } else {
+        no_verb
+    };
+    if trimmed_slash.contains('/') {
+        let slashed = trimmed_slash.replace('/', "\\");
+        feed_lower_utf8_hash128(PATH_HASH128_INIT, &slashed)
+    } else {
+        feed_lower_utf8_hash128(PATH_HASH128_INIT, trimmed_slash)
+    }
+}
+
 #[inline]
 fn eq_path_ci(a: &str, b: &str) -> bool {
     if a.is_ascii() && b.is_ascii() {

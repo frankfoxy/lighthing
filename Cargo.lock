@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "lighthing-cli"
-version = "0.5.2"
+version = "0.5.4"
 dependencies = [
  "lighthing-core",
  "lighthing-ipc",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "lighthing-core"
-version = "0.5.2"
+version = "0.5.4"
 dependencies = [
  "hashbrown",
  "memchr",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "lighthing-gui"
-version = "0.5.2"
+version = "0.5.4"
 dependencies = [
  "hashbrown",
  "libmimalloc-sys",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "lighthing-ipc"
-version = "0.5.2"
+version = "0.5.4"
 dependencies = [
  "lighthing-core",
  "serde",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "lighthing-ntfs"
-version = "0.5.2"
+version = "0.5.4"
 dependencies = [
  "hashbrown",
  "lighthing-core",

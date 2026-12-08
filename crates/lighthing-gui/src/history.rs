@@ -251,6 +251,12 @@ impl RunHistory {
             .map_or(0, |r| r.run_count)
     }
 
+    pub fn stats_of(&self, full_path: &str) -> (u32, u64) {
+        self.entries
+            .get(&norm_key(full_path))
+            .map_or((0, 0), |r| (r.run_count, r.last_run_unix))
+    }
+
     pub fn sorted_entries(&self, filter: &str) -> Vec<RunRecord> {
         let fl = filter.trim().to_ascii_lowercase();
         let mut out: Vec<RunRecord> = self

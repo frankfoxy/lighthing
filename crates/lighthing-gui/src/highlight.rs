@@ -289,32 +289,38 @@ impl HighlightMatcher {
         }
 
         // Convert valid UTF-8 byte offsets to UTF-16 code unit indices in one pass
-        let mut out = Vec::with_capacity(merged.len());
-        let mut m_idx = 0usize;
-        let mut cur_u16 = 0usize;
-        let mut start_u16 = 0usize;
-        for (b_idx, ch) in text.char_indices() {
-            while m_idx < merged.len() {
-                if merged[m_idx].0 == b_idx {
-                    start_u16 = cur_u16;
-                }
-                if merged[m_idx].1 <= b_idx {
-                    out.push((start_u16, cur_u16));
-                    m_idx += 1;
-                    continue;
-                }
-                break;
-            }
-            cur_u16 += ch.len_utf16();
-        }
-        while m_idx < merged.len() {
-            if merged[m_idx].1 == text.len() {
-                out.push((start_u16, cur_u16));
-            }
-            m_idx += 1;
-        }
-        out
+        utf8_spans_to_utf16(text, &merged)
     }
+}
+
+/// Converts sorted non-overlapping UTF-8 byte spans `(start, end)` inside `text`
+/// into UTF-16 code-unit spans `(start_u16, end_u16)`.
+pub fn utf8_spans_to_utf16(text: &str, merged: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(merged.len());
+    let mut m_idx = 0usize;
+    let mut cur_u16 = 0usize;
+    let mut start_u16 = 0usize;
+    for (b_idx, ch) in text.char_indices() {
+        while m_idx < merged.len() {
+            if merged[m_idx].0 == b_idx {
+                start_u16 = cur_u16;
+            }
+            if merged[m_idx].1 <= b_idx {
+                out.push((start_u16, cur_u16));
+                m_idx += 1;
+                continue;
+            }
+            break;
+        }
+        cur_u16 += ch.len_utf16();
+    }
+    while m_idx < merged.len() {
+        if merged[m_idx].1 == text.len() {
+            out.push((start_u16, cur_u16));
+        }
+        m_idx += 1;
+    }
+    out
 }
 
 fn push_unique(list: &mut Vec<String>, s: &str, match_case: bool) {

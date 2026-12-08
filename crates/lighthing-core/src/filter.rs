@@ -326,6 +326,27 @@ impl CompiledExclude {
         }
         true
     }
+
+    /// Checks only hidden/system flag + file name globs (for hot loops that already validated parent dir).
+    #[inline]
+    pub fn allows_file_name_only(&self, name: &str, hidden_or_sys: bool) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if self.exclude_hidden_and_system && hidden_or_sys {
+            return false;
+        }
+        let nb = name.as_bytes();
+        if self.file_globs.iter().any(|g| glob_match_ci(g, nb)) {
+            return false;
+        }
+        if !self.include_only_globs.is_empty()
+            && !self.include_only_globs.iter().any(|g| glob_match_ci(g, nb))
+        {
+            return false;
+        }
+        true
+    }
 }
 
 #[cfg(test)]
