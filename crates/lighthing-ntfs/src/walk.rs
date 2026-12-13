@@ -51,65 +51,109 @@ impl WalkdirSource {
         progress: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
     ) -> io::Result<Vec<RawInputEntry>> {
-        let mut seed_dirs: Vec<PathBuf> = Vec::new();
-        let mut all_entries: Vec<RawInputEntry> = Vec::with_capacity(16_384);
-
-        for root in roots {
-            let clean_root = clean_path(root);
-            let Ok(meta) = fs::metadata(&clean_root) else {
-                continue;
-            };
-            let full_str = clean_root.to_string_lossy().into_owned();
-            let name = full_str.rsplit('\\').next().unwrap_or(&full_str);
-            if !filter.allows_entry(&full_str, name, meta.is_dir(), false) {
-                continue;
-            }
-            all_entries.push(RawInputEntry {
-                full_path: full_str,
-                is_dir: meta.is_dir(),
-                size: if meta.is_dir() { None } else { Some(meta.len()) },
-                mtime_sec: meta_mtime_sec(&meta),
-            });
-            if meta.is_dir() {
-                // Collect top-level subdirectories first so rayon fans out cleanly per subtree.
-                let mut local = Vec::with_capacity(256);
-                let mut top_subs = Vec::new();
-                scan_single_dir(
-                    &clean_root,
-                    filter,
-                    progress,
-                    cancel,
-                    &mut local,
-                    &mut top_subs,
-                );
-                all_entries.append(&mut local);
-                seed_dirs.append(&mut top_subs);
-            }
-        }
-
-        let per_subtree: Vec<Vec<RawInputEntry>> = seed_dirs
+        let per_root: Vec<Vec<RawInputEntry>> = roots
             .par_iter()
-            .map(|sub| {
-                let mut out = Vec::with_capacity(1024);
-                let mut stack = vec![sub.clone()];
-                let mut subdirs = Vec::with_capacity(32);
-                while let Some(dir) = stack.pop() {
-                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        break;
-                    }
-                    subdirs.clear();
-                    scan_single_dir(&dir, filter, progress, cancel, &mut out, &mut subdirs);
-                    stack.append(&mut subdirs);
+            .map(|root| {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Vec::new();
+                }
+                let clean_root = clean_path(root);
+                let Ok(meta) = fs::metadata(&clean_root) else {
+                    return Vec::new();
+                };
+                let full_str = clean_root.to_string_lossy().into_owned();
+                let name = full_str.rsplit('\\').next().unwrap_or(&full_str);
+                if !filter.allows_entry(&full_str, name, meta.is_dir(), false) {
+                    return Vec::new();
+                }
+                let mut out = Vec::with_capacity(4096);
+                out.push(RawInputEntry {
+                    full_path: full_str,
+                    is_dir: meta.is_dir(),
+                    size: if meta.is_dir() { None } else { Some(meta.len()) },
+                    mtime_sec: meta_mtime_sec(&meta),
+                });
+                if let Some(p) = progress {
+                    p.fetch_add(1, Ordering::Relaxed);
+                }
+                if meta.is_dir() {
+                    let mut sub = walk_dir_parallel(&clean_root, 0, filter, progress, cancel);
+                    out.append(&mut sub);
                 }
                 out
             })
             .collect();
 
-        for mut chunk in per_subtree {
+        let total: usize = per_root.iter().map(Vec::len).sum();
+        let mut all_entries = Vec::with_capacity(total);
+        for mut chunk in per_root {
             all_entries.append(&mut chunk);
         }
         Ok(all_entries)
     }
+}
+
+fn walk_subtree_stack(
+    root: &Path,
+    filter: &CompiledExclude,
+    progress: Option<&AtomicU64>,
+    cancel: Option<&AtomicBool>,
+) -> Vec<RawInputEntry> {
+    let mut out = Vec::with_capacity(1024);
+    let mut stack = vec![root.to_path_buf()];
+    let mut subdirs = Vec::with_capacity(32);
+    while let Some(dir) = stack.pop() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        subdirs.clear();
+        scan_single_dir(&dir, filter, progress, cancel, &mut out, &mut subdirs);
+        stack.append(&mut subdirs);
+    }
+    out
+}
+
+fn walk_dir_parallel(
+    dir: &Path,
+    depth: usize,
+    filter: &CompiledExclude,
+    progress: Option<&AtomicU64>,
+    cancel: Option<&AtomicBool>,
+) -> Vec<RawInputEntry> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(256);
+    let mut subdirs = Vec::with_capacity(32);
+    scan_single_dir(dir, filter, progress, cancel, &mut out, &mut subdirs);
+    if subdirs.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return out;
+    }
+
+    if (depth < 4 && subdirs.len() > 1) || (depth < 3 && !subdirs.is_empty()) {
+        let children: Vec<Vec<RawInputEntry>> = subdirs
+            .par_iter()
+            .map(|sub| {
+                if depth + 1 >= 4 {
+                    walk_subtree_stack(sub, filter, progress, cancel)
+                } else {
+                    walk_dir_parallel(sub, depth + 1, filter, progress, cancel)
+                }
+            })
+            .collect();
+        for mut chunk in children {
+            out.append(&mut chunk);
+        }
+    } else {
+        for sub in subdirs {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
+            let mut chunk = walk_subtree_stack(&sub, filter, progress, cancel);
+            out.append(&mut chunk);
+        }
+    }
+    out
 }
 
 impl VolumeSource for WalkdirSource {
@@ -299,8 +343,10 @@ fn scan_single_dir(
     }
     let dir_str = dir.to_string_lossy();
     let base = dir_str.trim_end_matches('\\');
-    let pattern = format!("{base}\\*");
+    let pattern_raw = format!("{base}\\*");
+    let pattern = with_long_path_prefix(&pattern_raw);
     let wpat = to_wide_null(Path::new(&pattern));
+    let mut local_added = 0u64;
 
     unsafe {
         let mut fd: WIN32_FIND_DATAW = std::mem::zeroed();
@@ -358,9 +404,7 @@ fn scan_single_dir(
                             size,
                             mtime_sec,
                         });
-                        if let Some(p) = progress {
-                            p.fetch_add(1, Ordering::Relaxed);
-                        }
+                        local_added += 1;
                         if is_dir && filter.allows_dir_descent(&full_path, &name, hidden_sys) {
                             out_subdirs.push(PathBuf::from(full_path));
                         }
@@ -371,5 +415,60 @@ fn scan_single_dir(
                 break;
             }
         }
+    }
+    if local_added > 0 {
+        if let Some(p) = progress {
+            p.fetch_add(local_added, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lighthing_core::ExcludeConfig;
+
+    #[test]
+    fn walkdir_parallel_work_stealing_counts_and_filters() {
+        let root = std::env::temp_dir().join("lighthing_walk_parallel_test");
+        let _ = fs::remove_dir_all(&root);
+        let deep = root.join("a").join("b").join("c").join("d").join("e");
+        let sib1 = root.join("s1");
+        let sib2 = root.join("s2");
+        let git_obj = root.join(".git").join("objects");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(&sib1).unwrap();
+        fs::create_dir_all(&sib2).unwrap();
+        fs::create_dir_all(&git_obj).unwrap();
+
+        fs::write(deep.join("leaf.txt"), b"hello").unwrap();
+        fs::write(sib1.join("f1.rs"), b"fn a(){}").unwrap();
+        fs::write(sib2.join("f2.rs"), b"fn b(){}").unwrap();
+        fs::write(git_obj.join("pack.idx"), b"123").unwrap();
+        fs::write(root.join("skip.tmp"), b"x").unwrap();
+
+        let cfg = ExcludeConfig {
+            exclude_files: String::from("*.tmp"),
+            ..Default::default()
+        };
+        let filter = CompiledExclude::from_config(&cfg);
+        let progress = AtomicU64::new(0);
+
+        let entries = WalkdirSource::enumerate_roots_with_filter(
+            std::slice::from_ref(&root),
+            &filter,
+            Some(&progress),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(progress.load(Ordering::Relaxed) as usize, entries.len());
+        assert!(entries.iter().any(|e| e.full_path.ends_with(r"a\b\c\d\e\leaf.txt")));
+        assert!(entries.iter().any(|e| e.full_path.ends_with(r"s1\f1.rs")));
+        assert!(entries.iter().any(|e| e.full_path.ends_with(r"s2\f2.rs")));
+        assert!(!entries.iter().any(|e| e.full_path.ends_with("skip.tmp")));
+        assert!(!entries.iter().any(|e| e.full_path.contains(r"\.git\objects")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

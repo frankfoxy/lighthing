@@ -4,7 +4,7 @@
 
 **[English](README.md) | [简体中文](README_CN.md)**
 
-[![Release](https://img.shields.io/badge/release-v0.5.5-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.6-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20(Pure%20Win32)-0078d4?style=flat-square)](#为什么选择-lighthing对比-everything)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
@@ -12,7 +12,7 @@
 **使用 Rust + 原生 Win32 API 从零构建的超轻量、超低内存 Windows 实时文件搜索引擎与极速 APP 启动器。**  
 保留 Everything 般的毫秒级交互与语法，新增 **中英双语 APP 快速启动器（`Alt+Space` / `Alt+A`）**、**缩略图网格视图**、**批量重命名（`Shift+F2`）**、**内置 `.efu` 文件列表编辑器**、**Windows 安装包**、NTFS USN 离线追平、Zstd-3 块级 Trigram 剪枝、**免管理员实时同步**、**原生中文拼音首字母搜索**、内置代码/媒体预览、长按透明快捷键浮层（OSD）与 GitHub 自动更新——在 **1,496 万** 本地 NTFS 条目下，Hybrid 模式冷启动私有内存仅 **8.5–9.3 MiB**。
 
-<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.5 中文拼音首字母高亮检索" width="900" />
+<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.6 中文拼音首字母高亮检索" width="900" />
 
 </div>
 
@@ -22,7 +22,7 @@
 
 Lighthing 在兼容 Everything 查询语法、配置项与使用习惯的基础上，专门解决了大索引内存占用、应用快速启动、权限门槛、中文检索、文件工具链与高阶键盘效率痛点：
 
-| 对比维度 | **Lighthing v0.5.5** | **Everything 1.4 / 1.5** |
+| 对比维度 | **Lighthing v0.5.6** | **Everything 1.4 / 1.5** |
 |---|---|---|
 | **1,496 万条目的私有内存占用** | **`Hybrid` 默认 mmap 模式仅 8.5 – 9.3 MiB** / `In-RAM` 模式 **344.6 MiB**，多线程 `mimalloc` 空闲回收 | **1,116 – 1,248 MiB**（开启文件夹大小 + 快速排序时） |
 | **热查询延迟 (`kernel32` / `fpga` / `ext:pdf`)** | **1.41 ms / 2.13 ms / 2.61 ms** | 64.40 ms / 81.59 ms / 39.59 ms |
@@ -98,9 +98,9 @@ Lighthing 在兼容 Everything 查询语法、配置项与使用习惯的基础�
 | AllTheThings v0.21.1 | 4,339.3 | 100.65 | 107.59 | 92.49 | — |
 
 Release 产物体积（`opt-level = 3`，Thin LTO，去符号）：
-- `lighthing-v0.5.5-windows-x64-setup.exe`：**4.40 MiB**（Inno Setup 6 固实压缩安装包，打包 GUI + CLI + 协议与说明文档）
-- `lighthing-gui.exe`：**7.52 MiB**（纯 Win32 原生界面，内嵌拼音词表、`mimalloc`、`zstd`、预览器及 APP 启动器，无 Electron / WebView2 依赖）
-- `lighthing-cli.exe`：**3.54 MiB**
+- `lighthing-v0.5.6-windows-x64-setup.exe`：**4.45 MiB**（Inno Setup 6 固实压缩安装包，打包 GUI + CLI + 协议与说明文档）
+- `lighthing-gui.exe`：**7.73 MiB**（纯 Win32 原生界面，内嵌拼音词表、`mimalloc`、`zstd`、内置与沙盒隔离预览器及 APP 启动器，无 Electron / WebView2 依赖）
+- `lighthing-cli.exe`：**3.55 MiB**
 - 统一 `.lthg` v1 索引文件（1,496 万条目，Zstd-3 块压缩 6.35× + Trigram/扩展名索引）：**337.05 MiB**
 
 ---
@@ -118,11 +118,11 @@ Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈在后台自动检查 G
 
 ### 方式一：直接下载 Windows 安装包或免安装版
 前往 [GitHub Releases](https://github.com/frankfoxy/lighthing/releases) 下载：
-1. **Windows x64 安装包（推荐）**：**`lighthing-v0.5.5-windows-x64-setup.exe`**
-   - **装完即用零弹窗**：首次启动若尚无 `.lthg` 索引，程序不再弹出选择文件提示，直接进入主界面并立即启用 APP 快速启动器，同时在后台静默自动扫描建全盘索引（管理员模式直读 MFT，普通用户自动并行扫描，完成后无缝热切换）。
+1. **Windows x64 安装包（推荐）**：**`lighthing-v0.5.6-windows-x64-setup.exe`**
+   - **装完即用 & UAC 极速建索引**：首次启动若尚无 `.lthg` 索引，直接进入主界面并立即启用 APP 快速启动器；同时自动拉起一次性 UAC 提权后台 MFT 极速全盘扫描（数秒完成并建立 USN 游标，若取消提权则自动无缝降级为多核工作窃取目录扫描），并在状态栏与列表区实时显示扫描阶段、条目数与耗时。
    - 默认单用户免 UAC 安装到 `%LOCALAPPDATA%\Programs\Lighthing`，与内置免重启热更新完美配合；也支持在向导中切换到“所有用户”安装至 `Program Files`。
    - 支持一键勾选：开始菜单与桌面快捷方式、文件夹右键菜单（`用 Lighthing 搜索...` / `Search with Lighthing...`）、开机自动静默启动以及将安装目录写入 `PATH` 以便终端直接调用 `lighthing-cli`。
-2. **绿色便携版 / 单文件**：压缩包 **`lighthing-v0.5.5-windows-x64.zip`**（含 `lighthing-gui.exe` 与 `lighthing-cli.exe`）或单文件 **`lighthing-gui.exe`**。
+2. **绿色便携版 / 单文件**：压缩包 **`lighthing-v0.5.6-windows-x64.zip`**（含 `lighthing-gui.exe` 与 `lighthing-cli.exe`）或单文件 **`lighthing-gui.exe`**。
 
 ### 方式二：从源码编译运行
 
@@ -131,7 +131,7 @@ Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈在后台自动检查 G
 cargo build --workspace --release
 
 # 本地打包 Windows 安装包（产物输出至 .\dist\）
-.\packaging\windows\build-installer.ps1 -Version 0.5.5 -Tag v0.5.5
+.\packaging\windows\build-installer.ps1 -Version 0.5.6 -Tag v0.5.6
 
 # 无需管理员权限即可极速构建目录索引：
 .\target\release\lighthing-cli.exe index --dir D:\Projects --out "$env:LOCALAPPDATA\Lighthing\index.lthg"
@@ -169,10 +169,11 @@ cargo build --workspace --release
 
 ---
 
-## `v0.5.5` 核心更新
+## `v0.5.6` 核心更新
 
-- **首次安装零弹窗静默自动建索引**：新装环境首次打开不再弹出“找不到索引”选文件框，直接进入主窗口（立即可用 APP 启动器），并在后台静默触发全盘索引扫描（管理员直读 MFT / 普通用户并行扫描），中断后下次启动自动续扫。
-- **修复计划任务满 72 小时/切电池强杀 & 自动自愈**：管理员开机自启任务 `\LighthingStartup` 改用显式 Task Scheduler v1.2 XML 注册（关闭 `72:00:00` 运行上限与电池停止限制），并在管理员启动时自动后台检测并静默修复旧版任务配置。
+- **独立沙盒进程隔离 OS Previewer（`--preview-host`）**：将所有 Windows Shell `IPreviewHandler` COM 调用隔离到受 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）托管的子进程与异步监控线程中，配超时强杀 Watchdog（加载 `3.5s` / 缩放卸载 `1.0s`）、非阻塞异步窗口定位、自动降级内置预览器以及 CLSID 多次超时临时熔断保护——彻底杜绝第三方系统预览器卡死或崩溃拖死整个主界面。
+- **首次启动 UAC 提权极速 MFT 建索引 & 实时进度**：非管理员首次无索引启动时自动通过一次性 UAC 提权调用 `--build-ntfs-index` 直读全盘 MFT 并保存 USN 游标（拒绝 UAC 则自动无缝回退至多核工作窃取 `WalkdirSource`），并在状态栏与空白列表居中横幅实时展示阶段、已扫条目数与用时。
+- **完整包含 `v0.5.5` / `v0.5.4` 核心特性**：72 小时/切电池任务计划修复自愈、APP 双语快速启动器（`Alt+Space` / `Alt+A`）、Windows 安装包、缩略图网格视图、批量重命名（`Shift+F2`）、EFU 编辑器与 Hybrid 极低内存架构。
 - **涵盖 `v0.5.4` 全部重要新特性**：极速中英双语 **APP 快速启动器（`Alt+Space` / `Alt+A`）**、官方 **Windows x64 安装包**、**缩略图网格视图**与 10 列可定制明细、**批量重命名（`Shift+F2`）**、**内置 `.efu` 编辑器**、**NTFS USN 离线追平**以及约 **42% 活跃 GUI 内存优化**。
 
 完整发布说明见 [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)，存储格式与架构详述见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

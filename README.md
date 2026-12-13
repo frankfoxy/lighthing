@@ -4,7 +4,7 @@
 
 **[English](README.md) | [简体中文](README_CN.md)**
 
-[![Release](https://img.shields.io/badge/release-v0.5.5-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.6-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20(Pure%20Win32)-0078d4?style=flat-square)](#why-lighthing--vs-everything)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
@@ -12,7 +12,7 @@
 **Ultra-lightweight, open-source Windows file search engine & instant APP launcher built in Pure Rust + Native Win32.**  
 Combines Everything-style millisecond search, an **Instant Bilingual APP Quick-Launcher (`Alt+Space` / `Alt+A`)**, **Thumbnail Grid view**, **Batch Rename (`Shift+F2`)**, **EFU File List Editor**, Zstd-3 block trigram pruning, live zero-admin sync with USN offline catchup, native Chinese Pinyin search, built-in code/media preview, hold-key translucent Shortcut OSD, a Windows x64 installer, and GitHub auto-updates — using **< 10 MiB private RAM** (`Hybrid` cold footprint) on **14.96 million files**.
 
-<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.5 Dark UI with Chinese Pinyin Search" width="900" />
+<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.6 Dark UI with Chinese Pinyin Search" width="900" />
 
 </div>
 
@@ -22,7 +22,7 @@ Combines Everything-style millisecond search, an **Instant Bilingual APP Quick-L
 
 Lighthing keeps Everything's speed, query syntax, and familiar workflow — and removes its pain points around memory footprint, application launching, admin privileges, Pinyin search, batch file tooling, file previews, keyboard ergonomics, and closed-source extensibility:
 
-| Capability | **Lighthing v0.5.5** | **Everything 1.4 / 1.5** |
+| Capability | **Lighthing v0.5.6** | **Everything 1.4 / 1.5** |
 |---|---|---|
 | **Private RAM on 14.96M NTFS Entries** | **8.5 – 9.3 MiB** (`Hybrid` mmap cold) / **344.6 MiB** (`In-RAM`), multi-thread `mimalloc` idle trim | **1,116 – 1,248 MiB** (1.5 with folder size + fast sort) |
 | **Warm Query Speed (`kernel32` / `fpga` / `ext:pdf`)** | **1.41 ms / 2.13 ms / 2.61 ms** | 64.40 ms / 81.59 ms / 39.59 ms |
@@ -97,9 +97,9 @@ Measured in isolated processes on Windows x64 (Ryzen AI 9 HX 370, 64 GiB RAM, PC
 | AllTheThings v0.21.1 | 4,339.3 | 100.65 | 107.59 | 92.49 | — |
 
 Release binary & package footprint (`opt-level = 3`, thin LTO, stripped symbols):
-- `lighthing-v0.5.5-windows-x64-setup.exe`: **4.40 MiB** (Inno Setup 6 LZMA2 solid installer containing GUI + CLI + docs)
-- `lighthing-gui.exe`: **7.52 MiB** (pure Win32 API with embedded Pinyin dictionary, `mimalloc`, `zstd`, previewers & APP Launcher; zero Electron / WebView2 / runtime deps)
-- `lighthing-cli.exe`: **3.54 MiB**
+- `lighthing-v0.5.6-windows-x64-setup.exe`: **4.45 MiB** (Inno Setup 6 LZMA2 solid installer containing GUI + CLI + docs)
+- `lighthing-gui.exe`: **7.73 MiB** (pure Win32 API with embedded Pinyin dictionary, `mimalloc`, `zstd`, built-in & sandboxed previewers, and APP Launcher; zero Electron / WebView2 / runtime deps)
+- `lighthing-cli.exe`: **3.55 MiB**
 - Unified `.lthg` v1 index (14.96M entries, Zstd-3 blocks + trigram/ext index): **337.05 MiB** (6.35× basename compression)
 
 ---
@@ -116,11 +116,11 @@ Lighthing automatically checks GitHub Releases (`frankfoxy/lighthing`) in the ba
 ## Quick Start
 
 ### Option A: Windows Installer or Portable Release
-1. **Windows x64 Installer (Recommended)**: Download **`lighthing-v0.5.5-windows-x64-setup.exe`** from [GitHub Releases](https://github.com/frankfoxy/lighthing/releases).
-   - **Zero-friction first launch**: Opens immediately after installation with no missing-index popup — silently auto-scans local drives in the background (NTFS MFT when elevated, zero-admin parallel scan for standard users) while the APP Quick-Launcher is usable right away.
+1. **Windows x64 Installer (Recommended)**: Download **`lighthing-v0.5.6-windows-x64-setup.exe`** from [GitHub Releases](https://github.com/frankfoxy/lighthing/releases).
+   - **Zero-friction fast first launch**: Opens immediately after installation with no missing-index popup — triggers a single optional UAC elevation for seconds-fast NTFS MFT indexing (with live item-count & stage progress in both the status bar and ListView, or seamless multi-core work-stealing folder scan if UAC is declined) while the APP Quick-Launcher works immediately.
    - Defaults to per-user install (`%LOCALAPPDATA%\Programs\Lighthing`) with **zero UAC prompt** so built-in GitHub self-updates remain seamless, while allowing all-users `Program Files` selection in the setup dialog.
    - Offers optional Start Menu & Desktop shortcuts, Explorer folder context menu (`Search with Lighthing...`), logon autostart (`--minimized`), and `PATH` registration for `lighthing-cli`.
-2. **Portable / Standalone**: Grab **`lighthing-v0.5.5-windows-x64.zip`** (`lighthing-gui.exe` + `lighthing-cli.exe`) or standalone **`lighthing-gui.exe`**.
+2. **Portable / Standalone**: Grab **`lighthing-v0.5.6-windows-x64.zip`** (`lighthing-gui.exe` + `lighthing-cli.exe`) or standalone **`lighthing-gui.exe`**.
 
 ### Option B: Build from Source
 
@@ -129,7 +129,7 @@ Lighthing automatically checks GitHub Releases (`frankfoxy/lighthing`) in the ba
 cargo build --workspace --release
 
 # Build the Windows Inno Setup installer into .\dist\
-.\packaging\windows\build-installer.ps1 -Version 0.5.5 -Tag v0.5.5
+.\packaging\windows\build-installer.ps1 -Version 0.5.6 -Tag v0.5.6
 
 # Index folders without Administrator privileges:
 .\target\release\lighthing-cli.exe index --dir D:\Projects --out "$env:LOCALAPPDATA\Lighthing\index.lthg"
@@ -167,11 +167,11 @@ If you are migrating from Everything:
 
 ---
 
-## What's New in `v0.5.5`
+## What's New in `v0.5.6`
 
-- **Zero-Friction First-Run Silent Auto-Scan**: Fresh installs (and launches without an existing `.lthg` file) open immediately with zero popups and silently build the full-disk index in the background (fast MFT read when elevated or zero-admin parallel scan otherwise), with interrupted first-run scans resuming automatically.
-- **72-Hour & Battery Scheduled Task Fix + Silent Self-Heal**: Elevated logon autostart (`\LighthingStartup`) now registers via explicit Task Scheduler XML (`<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>`, battery stops disabled) and automatically self-heals legacy tasks on elevated startup so Windows never kills Lighthing after 72 hours or on battery power.
-- **v0.5.4 Highlights Included**: Instant Bilingual **APP Quick-Launcher** (`Alt+Space` / `Alt+A`), official **Windows x64 Installer**, **Thumbnail Grid View** & 10 customizable columns, **Batch Rename (`Shift+F2`)**, **Built-in EFU Editor**, **NTFS USN Offline Catchup**, and ~42% active GUI RAM reduction.
+- **Out-of-Process Isolated OS Previewer Sandbox (`--preview-host`)**: Moves all Windows `IPreviewHandler` COM hosting into a disposable sandbox child process bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object with watchdog timeouts (`3.5s` load / `1.0s` resize/unload), instant `TerminateProcess` cleanup, non-blocking `SetWindowPos(..., SWP_ASYNCWINDOWPOS)` / `ShowWindowAsync` host calls, automatic built-in preview fallback, and a session CLSID circuit breaker — preventing hung third-party previewers from ever freezing the UI.
+- **Fast First-Run UAC NTFS MFT Indexing + Live Progress**: Standard-user first launches automatically offer a one-time UAC prompt (`--build-ntfs-index`) to build full-disk MFT indexes & USN cursors in seconds (seamlessly falling back to multi-core work-stealing `WalkdirSource` if declined), with live scanned counts, stage labels, and elapsed time displayed in both the status bar and empty ListView.
+- **v0.5.5 & v0.5.4 Highlights Included**: 72-hour/battery Task Scheduler XML fix + silent self-heal, zero-popup bootstrap, Instant Bilingual **APP Quick-Launcher** (`Alt+Space` / `Alt+A`), **Windows x64 Installer**, **Thumbnail Grid View**, **Batch Rename (`Shift+F2`)**, **Built-in EFU Editor**, **NTFS USN Offline Catchup**, and ~42% active GUI RAM reduction.
 
 See full history in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) and architecture deep-dives in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

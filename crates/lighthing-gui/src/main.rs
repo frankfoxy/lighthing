@@ -13,6 +13,7 @@ mod options_dlg;
 mod osd;
 mod perf_log;
 mod preview;
+mod preview_host;
 mod shell;
 mod shell_menu;
 mod theme;
@@ -64,7 +65,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -108,15 +109,16 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{DROPEFFECT_MOVE, OleInitialize, OleUninitialize};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, SetThreadPriority,
-    WaitForSingleObject, INFINITE,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM,
-    CDIS_HOT, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT,
+    InitCommonControlsEx, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT,
+    CDDS_SUBITEM, CDIS_HOT, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
+    CDRF_NOTIFYPOSTPAINT,
     CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, HDF_CENTER, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP,
     HDI_FORMAT, HDI_TEXT, HDITEMW, HDM_GETITEMRECT, HDM_GETITEMW, ICC_BAR_CLASSES,
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_CENTER,
@@ -958,6 +960,9 @@ struct GuiState {
     priority_gate: Arc<SearchPriorityGate>,
     live_sync: Option<LiveSyncHandle>,
     rebuild_busy: Arc<AtomicBool>,
+    rebuild_scanned: Arc<AtomicU64>,
+    rebuild_stage: Arc<AtomicU8>,
+    rebuild_started: Option<std::time::Instant>,
     recovered_from_bak: bool,
     has_bak: bool,
     hwnd_slot: Arc<Mutex<isize>>,
@@ -2001,6 +2006,250 @@ fn show_modeless_notice(st: &GuiState, key: &str, title: &str, msg: &str) {
     );
 }
 
+const REBUILD_STAGE_IDLE: u8 = 0;
+const REBUILD_STAGE_UAC: u8 = 1;
+const REBUILD_STAGE_NTFS: u8 = 2;
+const REBUILD_STAGE_BUILD: u8 = 3;
+const REBUILD_STAGE_SCAN: u8 = 4;
+const REBUILD_STAGE_COMPACT: u8 = 5;
+const WAIT_TIMEOUT_MS: u32 = 0x0000_0102;
+
+fn fmt_commas_u64(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+fn set_rebuild_progress_timer(hwnd: HWND, active: bool) {
+    if !hwnd.is_null() {
+        unsafe {
+            SetTimer(hwnd, TIMER_SYNC_PROGRESS, if active { 250 } else { 1500 }, None);
+        }
+    }
+}
+
+fn write_rebuild_progress_file(path: &Path, stage: u8, count: u64) {
+    let _ = std::fs::write(path, format!("{stage}|{count}\n"));
+}
+
+fn parse_rebuild_progress_text(text: &str) -> Option<(u8, u64)> {
+    let line = text.lines().next()?.trim();
+    let (s, c) = line.split_once('|')?;
+    let stage = s.trim().parse::<u8>().ok()?;
+    let count = c.trim().parse::<u64>().ok()?;
+    Some((stage, count))
+}
+
+fn format_rebuild_status_text(i18n: &I18n, stage: u8, count: u64, elapsed_sec: f64) -> String {
+    let count_s = fmt_commas_u64(count);
+    let sec_s = format!("{:.1}", elapsed_sec.max(0.0));
+    match stage {
+        REBUILD_STAGE_UAC => i18n.t("status.rebuild.uac").to_string(),
+        REBUILD_STAGE_NTFS => {
+            i18n.tf("status.rebuild.ntfs", &[("count", &count_s), ("sec", &sec_s)])
+        }
+        REBUILD_STAGE_BUILD => {
+            i18n.tf("status.rebuild.build", &[("count", &count_s), ("sec", &sec_s)])
+        }
+        REBUILD_STAGE_COMPACT => i18n.tf("status.rebuild.compact", &[("sec", &sec_s)]),
+        _ => i18n.tf("status.rebuild.scan", &[("count", &count_s), ("sec", &sec_s)]),
+    }
+}
+
+fn parse_watched_ntfs_drives(drives_spec: &str) -> (Vec<char>, Vec<PathBuf>) {
+    let mut ntfs_drives: Vec<char> = Vec::new();
+    let mut non_ntfs_roots: Vec<PathBuf> = Vec::new();
+    let volumes = list_local_volumes();
+    if drives_spec.trim().is_empty() || drives_spec.trim().eq_ignore_ascii_case("auto") {
+        for v in volumes {
+            if v.is_fixed {
+                if v.is_ntfs {
+                    ntfs_drives.push(v.drive);
+                } else {
+                    non_ntfs_roots.push(v.root_path);
+                }
+            }
+        }
+    } else {
+        for tok in drives_spec.split([',', ';', '|']) {
+            if let Some(ch) = tok.trim().chars().next() {
+                if ch.is_ascii_alphabetic() {
+                    let up = ch.to_ascii_uppercase();
+                    if let Some(vol) = volumes.iter().find(|v| v.drive.eq_ignore_ascii_case(&up)) {
+                        if vol.is_ntfs {
+                            if !ntfs_drives.contains(&up) {
+                                ntfs_drives.push(up);
+                            }
+                        } else {
+                            non_ntfs_roots.push(vol.root_path.clone());
+                        }
+                    } else if !ntfs_drives.contains(&up) {
+                        ntfs_drives.push(up);
+                    }
+                }
+            }
+        }
+    }
+    (ntfs_drives, non_ntfs_roots)
+}
+
+fn enumerate_ntfs_and_extra_entries(
+    drives_spec: &str,
+    custom_folders: &[String],
+    filter: &CompiledExclude,
+    counter: Option<&AtomicU64>,
+) -> Result<(Vec<lighthing_core::RawInputEntry>, UsnCursorStore), String> {
+    let (drive_letters, non_ntfs_roots) = parse_watched_ntfs_drives(drives_spec);
+    if drive_letters.is_empty() && non_ntfs_roots.is_empty() && custom_folders.is_empty() {
+        return Err(String::from("No local NTFS drives available."));
+    }
+
+    let now_sec = now_unix_sec();
+    let per_drive: Vec<Result<(Vec<lighthing_core::RawInputEntry>, UsnVolumeCursor), String>> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = drive_letters
+                .iter()
+                .map(|&ch| {
+                    s.spawn(move || {
+                        let en = NtfsVolumeEnumerator::new(ch);
+                        let (list, jstate) = en
+                            .enumerate_with_filter(filter, counter)
+                            .map_err(|e| format!("{ch}: {e}"))?;
+                        let cursor = UsnVolumeCursor {
+                            drive: ch.to_ascii_uppercase(),
+                            journal_id: jstate.journal_id,
+                            next_usn: jstate.next_usn,
+                            saved_unix_sec: now_sec,
+                        };
+                        Ok((list, cursor))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(String::from("NTFS enumerator thread panicked")))
+                })
+                .collect()
+        });
+
+    let mut all_entries = Vec::new();
+    let mut pre_cursors = UsnCursorStore::default();
+    for res in per_drive {
+        let (mut list, cursor) = res?;
+        pre_cursors.cursors.insert(cursor.drive, cursor);
+        all_entries.append(&mut list);
+    }
+
+    let mut extra_dirs = non_ntfs_roots;
+    for f in custom_folders {
+        let t = f.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let covered = drive_letters.iter().any(|&ch| {
+            let bytes = t.as_bytes();
+            bytes.len() >= 3
+                && bytes[0].to_ascii_uppercase() == ch as u8
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+        });
+        if !covered {
+            let p = PathBuf::from(t);
+            if p.is_dir() {
+                extra_dirs.push(p);
+            }
+        }
+    }
+    if !extra_dirs.is_empty() {
+        if let Ok(mut extra) =
+            WalkdirSource::enumerate_roots_with_filter(&extra_dirs, filter, counter, None)
+        {
+            all_entries.append(&mut extra);
+        }
+    }
+    Ok((all_entries, pre_cursors))
+}
+
+fn run_headless_ntfs_index_builder(
+    out_path: &Path,
+    config_ini: Option<&Path>,
+    progress_file: Option<&Path>,
+    usn_out: Option<&Path>,
+) -> Result<usize, String> {
+    if !is_ntfs_admin_available() {
+        return Err(String::from("Administrator privileges required for NTFS MFT scan."));
+    }
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let cfg = config_ini
+        .filter(|p| p.is_file())
+        .map(AppConfig::load_from)
+        .unwrap_or_else(AppConfig::load);
+    let filter = CompiledExclude::from_config(&cfg.exclude);
+
+    let progress = Arc::new(AtomicU64::new(0));
+    let stage = Arc::new(AtomicU8::new(REBUILD_STAGE_NTFS));
+    let stop_hb = Arc::new(AtomicBool::new(false));
+    let hb_handle = progress_file.map(|pf| {
+        let pf = pf.to_path_buf();
+        let prog_bg = Arc::clone(&progress);
+        let stage_bg = Arc::clone(&stage);
+        let stop_bg = Arc::clone(&stop_hb);
+        write_rebuild_progress_file(&pf, REBUILD_STAGE_NTFS, 0);
+        thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                write_rebuild_progress_file(
+                    &pf,
+                    stage_bg.load(Ordering::Acquire),
+                    prog_bg.load(Ordering::Relaxed),
+                );
+            }
+        })
+    });
+
+    let res = (|| -> Result<usize, String> {
+        let (all_entries, pre_cursors) = enumerate_ntfs_and_extra_entries(
+            &cfg.watched_drives,
+            &cfg.custom_folders,
+            &filter,
+            Some(&progress),
+        )?;
+        let count = all_entries.len();
+        progress.store(count as u64, Ordering::Relaxed);
+        stage.store(REBUILD_STAGE_BUILD, Ordering::Release);
+        if let Some(pf) = progress_file {
+            write_rebuild_progress_file(pf, REBUILD_STAGE_BUILD, count as u64);
+        }
+        let summary = IndexBuilder::build(all_entries, out_path).map_err(|e| e.to_string())?;
+        if let Some(up) = usn_out {
+            let _ = pre_cursors.save_atomic(up);
+        }
+        Ok(summary.total_entries)
+    })();
+
+    stop_hb.store(true, Ordering::Release);
+    if let Some(h) = hb_handle {
+        let _ = h.join();
+    }
+    if let Some(pf) = progress_file {
+        if let Ok(total) = res {
+            write_rebuild_progress_file(pf, REBUILD_STAGE_BUILD, total as u64);
+        }
+    }
+    res
+}
+
 fn start_compact_job(st: &mut GuiState) {
     start_compact_job_ex(st, false);
 }
@@ -2017,6 +2266,11 @@ fn start_compact_job_ex(st: &mut GuiState, silent: bool) {
         }
         return;
     }
+    st.rebuild_scanned.store(0, Ordering::Relaxed);
+    st.rebuild_stage
+        .store(REBUILD_STAGE_COMPACT, Ordering::Release);
+    st.rebuild_started = Some(std::time::Instant::now());
+    set_rebuild_progress_timer(st.hwnd_main, true);
     if let Some(live) = &st.live_sync {
         live.set_busy_phase(Some(SyncPhase::Compacting));
     }
@@ -2141,12 +2395,13 @@ fn launch_confirmed_scan_rebuild_job_ex(st: &mut GuiState, silent: bool) {
         }
         return;
     }
-    let counter = if let Some(live) = &st.live_sync {
+    st.rebuild_scanned.store(0, Ordering::Relaxed);
+    st.rebuild_stage.store(REBUILD_STAGE_SCAN, Ordering::Release);
+    st.rebuild_started = Some(std::time::Instant::now());
+    set_rebuild_progress_timer(st.hwnd_main, true);
+    if let Some(live) = &st.live_sync {
         live.set_busy_phase(Some(SyncPhase::Rebuilding));
-        Some(live.rebuild_counter())
-    } else {
-        None
-    };
+    }
     update_status_bar(st);
 
     let roots = resolve_watch_roots(&st.cfg);
@@ -2159,6 +2414,8 @@ fn launch_confirmed_scan_rebuild_job_ex(st: &mut GuiState, silent: bool) {
         let _ = std::fs::create_dir_all(parent);
     }
     let busy = Arc::clone(&st.rebuild_busy);
+    let scanned = Arc::clone(&st.rebuild_scanned);
+    let stage = Arc::clone(&st.rebuild_stage);
     let hwnd_slot = Arc::clone(&st.hwnd_slot);
     let kind = st.i18n.t("menu.index.rebuild_scan").replace('&', "");
 
@@ -2169,10 +2426,12 @@ fn launch_confirmed_scan_rebuild_job_ex(st: &mut GuiState, silent: bool) {
             let entries = WalkdirSource::enumerate_roots_with_filter(
                 &roots,
                 &filter,
-                counter.as_deref(),
+                Some(&scanned),
                 None,
             )
             .map_err(|e| e.to_string())?;
+            scanned.store(entries.len() as u64, Ordering::Relaxed);
+            stage.store(REBUILD_STAGE_BUILD, Ordering::Release);
             let tmp = target_path.with_extension("lthg.tmp");
             IndexBuilder::build(entries, &tmp).map_err(|e| e.to_string())?;
             let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
@@ -2186,10 +2445,10 @@ fn launch_confirmed_scan_rebuild_job_ex(st: &mut GuiState, silent: bool) {
 }
 
 fn start_ntfs_rebuild_job(st: &mut GuiState) {
-    start_ntfs_rebuild_job_ex(st, false);
+    start_ntfs_rebuild_job_ex(st, false, false);
 }
 
-fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool) {
+fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool, fallback_to_walkdir: bool) {
     if st.rebuild_busy.swap(true, Ordering::SeqCst) {
         if !silent {
             show_modeless_notice(
@@ -2201,17 +2460,24 @@ fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool) {
         }
         return;
     }
-    let counter = if let Some(live) = &st.live_sync {
-        live.set_busy_phase(Some(SyncPhase::Rebuilding));
-        Some(live.rebuild_counter())
+    st.rebuild_scanned.store(0, Ordering::Relaxed);
+    let init_stage = if is_ntfs_admin_available() {
+        REBUILD_STAGE_NTFS
     } else {
-        None
+        REBUILD_STAGE_UAC
     };
+    st.rebuild_stage.store(init_stage, Ordering::Release);
+    st.rebuild_started = Some(std::time::Instant::now());
+    set_rebuild_progress_timer(st.hwnd_main, true);
+    if let Some(live) = &st.live_sync {
+        live.set_busy_phase(Some(SyncPhase::Rebuilding));
+    }
     update_status_bar(st);
 
     let drives_spec = st.cfg.watched_drives.clone();
     let custom_folders = st.cfg.custom_folders.clone();
     let exclude_cfg = st.cfg.exclude.clone();
+    let roots_fallback = resolve_watch_roots(&st.cfg);
     let filter = CompiledExclude::from_config(&exclude_cfg);
     let engine = Arc::clone(&st.engine);
     let overlay = Arc::clone(&st.overlay);
@@ -2221,6 +2487,8 @@ fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool) {
         let _ = std::fs::create_dir_all(parent);
     }
     let busy = Arc::clone(&st.rebuild_busy);
+    let scanned = Arc::clone(&st.rebuild_scanned);
+    let stage = Arc::clone(&st.rebuild_stage);
     let hwnd_slot = Arc::clone(&st.hwnd_slot);
     let hwnd_owner = st.hwnd_main as isize;
     let kind = st.i18n.t("menu.index.rebuild_ntfs").replace('&', "");
@@ -2230,142 +2498,52 @@ fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool) {
         let res = (|| -> Result<usize, String> {
             let tmp = target_path.with_extension("lthg.tmp");
             if is_ntfs_admin_available() {
-                let mut drive_letters: Vec<char> = Vec::new();
-                if drives_spec.trim().is_empty() || drives_spec.trim().eq_ignore_ascii_case("auto")
-                {
-                    for v in list_local_volumes() {
-                        if v.is_fixed && v.is_ntfs {
-                            drive_letters.push(v.drive);
-                        }
-                    }
-                } else {
-                    for tok in drives_spec.split([',', ';', '|']) {
-                        if let Some(ch) = tok.trim().chars().next() {
-                            if ch.is_ascii_alphabetic() {
-                                drive_letters.push(ch.to_ascii_uppercase());
-                            }
-                        }
-                    }
-                }
-                if drive_letters.is_empty() && custom_folders.is_empty() {
-                    return Err(String::from("No local NTFS drives available."));
-                }
-                let mut all_entries = Vec::new();
-                let mut pre_cursors = UsnCursorStore::default();
-                let now_sec = now_unix_sec();
-                for &ch in &drive_letters {
-                    let en = NtfsVolumeEnumerator::new(ch);
-                    let (mut list, jstate) = en
-                        .enumerate_with_filter(&filter, counter.as_deref())
-                        .map_err(|e| format!("{ch}: {e}"))?;
-                    pre_cursors.cursors.insert(
-                        ch.to_ascii_uppercase(),
-                        UsnVolumeCursor {
-                            drive: ch.to_ascii_uppercase(),
-                            journal_id: jstate.journal_id,
-                            next_usn: jstate.next_usn,
-                            saved_unix_sec: now_sec,
-                        },
-                    );
-                    all_entries.append(&mut list);
-                }
-                let extra_dirs: Vec<PathBuf> = custom_folders
-                    .iter()
-                    .filter_map(|f| {
-                        let t = f.trim();
-                        if t.is_empty() {
-                            return None;
-                        }
-                        let covered = drive_letters.iter().any(|&ch| {
-                            let bytes = t.as_bytes();
-                            bytes.len() >= 3
-                                && bytes[0].to_ascii_uppercase() == ch as u8
-                                && bytes[1] == b':'
-                                && (bytes[2] == b'\\' || bytes[2] == b'/')
-                        });
-                        if covered {
-                            None
-                        } else {
-                            let p = PathBuf::from(t);
-                            p.is_dir().then_some(p)
-                        }
-                    })
-                    .collect();
-                if !extra_dirs.is_empty() {
-                    if let Ok(mut extra) = WalkdirSource::enumerate_roots_with_filter(
-                        &extra_dirs,
-                        &filter,
-                        counter.as_deref(),
-                        None,
-                    ) {
-                        all_entries.append(&mut extra);
-                    }
-                }
+                stage.store(REBUILD_STAGE_NTFS, Ordering::Release);
+                let (all_entries, pre_cursors) = enumerate_ntfs_and_extra_entries(
+                    &drives_spec,
+                    &custom_folders,
+                    &filter,
+                    Some(&scanned),
+                )?;
+                scanned.store(all_entries.len() as u64, Ordering::Relaxed);
+                stage.store(REBUILD_STAGE_BUILD, Ordering::Release);
                 IndexBuilder::build(all_entries, &tmp).map_err(|e| e.to_string())?;
                 let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
                 save_usn_cursors_after_swap(&target_path, &engine, pre_cursors);
                 trim_process_heap_thorough();
-                Ok(n)
-            } else {
-                let mut usn_roots: Vec<PathBuf> = Vec::new();
-                if drives_spec.trim().is_empty() || drives_spec.trim().eq_ignore_ascii_case("auto")
-                {
-                    for v in list_local_volumes() {
-                        if v.is_fixed && v.is_ntfs {
-                            usn_roots.push(v.root_path);
-                        }
-                    }
-                } else {
-                    for tok in drives_spec.split([',', ';', '|']) {
-                        if let Some(ch) = tok.trim().chars().next() {
-                            if ch.is_ascii_alphabetic() {
-                                usn_roots.push(PathBuf::from(format!(
-                                    "{}:\\",
-                                    ch.to_ascii_uppercase()
-                                )));
-                            }
-                        }
-                    }
-                }
-                let pre_cursors = UsnCursorStore::capture_current_for_roots(&usn_roots, 0);
-                let cli_exe = std::env::current_exe()
-                    .ok()
-                    .map(|p| p.with_file_name("lighthing-cli.exe"))
-                    .filter(|p| p.is_file())
-                    .unwrap_or_else(|| PathBuf::from("lighthing-cli.exe"));
-                let drives_arg = if drives_spec.trim().is_empty() {
-                    "auto"
-                } else {
-                    drives_spec.trim()
-                };
-                let mut args = format!(
-                    "index-ntfs --drives {} --out {}",
-                    quote_win_arg(drives_arg),
-                    quote_win_arg(&tmp.to_string_lossy()),
-                );
-                if exclude_cfg.enable_exclude && !exclude_cfg.exclude_files.trim().is_empty() {
-                    args.push_str(&format!(
-                        " --exclude {}",
-                        quote_win_arg(exclude_cfg.exclude_files.trim()),
-                    ));
-                }
-                if exclude_cfg.enable_exclude && exclude_cfg.exclude_hidden_and_system {
-                    args.push_str(" --exclude-hidden-system");
-                }
-                if exclude_cfg.enable_exclude {
-                    for dir in &exclude_cfg.exclude_folders {
-                        let clean = dir.trim();
-                        if !clean.is_empty() {
-                            args.push_str(&format!(" --exclude-dirs {}", quote_win_arg(clean)));
-                        }
-                    }
-                }
+                return Ok(n);
+            }
 
+            let pid = std::process::id();
+            let prog_path = std::env::temp_dir().join(format!("lighthing_ntfs_prog_{pid}.txt"));
+            let usn_tmp_path = std::env::temp_dir().join(format!("lighthing_ntfs_usn_{pid}.bin"));
+            let _ = std::fs::remove_file(&prog_path);
+            let _ = std::fs::remove_file(&usn_tmp_path);
+
+            let mut usn_roots: Vec<PathBuf> = Vec::new();
+            let (ntfs_letters, _) = parse_watched_ntfs_drives(&drives_spec);
+            for ch in ntfs_letters {
+                usn_roots.push(PathBuf::from(format!("{ch}:\\")));
+            }
+            let pre_cursors = UsnCursorStore::capture_current_for_roots(&usn_roots, 0);
+
+            let self_exe = std::env::current_exe()
+                .unwrap_or_else(|_| PathBuf::from("lighthing-gui.exe"));
+            let ini_path = AppConfig::ini_path();
+            let args = format!(
+                "--build-ntfs-index {} --config-ini {} --progress-file {} --usn-out {}",
+                quote_win_arg(&tmp.to_string_lossy()),
+                quote_win_arg(&ini_path.to_string_lossy()),
+                quote_win_arg(&prog_path.to_string_lossy()),
+                quote_win_arg(&usn_tmp_path.to_string_lossy()),
+            );
+
+            let elevated_res: Result<usize, String> = (|| {
                 let _com_guard = ComStaGuard(unsafe {
                     CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0
                 });
                 let verb_w = wide("runas");
-                let file_w = wide(&cli_exe.to_string_lossy());
+                let file_w = wide(&self_exe.to_string_lossy());
                 let params_w = wide(&args);
                 let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
                 sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -2386,20 +2564,63 @@ fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool) {
                 if sei.hProcess.is_null() {
                     return Err(String::from("Elevated process handle was null."));
                 }
+                stage.store(REBUILD_STAGE_NTFS, Ordering::Release);
                 let mut exit_code = 1u32;
                 unsafe {
-                    WaitForSingleObject(sei.hProcess, INFINITE);
+                    while WaitForSingleObject(sei.hProcess, 150) == WAIT_TIMEOUT_MS {
+                        if let Ok(txt) = std::fs::read_to_string(&prog_path) {
+                            if let Some((st_code, cnt)) = parse_rebuild_progress_text(&txt) {
+                                stage.store(st_code, Ordering::Release);
+                                scanned.store(cnt, Ordering::Relaxed);
+                            }
+                        }
+                    }
                     let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
                     CloseHandle(sei.hProcess);
                 }
                 drop(_com_guard);
-                if exit_code != 0 || !tmp.is_file() {
-                    return Err(format!("lighthing-cli index-ntfs exited with code {exit_code}"));
+                if let Ok(txt) = std::fs::read_to_string(&prog_path) {
+                    if let Some((st_code, cnt)) = parse_rebuild_progress_text(&txt) {
+                        stage.store(st_code, Ordering::Release);
+                        scanned.store(cnt, Ordering::Relaxed);
+                    }
                 }
+                if exit_code != 0 || !tmp.is_file() {
+                    return Err(format!("Elevated NTFS indexer exited with code {exit_code}"));
+                }
+                let final_cursors =
+                    UsnCursorStore::load(&usn_tmp_path).unwrap_or(pre_cursors);
                 let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
-                save_usn_cursors_after_swap(&target_path, &engine, pre_cursors);
+                save_usn_cursors_after_swap(&target_path, &engine, final_cursors);
                 trim_process_heap_thorough();
                 Ok(n)
+            })();
+
+            let _ = std::fs::remove_file(&prog_path);
+            let _ = std::fs::remove_file(&usn_tmp_path);
+
+            match elevated_res {
+                Ok(n) => Ok(n),
+                Err(_) if fallback_to_walkdir => {
+                    scanned.store(0, Ordering::Relaxed);
+                    stage.store(REBUILD_STAGE_SCAN, Ordering::Release);
+                    let entries = WalkdirSource::enumerate_roots_with_filter(
+                        &roots_fallback,
+                        &filter,
+                        Some(&scanned),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    scanned.store(entries.len() as u64, Ordering::Relaxed);
+                    stage.store(REBUILD_STAGE_BUILD, Ordering::Release);
+                    IndexBuilder::build(entries, &tmp).map_err(|e| e.to_string())?;
+                    let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
+                    let walk_cursors = UsnCursorStore::capture_current_for_roots(&roots_fallback, 0);
+                    save_usn_cursors_after_swap(&target_path, &engine, walk_cursors);
+                    trim_process_heap_thorough();
+                    Ok(n)
+                }
+                Err(e) => Err(e),
             }
         })();
         drop(_busy_guard);
@@ -2408,11 +2629,7 @@ fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool) {
 }
 
 fn start_initial_auto_scan(st: &mut GuiState) {
-    if is_ntfs_admin_available() {
-        start_ntfs_rebuild_job_ex(st, true);
-    } else {
-        launch_confirmed_scan_rebuild_job_ex(st, true);
-    }
+    start_ntfs_rebuild_job_ex(st, true, true);
 }
 
 fn bootstrap_empty_index_at(preferred: Option<PathBuf>) -> std::io::Result<PathBuf> {
@@ -3325,6 +3542,13 @@ fn update_status_bar(st: &mut GuiState) {
                 st.i18n
                     .tf("status.apps_query", &[("total", &total), ("full_ms", &full_ms)])
             }
+        } else if st.rebuild_busy.load(Ordering::Relaxed) {
+            let stage = st.rebuild_stage.load(Ordering::Acquire);
+            let scanned = st.rebuild_scanned.load(Ordering::Relaxed);
+            let elapsed = st
+                .rebuild_started
+                .map_or(0.0, |t| t.elapsed().as_secs_f64());
+            format_rebuild_status_text(&st.i18n, stage, scanned, elapsed)
         } else {
             let total = st.snap.result.total_hits.to_string();
             let view = st.snap.visible_count().to_string();
@@ -11430,6 +11654,13 @@ unsafe fn wnd_proc_inner(
             } else if wparam == TIMER_SYNC_PROGRESS {
                 if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                     update_status_bar(&mut st);
+                    if st.rebuild_busy.load(Ordering::Relaxed)
+                        && st.snap.result.visible_count() == 0
+                        && st.filter_idx != FILTER_APP_IDX
+                        && !st.hwnd_list.is_null()
+                    {
+                        InvalidateRect(st.hwnd_list, null(), 0);
+                    }
                 }
                 maybe_start_idle_compaction(&mut st);
                 if st.last_sync_perf_sample.elapsed().as_secs() >= 60 {
@@ -11511,8 +11742,15 @@ unsafe fn wnd_proc_inner(
             if lparam != 0 {
                 let outcome = Box::from_raw(lparam as *mut RebuildOutcome);
                 let mut st = app.state.borrow_mut();
+                st.rebuild_stage
+                    .store(REBUILD_STAGE_IDLE, Ordering::Release);
+                st.rebuild_started = None;
+                set_rebuild_progress_timer(hwnd, false);
                 if let Some(live) = &st.live_sync {
                     live.set_busy_phase(None);
+                }
+                if !st.hwnd_list.is_null() {
+                    InvalidateRect(st.hwnd_list, null(), 1);
                 }
                 if outcome.ok.is_ok() {
                     if let Some(live) = &st.live_sync {
@@ -13116,7 +13354,125 @@ unsafe fn wnd_proc_inner(
                         let cd = &mut *(lparam as *mut NMLVCUSTOMDRAW);
                         let chrome = app.chrome.get();
                         match cd.nmcd.dwDrawStage {
-                            CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
+                            CDDS_PREPAINT => {
+                                if let Ok(st) = app.state.try_borrow() {
+                                    if st.rebuild_busy.load(Ordering::Relaxed)
+                                        && st.snap.result.visible_count() == 0
+                                        && st.filter_idx != FILTER_APP_IDX
+                                    {
+                                        return (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT)
+                                            as LRESULT;
+                                    }
+                                }
+                                return CDRF_NOTIFYITEMDRAW as LRESULT;
+                            }
+                            CDDS_POSTPAINT => {
+                                if let Ok(st) = app.state.try_borrow() {
+                                    if st.rebuild_busy.load(Ordering::Relaxed)
+                                        && st.snap.result.visible_count() == 0
+                                        && st.filter_idx != FILTER_APP_IDX
+                                    {
+                                        let mut rc: RECT = std::mem::zeroed();
+                                        GetClientRect(chrome.hwnd_list, &mut rc);
+                                        let mut hdr_h = 0i32;
+                                        if !chrome.hwnd_header.is_null() {
+                                            let mut hrc: RECT = std::mem::zeroed();
+                                            GetWindowRect(chrome.hwnd_header, &mut hrc);
+                                            hdr_h = (hrc.bottom - hrc.top).max(0);
+                                        }
+                                        let draw_rc = RECT {
+                                            left: rc.left,
+                                            top: (rc.top + hdr_h).min(rc.bottom),
+                                            right: rc.right,
+                                            bottom: rc.bottom,
+                                        };
+                                        if draw_rc.bottom > draw_rc.top + 40 {
+                                            let hdc = cd.nmcd.hdc;
+                                            let saved = SaveDC(hdc);
+                                            FillRect(hdc, &draw_rc, st.brush_list_bg);
+                                            SetBkMode(hdc, TRANSPARENT as i32);
+                                            let dpi = window_dpi(hwnd);
+                                            let stage =
+                                                st.rebuild_stage.load(Ordering::Acquire);
+                                            let scanned =
+                                                st.rebuild_scanned.load(Ordering::Relaxed);
+                                            let elapsed = st
+                                                .rebuild_started
+                                                .map_or(0.0, |t| t.elapsed().as_secs_f64());
+                                            let title = st.i18n.t("empty.rebuild.title");
+                                            let detail = format_rebuild_status_text(
+                                                &st.i18n, stage, scanned, elapsed,
+                                            );
+                                            let show_uac = stage == REBUILD_STAGE_UAC;
+                                            let line_h = scale(24, dpi);
+                                            let total_h =
+                                                line_h * if show_uac { 3 } else { 2 };
+                                            let top_y = draw_rc.top
+                                                + ((draw_rc.bottom - draw_rc.top - total_h)
+                                                    / 2)
+                                                    .max(scale(16, dpi));
+
+                                            if !st.font_bold.is_null() {
+                                                SelectObject(hdc, st.font_bold as _);
+                                            }
+                                            SetTextColor(hdc, st.pal.list_fg);
+                                            let mut r1 = RECT {
+                                                left: draw_rc.left + scale(16, dpi),
+                                                top: top_y,
+                                                right: draw_rc.right - scale(16, dpi),
+                                                bottom: top_y + line_h,
+                                            };
+                                            let mut wt = wide(title);
+                                            DrawTextW(
+                                                hdc,
+                                                wt.as_mut_ptr(),
+                                                -1,
+                                                &mut r1,
+                                                DT_CENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                            );
+
+                                            if !st.font.is_null() {
+                                                SelectObject(hdc, st.font as _);
+                                            }
+                                            SetTextColor(hdc, st.pal.key_fg);
+                                            let mut r2 = RECT {
+                                                left: r1.left,
+                                                top: top_y + line_h,
+                                                right: r1.right,
+                                                bottom: top_y + line_h * 2,
+                                            };
+                                            let mut wd = wide(&detail);
+                                            DrawTextW(
+                                                hdc,
+                                                wd.as_mut_ptr(),
+                                                -1,
+                                                &mut r2,
+                                                DT_CENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                            );
+
+                                            if show_uac {
+                                                let mut r3 = RECT {
+                                                    left: r1.left,
+                                                    top: top_y + line_h * 2,
+                                                    right: r1.right,
+                                                    bottom: top_y + line_h * 3,
+                                                };
+                                                let mut wu =
+                                                    wide(st.i18n.t("empty.rebuild.uac_hint"));
+                                                DrawTextW(
+                                                    hdc,
+                                                    wu.as_mut_ptr(),
+                                                    -1,
+                                                    &mut r3,
+                                                    DT_CENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                                );
+                                            }
+                                            RestoreDC(hdc, saved);
+                                        }
+                                    }
+                                }
+                                return CDRF_DODEFAULT as LRESULT;
+                            }
                             CDDS_ITEMPREPAINT => {
                                 let row = cd.nmcd.dwItemSpec;
                                 let is_sel = !chrome.hwnd_list.is_null()
@@ -14278,6 +14634,61 @@ fn main() {
     register_heap_trim_hook(collect_mimalloc_heap);
     enable_dpi_awareness();
     configure_desktop_thread_pool();
+
+    {
+        let cli_args: Vec<String> = std::env::args().collect();
+        if let Some(pos) = cli_args.iter().position(|a| a == "--build-ntfs-index") {
+            let out_path = cli_args
+                .get(pos + 1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| process::exit(2));
+            let mut config_ini: Option<PathBuf> = None;
+            let mut progress_file: Option<PathBuf> = None;
+            let mut usn_out: Option<PathBuf> = None;
+            let mut idx = 1usize;
+            while idx < cli_args.len() {
+                match cli_args[idx].as_str() {
+                    "--config-ini" => {
+                        idx += 1;
+                        if idx < cli_args.len() {
+                            config_ini = Some(PathBuf::from(&cli_args[idx]));
+                        }
+                    }
+                    "--progress-file" => {
+                        idx += 1;
+                        if idx < cli_args.len() {
+                            progress_file = Some(PathBuf::from(&cli_args[idx]));
+                        }
+                    }
+                    "--usn-out" => {
+                        idx += 1;
+                        if idx < cli_args.len() {
+                            usn_out = Some(PathBuf::from(&cli_args[idx]));
+                        }
+                    }
+                    _ => {}
+                }
+                idx += 1;
+            }
+            match run_headless_ntfs_index_builder(
+                &out_path,
+                config_ini.as_deref(),
+                progress_file.as_deref(),
+                usn_out.as_deref(),
+            ) {
+                Ok(_) => process::exit(0),
+                Err(e) => {
+                    eprintln!("NTFS index build failed: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        if cli_args.iter().any(|a| a == "--preview-host") {
+            let exit_code = preview_host::run_preview_host_process();
+            process::exit(exit_code);
+        }
+    }
+
     updater::cleanup_old_update_backup();
     let ole_ok = unsafe { OleInitialize(null()) >= 0 };
     let mut cfg = AppConfig::load();
@@ -15153,6 +15564,9 @@ fn main() {
             priority_gate,
             live_sync,
             rebuild_busy,
+            rebuild_scanned: Arc::new(AtomicU64::new(0)),
+            rebuild_stage: Arc::new(AtomicU8::new(REBUILD_STAGE_IDLE)),
+            rebuild_started: None,
             recovered_from_bak,
             has_bak,
             hwnd_slot: Arc::clone(&hwnd_slot),
@@ -16205,5 +16619,24 @@ mod tests {
         drop(eng);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebuild_progress_parse_and_status_formatting() {
+        assert_eq!(parse_rebuild_progress_text("2|123456\n"), Some((2, 123456)));
+        assert_eq!(parse_rebuild_progress_text("3|9876543"), Some((3, 9876543)));
+        assert_eq!(parse_rebuild_progress_text("bad"), None);
+
+        let en = I18n::load("en-US");
+        let zh = I18n::load("zh-CN");
+        assert!(format_rebuild_status_text(&en, REBUILD_STAGE_UAC, 0, 1.0).contains("Administrator"));
+        assert!(format_rebuild_status_text(&zh, REBUILD_STAGE_UAC, 0, 1.0).contains("管理员"));
+        assert_eq!(
+            format_rebuild_status_text(&en, REBUILD_STAGE_NTFS, 1_234_567, 2.34),
+            "Scanning NTFS MFT... 1,234,567 items (2.3s)"
+        );
+        assert!(format_rebuild_status_text(&zh, REBUILD_STAGE_BUILD, 50_000, 4.5).contains("50,000"));
+        assert!(format_rebuild_status_text(&en, REBUILD_STAGE_SCAN, 42, 0.9).contains("42 items"));
+        assert!(format_rebuild_status_text(&en, REBUILD_STAGE_COMPACT, 0, 1.2).contains("1.2s"));
     }
 }

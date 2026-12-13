@@ -175,6 +175,7 @@ fn enumerate_handle(
 
         let rec_min = std::mem::size_of::<USN_RECORD_V2>();
         let mut offset = 8usize;
+        let mut batch_count = 0u64;
         while offset + rec_min <= got {
             let rec = unsafe {
                 std::ptr::read_unaligned(buf_bytes[offset..].as_ptr() as *const USN_RECORD_V2)
@@ -209,9 +210,15 @@ fn enumerate_handle(
                         hidden_or_sys,
                         mtime_sec,
                     });
+                    batch_count += 1;
                 }
             }
             offset += rec_len;
+        }
+        if batch_count > 0 {
+            if let Some(p) = progress {
+                p.fetch_add(batch_count, Ordering::Relaxed);
+            }
         }
     }
 
@@ -249,9 +256,6 @@ fn enumerate_handle(
             size: None,
             mtime_sec: item.mtime_sec,
         });
-        if let Some(p) = progress {
-            p.fetch_add(1, Ordering::Relaxed);
-        }
     }
     Ok((entries, jstate))
 }

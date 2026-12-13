@@ -11,7 +11,7 @@ use std::thread;
 
 use std::time::{Duration, Instant};
 
-use windows_sys::core::{GUID, PCWSTR};
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Globalization::MultiByteToWideChar;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -32,8 +32,8 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     ImageLockModeRead, InterpolationModeHighQualityBicubic, Rect as GpRect,
 };
 use windows_sys::Win32::System::Com::{
-    CLSIDFromString, CoCreateInstance, CoFreeUnusedLibrariesEx, CoInitializeEx, CoUninitialize,
-    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    CLSIDFromString, CoFreeUnusedLibrariesEx, CoInitializeEx, CoUninitialize,
+    COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -46,23 +46,22 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT, VK_CONTROL, VK_MENU,
 };
 use windows_sys::Win32::UI::Shell::{
-    AssocQueryStringW, SHCreateItemFromParsingName, SHCreateMemStream, SHCreateStreamOnFileEx,
-    ASSOCF_INIT_DEFAULTTOSTAR, ASSOCSTR_SHELLEXTENSION, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    SIIGBF_THUMBNAILONLY,
+    AssocQueryStringW, SHCreateItemFromParsingName, SHCreateMemStream, ASSOCF_INIT_DEFAULTTOSTAR,
+    ASSOCSTR_SHELLEXTENSION, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetScrollInfo, IsWindowVisible, KillTimer, LoadCursorW,
-    MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetTimer, ShowWindow,
-    TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU,
-    IDC_ARROW, IDC_HAND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SB_BOTTOM, SB_LINEDOWN,
-    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
-    SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
-    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetScrollInfo, IsChild, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW,
+    SetCursor, SetTimer, SetWindowPos, ShowWindowAsync, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
+    SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS,
+    SIF_RANGE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_POPUP, WS_VSCROLL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
 
@@ -80,6 +79,9 @@ use crate::i18n::I18n;
 use crate::image_view::{
     paint_image_footer_bar, paint_image_loupe, paint_image_minimap, paint_image_viewport,
     ImageViewState, LoupeMode,
+};
+use crate::preview_host::{
+    ClsidCircuitBreaker, ShellPreviewEvent, ShellPreviewManager, WM_SHELL_PREVIEW_EVENT,
 };
 use crate::shell::{copy_bgra_image_to_clipboard, copy_text_to_clipboard};
 use crate::theme::{
@@ -99,9 +101,6 @@ static GDIPLUS_TOKEN: OnceLock<usize> = OnceLock::new();
 
 const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
 const ASSOCF_NOTRUNCATE: u32 = 0x0000_0020;
-const STGM_READ: u32 = 0x0000_0000;
-const STGM_SHARE_DENY_NONE: u32 = 0x0000_0040;
-const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
 const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FULLRES_PIXELS: u64 = 16_777_216;
 const MAX_FULLRES_EDGE: u32 = 16_384;
@@ -109,10 +108,6 @@ const MAX_PREVIEW_LINES: usize = 1200;
 
 const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
 const IID_ISHELLITEMIMAGEFACTORY: GUID = GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
-const IID_IPREVIEW_HANDLER: GUID = GUID::from_u128(0x8895b1c6_b41f_4c1c_a562_0d564250836f);
-const IID_IINITIALIZE_WITH_FILE: GUID = GUID::from_u128(0xb7d14566_0509_4cce_a71f_0a554233bd9b);
-const IID_IINITIALIZE_WITH_STREAM: GUID = GUID::from_u128(0xb824b49d_22ac_4161_ac8a_9916e8fa3f7f);
-const IID_IINITIALIZE_WITH_ITEM: GUID = GUID::from_u128(0x7f73be3f_fb79_493c_a6c7_7ee14e245841);
 
 #[repr(C)]
 struct IUnknownVtbl {
@@ -136,39 +131,6 @@ struct IShellItemImageFactoryVtbl {
         flags: i32,
         phbm: *mut HBITMAP,
     ) -> i32,
-}
-
-#[repr(C)]
-struct IPreviewHandlerVtbl {
-    base: IUnknownVtbl,
-    set_window: unsafe extern "system" fn(this: *mut c_void, hwnd: HWND, prc: *const RECT) -> i32,
-    set_rect: unsafe extern "system" fn(this: *mut c_void, prc: *const RECT) -> i32,
-    do_preview: unsafe extern "system" fn(this: *mut c_void) -> i32,
-    unload: unsafe extern "system" fn(this: *mut c_void) -> i32,
-    set_focus: unsafe extern "system" fn(this: *mut c_void) -> i32,
-    query_focus: unsafe extern "system" fn(this: *mut c_void, phwnd: *mut HWND) -> i32,
-    translate_accelerator: unsafe extern "system" fn(this: *mut c_void, pmsg: *const c_void) -> i32,
-}
-
-#[repr(C)]
-struct IInitializeWithFileVtbl {
-    base: IUnknownVtbl,
-    initialize:
-        unsafe extern "system" fn(this: *mut c_void, psz_file_path: PCWSTR, grf_mode: u32) -> i32,
-}
-
-#[repr(C)]
-struct IInitializeWithStreamVtbl {
-    base: IUnknownVtbl,
-    initialize:
-        unsafe extern "system" fn(this: *mut c_void, pstream: *mut c_void, grf_mode: u32) -> i32,
-}
-
-#[repr(C)]
-struct IInitializeWithItemVtbl {
-    base: IUnknownVtbl,
-    initialize:
-        unsafe extern "system" fn(this: *mut c_void, psi: *mut c_void, grf_mode: u32) -> i32,
 }
 
 unsafe fn com_release(ptr: *mut c_void) {
@@ -1392,7 +1354,7 @@ fn load_shell_thumbnail(path: &Path, target_px: i32, allow_icon_fallback: bool) 
     }
 }
 
-pub fn lookup_preview_handler_clsid(path: &Path) -> Option<GUID> {
+fn lookup_preview_handler_clsid_string(path: &Path) -> Option<String> {
     let ext = path.extension().and_then(|s| s.to_str())?;
     if ext.is_empty() {
         return None;
@@ -1416,147 +1378,15 @@ pub fn lookup_preview_handler_clsid(path: &Path) -> Option<GUID> {
         }
         let mut guid = GUID::from_u128(0);
         if CLSIDFromString(buf.as_ptr(), &mut guid) >= 0 {
-            Some(guid)
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
         } else {
             None
-        }
-    }
-}
-
-struct ShellPreviewHost {
-    handler: *mut c_void,
-}
-
-impl ShellPreviewHost {
-    unsafe fn open(
-        hwnd_host: HWND,
-        rc: RECT,
-        path: &Path,
-        clsid: &GUID,
-        focus_guard_root: HWND,
-    ) -> Option<Self> {
-        let prev_focus = GetFocus();
-        let mut ph: *mut c_void = null_mut();
-        let mut hr = CoCreateInstance(
-            clsid,
-            null_mut(),
-            CLSCTX_LOCAL_SERVER,
-            &IID_IPREVIEW_HANDLER,
-            &mut ph,
-        );
-        if (hr == REGDB_E_CLASSNOTREG || hr < 0 || ph.is_null())
-            && (hr == REGDB_E_CLASSNOTREG || ph.is_null())
-        {
-            hr = CoCreateInstance(
-                clsid,
-                null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_IPREVIEW_HANDLER,
-                &mut ph,
-            );
-        }
-        if hr < 0 || ph.is_null() {
-            return None;
-        }
-
-        let wpath = wide(&path.to_string_lossy());
-        let mut initialized = false;
-
-        let init_file = com_qi(ph, &IID_IINITIALIZE_WITH_FILE);
-        if !init_file.is_null() {
-            let vtbl = &*(*(init_file as *const *const IInitializeWithFileVtbl));
-            initialized = (vtbl.initialize)(init_file, wpath.as_ptr(), STGM_READ) >= 0;
-            com_release(init_file);
-        }
-
-        if !initialized {
-            let init_stream = com_qi(ph, &IID_IINITIALIZE_WITH_STREAM);
-            if !init_stream.is_null() {
-                let mut pstm: *mut c_void = null_mut();
-                if SHCreateStreamOnFileEx(
-                    wpath.as_ptr(),
-                    STGM_READ | STGM_SHARE_DENY_NONE,
-                    0,
-                    0,
-                    null_mut(),
-                    &mut pstm,
-                ) >= 0
-                    && !pstm.is_null()
-                {
-                    let vtbl = &*(*(init_stream as *const *const IInitializeWithStreamVtbl));
-                    initialized = (vtbl.initialize)(init_stream, pstm, STGM_READ) >= 0;
-                    com_release(pstm);
-                }
-                com_release(init_stream);
-            }
-        }
-
-        if !initialized {
-            let init_item = com_qi(ph, &IID_IINITIALIZE_WITH_ITEM);
-            if !init_item.is_null() {
-                let mut psi: *mut c_void = null_mut();
-                if SHCreateItemFromParsingName(
-                    wpath.as_ptr(),
-                    null_mut(),
-                    &IID_ISHELLITEM,
-                    &mut psi,
-                ) >= 0
-                    && !psi.is_null()
-                {
-                    let vtbl = &*(*(init_item as *const *const IInitializeWithItemVtbl));
-                    initialized = (vtbl.initialize)(init_item, psi, STGM_READ) >= 0;
-                    com_release(psi);
-                }
-                com_release(init_item);
-            }
-        }
-
-        if !initialized {
-            com_release(ph);
-            return None;
-        }
-
-        let vtbl = &*(*(ph as *const *const IPreviewHandlerVtbl));
-        let hr_sw = (vtbl.set_window)(ph, hwnd_host, &rc);
-        let hr_dp = if hr_sw >= 0 { (vtbl.do_preview)(ph) } else { hr_sw };
-
-        if !prev_focus.is_null() && !focus_guard_root.is_null() {
-            let cur = GetFocus();
-            if cur != prev_focus {
-                SetFocus(prev_focus);
-            }
-        }
-
-        if hr_dp < 0 {
-            let _ = (vtbl.unload)(ph);
-            com_release(ph);
-            return None;
-        }
-
-        Some(Self { handler: ph })
-    }
-
-    unsafe fn resize(&self, rc: RECT) {
-        if !self.handler.is_null() {
-            let vtbl = &*(*(self.handler as *const *const IPreviewHandlerVtbl));
-            let _ = (vtbl.set_rect)(self.handler, &rc);
-        }
-    }
-
-    unsafe fn unload(&mut self) {
-        if !self.handler.is_null() {
-            let vtbl = &*(*(self.handler as *const *const IPreviewHandlerVtbl));
-            let _ = (vtbl.unload)(self.handler);
-            com_release(self.handler);
-            self.handler = null_mut();
-        }
-    }
-}
-
-impl Drop for ShellPreviewHost {
-    fn drop(&mut self) {
-        unsafe {
-            self.unload();
         }
     }
 }
@@ -2104,7 +1934,12 @@ struct PaneState {
     current_mtime: i64,
     mode_override: PreviewModeOverride,
     shell_available: bool,
-    shell_host: Option<ShellPreviewHost>,
+    shell_mgr: Option<ShellPreviewManager>,
+    shell_pending_gen: Option<u64>,
+    shell_active_gen: Option<u64>,
+    shell_prev_focus: HWND,
+    shell_notice: Option<String>,
+    clsid_breaker: ClsidCircuitBreaker,
     content: PreviewContent,
     visual_rows: Vec<VisualCodeRow>,
     word_wrap: bool,
@@ -2139,6 +1974,10 @@ struct PaneState {
     txt_shell_lbl: String,
     txt_builtin_lbl: String,
     txt_folder_lbl: String,
+    txt_shell_loading: String,
+    txt_shell_timeout: String,
+    txt_shell_crashed: String,
+    txt_shell_circuit_open: String,
     is_zh: bool,
     sc_flip_dock: String,
     sc_close_preview: String,
@@ -2172,8 +2011,8 @@ impl Drop for PaneState {
         self.img_view.clear_buffers();
         unsafe {
             release_back_buffer(self);
-            if let Some(mut sh) = self.shell_host.take() {
-                sh.unload();
+            if let Some(mgr) = self.shell_mgr.take() {
+                mgr.shutdown_fast(Duration::from_millis(100));
             }
             for f in [
                 &mut self.font_ui,
@@ -2239,15 +2078,26 @@ fn token_color(kind: TokenKind, dark: bool) -> u32 {
     }
 }
 
+fn has_shell_notice_bar(st: &PaneState) -> bool {
+    st.shell_notice.is_some()
+        && !matches!(st.content, PreviewContent::ShellActive { .. } | PreviewContent::Empty)
+}
+
 unsafe fn pane_body_rect(st: &PaneState) -> RECT {
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(st.hwnd, &mut rc);
     let hdr_h = scale(36, st.dpi);
+    let notice_h = if has_shell_notice_bar(st) {
+        scale(24, st.dpi)
+    } else {
+        0
+    };
+    let top = hdr_h + notice_h;
     RECT {
         left: 0,
-        top: hdr_h,
+        top,
         right: rc.right,
-        bottom: rc.bottom.max(hdr_h),
+        bottom: rc.bottom.max(top),
     }
 }
 
@@ -2699,9 +2549,14 @@ unsafe fn paint_pane(st: &mut PaneState) {
         fill_pill(&st.btn_wrap_rect, w_bg);
     }
     if is_image {
+        let notice_h = if has_shell_notice_bar(st) {
+            scale(24, dpi)
+        } else {
+            0
+        };
         let est_vp = RECT {
             left: scale(4, dpi),
-            top: hdr_h + scale(4, dpi),
+            top: hdr_h + notice_h + scale(4, dpi),
             right: (w - scale(4, dpi)).max(scale(4, dpi) + 1),
             bottom: (h - scale(28, dpi)).max(hdr_h + scale(5, dpi)),
         };
@@ -2919,11 +2774,56 @@ unsafe fn paint_pane(st: &mut PaneState) {
     }
 
     // Body rendering (only when Shell HWND is hidden)
+    let notice_h = if has_shell_notice_bar(st) {
+        scale(24, dpi)
+    } else {
+        0
+    };
+    if notice_h > 0 {
+        if let Some(msg) = &st.shell_notice {
+            let n_bg = if st.dark { rgb(56, 42, 18) } else { rgb(255, 244, 214) };
+            let n_fg = if st.dark { rgb(247, 198, 92) } else { rgb(146, 90, 0) };
+            let n_rc = RECT {
+                left: 0,
+                top: hdr_h,
+                right: w,
+                bottom: hdr_h + notice_h,
+            };
+            let b_n = CreateSolidBrush(n_bg);
+            FillRect(hdc, &n_rc, b_n);
+            DeleteObject(b_n as _);
+
+            let pen_n = CreatePen(PS_SOLID, 1, border_col);
+            let old_pn = SelectObject(hdc, pen_n as _);
+            MoveToEx(hdc, 0, hdr_h + notice_h - 1, null_mut());
+            LineTo(hdc, w, hdr_h + notice_h - 1);
+            SelectObject(hdc, old_pn);
+            DeleteObject(pen_n as _);
+
+            SelectObject(hdc, st.font_micro as _);
+            SetTextColor(hdc, n_fg);
+            let mut trc = RECT {
+                left: pad,
+                top: hdr_h,
+                right: (w - pad).max(pad),
+                bottom: hdr_h + notice_h,
+            };
+            let wn = wide(msg);
+            DrawTextW(
+                hdc,
+                wn.as_ptr(),
+                (wn.len() - 1) as i32,
+                &mut trc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+    }
+    let body_top = hdr_h + notice_h;
     let body = RECT {
         left: 0,
-        top: hdr_h,
+        top: body_top,
         right: w,
-        bottom: h.max(hdr_h),
+        bottom: h.max(body_top),
     };
     let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     if !matches!(st.content, PreviewContent::Video(_)) {
@@ -2942,7 +2842,11 @@ unsafe fn paint_pane(st: &mut PaneState) {
             SelectObject(hdc, st.font_ui as _);
             SetTextColor(hdc, fg_muted);
             let msg = if matches!(st.content, PreviewContent::Loading) {
-                &st.txt_loading
+                if st.shell_pending_gen.is_some() {
+                    &st.txt_shell_loading
+                } else {
+                    &st.txt_loading
+                }
             } else {
                 &st.txt_empty
             };
@@ -4030,6 +3934,104 @@ unsafe fn preview_pane_wnd_proc_inner(
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_SHELL_PREVIEW_EVENT => {
+            if lparam != 0 {
+                let raw_ptr = lparam as *mut ShellPreviewEvent;
+                let Ok(mut st_ref) = rc.try_borrow_mut() else {
+                    if PostMessageW(hwnd, WM_SHELL_PREVIEW_EVENT, wparam, lparam) == 0 {
+                        drop(Box::from_raw(raw_ptr));
+                    }
+                    return 0;
+                };
+                let ev = *Box::from_raw(raw_ptr);
+                let st = &mut *st_ref;
+                if st.destroyed || ev.gen() != st.gen_slot.load(Ordering::Acquire) {
+                    return 0;
+                }
+                match ev {
+                    ShellPreviewEvent::Loaded {
+                        gen,
+                        clsid,
+                        requested_w,
+                        requested_h,
+                    } => {
+                        st.clsid_breaker.record_success(&clsid);
+                        st.shell_pending_gen = None;
+                        st.shell_active_gen = Some(gen);
+                        st.shell_notice = None;
+                        st.content = PreviewContent::ShellActive {
+                            handler_name: String::from("Windows Preview"),
+                        };
+                        let b = pane_body_rect(st);
+                        let bw = (b.right - b.left).max(1);
+                        let bh = (b.bottom - b.top).max(1);
+                        let hwnd_sh = st.hwnd_shell_host;
+                        if !hwnd_sh.is_null() {
+                            SetWindowPos(
+                                hwnd_sh,
+                                null_mut(),
+                                b.left,
+                                b.top,
+                                bw,
+                                bh,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                            );
+                            ShowWindowAsync(hwnd_sh, SW_SHOW);
+                        }
+                        if bw != requested_w || bh != requested_h {
+                            if let Some(mgr) = &st.shell_mgr {
+                                mgr.request_resize(gen, bw, bh);
+                            }
+                        }
+                        if GetForegroundWindow() == st.owner {
+                            let cur = GetFocus();
+                            let lost_into_host = !hwnd_sh.is_null()
+                                && (cur.is_null() || cur == hwnd_sh || IsChild(hwnd_sh, cur) != 0);
+                            if lost_into_host
+                                && !st.shell_prev_focus.is_null()
+                                && IsWindow(st.shell_prev_focus) != 0
+                            {
+                                SetFocus(st.shell_prev_focus);
+                            }
+                        }
+                        sync_pane_scrollbar(st);
+                        InvalidateRect(st.hwnd, null(), 0);
+                    }
+                    ShellPreviewEvent::TimedOut { gen, clsid } => {
+                        st.shell_pending_gen = None;
+                        st.shell_active_gen = None;
+                        st.clsid_breaker.record_timeout(&clsid, Instant::now());
+                        st.shell_notice = Some(st.txt_shell_timeout.clone());
+                        if !st.hwnd_shell_host.is_null() {
+                            ShowWindowAsync(st.hwnd_shell_host, SW_HIDE);
+                        }
+                        dispatch_builtin_preview(st, gen);
+                    }
+                    ShellPreviewEvent::CrashedOrHung { gen, clsid } => {
+                        st.shell_pending_gen = None;
+                        st.shell_active_gen = None;
+                        if let Some(cid) = clsid {
+                            st.clsid_breaker.record_timeout(&cid, Instant::now());
+                        }
+                        st.shell_notice = Some(st.txt_shell_crashed.clone());
+                        if !st.hwnd_shell_host.is_null() {
+                            ShowWindowAsync(st.hwnd_shell_host, SW_HIDE);
+                        }
+                        dispatch_builtin_preview(st, gen);
+                    }
+                    ShellPreviewEvent::Failed { gen, .. } => {
+                        st.shell_pending_gen = None;
+                        st.shell_active_gen = None;
+                        st.shell_notice = None;
+                        if !st.hwnd_shell_host.is_null() {
+                            ShowWindowAsync(st.hwnd_shell_host, SW_HIDE);
+                        }
+                        dispatch_builtin_preview(st, gen);
+                    }
+                }
+            }
+            0
+        }
         WM_PAINT => {
             let Ok(mut st) = rc.try_borrow_mut() else {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -4055,9 +4057,17 @@ unsafe fn preview_pane_wnd_proc_inner(
             let bw = (b.right - b.left).max(1);
             let bh = (b.bottom - b.top).max(1);
             if !st.hwnd_shell_host.is_null() {
-                MoveWindow(st.hwnd_shell_host, b.left, b.top, bw, bh, 1);
-                if let Some(sh) = &st.shell_host {
-                    sh.resize(RECT { left: 0, top: 0, right: bw, bottom: bh });
+                SetWindowPos(
+                    st.hwnd_shell_host,
+                    null_mut(),
+                    b.left,
+                    b.top,
+                    bw,
+                    bh,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+                if let (Some(mgr), Some(gen)) = (&st.shell_mgr, st.shell_active_gen) {
+                    mgr.request_resize(gen, bw, bh);
                 }
             }
             hide_pane_tip(&mut st);
@@ -4952,13 +4962,15 @@ unsafe fn preview_pane_wnd_proc_inner(
             0
         }
         WM_DESTROY => {
-            let old_sh = if let Ok(mut st) = rc.try_borrow_mut() {
-                st.shell_host.take()
+            let old_mgr = if let Ok(mut st) = rc.try_borrow_mut() {
+                st.shell_pending_gen = None;
+                st.shell_active_gen = None;
+                st.shell_mgr.take()
             } else {
                 None
             };
-            if let Some(mut sh) = old_sh {
-                sh.unload();
+            if let Some(mgr) = old_mgr {
+                mgr.shutdown_fast(Duration::from_millis(150));
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -4966,7 +4978,7 @@ unsafe fn preview_pane_wnd_proc_inner(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = KillTimer(hwnd, TIMER_VID_FLASH);
             let _ = KillTimer(hwnd, TIMER_IMG_FLASH);
-            let (old_sh, tip_hwnd) = if let Ok(mut st_ref) = rc.try_borrow_mut() {
+            let (old_mgr, tip_hwnd) = if let Ok(mut st_ref) = rc.try_borrow_mut() {
                 let st = &mut *st_ref;
                 st.destroyed = true;
                 st.video_ctrl.shutdown();
@@ -4983,17 +4995,19 @@ unsafe fn preview_pane_wnd_proc_inner(
                         *f = null_mut();
                     }
                 }
-                let sh = st.shell_host.take();
+                st.shell_pending_gen = None;
+                st.shell_active_gen = None;
+                let mgr = st.shell_mgr.take();
                 let tip = st.hwnd_tip;
                 st.hwnd_tip = null_mut();
                 st.hwnd = null_mut();
                 st.hwnd_shell_host = null_mut();
-                (sh, tip)
+                (mgr, tip)
             } else {
                 (None, null_mut())
             };
-            if let Some(mut sh) = old_sh {
-                sh.unload();
+            if let Some(mgr) = old_mgr {
+                mgr.shutdown_fast(Duration::from_millis(100));
             }
             if !tip_hwnd.is_null() {
                 DestroyWindow(tip_hwnd);
@@ -5023,6 +5037,42 @@ unsafe fn is_cursor_inside_pane(hwnd: HWND) -> bool {
     pt_in_rect(&cr, pt)
 }
 
+unsafe fn dispatch_builtin_preview(st: &mut PaneState, gen: u64) {
+    let Some(path) = st.current_path.clone() else {
+        return;
+    };
+    let is_dir = st.current_is_dir;
+    let size = st.current_size;
+    let max_text_kb = st.cfg_max_text_kb;
+    let kind = classify_preview_kind(&path, is_dir);
+    let b = pane_body_rect(st);
+    let max_dim = ((b.right - b.left).max(b.bottom - b.top).clamp(256, 1280)) as u32;
+    st.content = PreviewContent::Loading;
+    sync_pane_scrollbar(st);
+    InvalidateRect(st.hwnd, null(), 0);
+
+    if kind == PreviewKind::Video {
+        st.video_ctrl.open(
+            gen,
+            path,
+            max_dim.min(960),
+            st.vid_muted,
+            st.vid_speed,
+        );
+        return;
+    }
+
+    let _ = st.tx.send(PreviewWorkerMsg::Load(PreviewWorkerReq {
+        gen,
+        path,
+        is_dir,
+        size,
+        max_dim,
+        max_text_kb,
+        shell_available: st.shell_available,
+    }));
+}
+
 unsafe fn start_preview_load(
     rc: &Rc<RefCell<PaneState>>,
     path: &Path,
@@ -5033,135 +5083,111 @@ unsafe fn start_preview_load(
 ) {
     let (is_dir, size, mtime) = meta;
     let clsid = if !is_dir {
-        lookup_preview_handler_clsid(path)
+        lookup_preview_handler_clsid_string(path)
     } else {
         None
     };
-
-    let (old_sh, hwnd_sh, owner, try_shell, gen, body_rc, hwnd_pane) = {
-        let Ok(mut st) = rc.try_borrow_mut() else {
-            return;
-        };
-        if st.destroyed {
-            return;
-        }
-        st.cfg_shell_enabled = shell_enabled;
-        st.cfg_max_text_kb = max_text_kb;
-
-        if !force_reload && st.current_path.as_deref() == Some(path) && st.current_is_dir == is_dir {
-            return;
-        }
-
-        hide_pane_tip(&mut st);
-        st.video_ctrl.close();
-        st.vid_scrubbing = false;
-        st.vid_scrub_preview_hns = None;
-        st.vid_hot_btn = None;
-        st.vid_hot_scrub = false;
-        st.vid_mouse_inside = is_cursor_inside_pane(st.hwnd);
-        st.visual_rows.clear();
-        st.sel_anchor = None;
-        st.sel_caret = None;
-        st.sel_dragging = false;
-        st.img_view.reset_for_new_image();
-
-        let old_sh = st.shell_host.take();
-        if !force_reload {
-            st.mode_override = PreviewModeOverride::Auto;
-        }
-        st.current_path = Some(path.to_path_buf());
-        st.current_is_dir = is_dir;
-        st.current_size = size;
-        st.current_mtime = mtime;
-        st.scroll_line = 0;
-
-        let gen = st.gen_slot.fetch_add(1, Ordering::AcqRel) + 1;
-        let kind = classify_preview_kind(path, is_dir);
-        st.shell_available = clsid.is_some();
-
-        let try_shell = match st.mode_override {
-            PreviewModeOverride::ForceShell => clsid.is_some(),
-            PreviewModeOverride::ForceBuiltin => false,
-            PreviewModeOverride::Auto => shell_enabled && kind == PreviewKind::ShellDoc && clsid.is_some(),
-        };
-        let b = pane_body_rect(&st);
-        (old_sh, st.hwnd_shell_host, st.owner, try_shell, gen, b, st.hwnd)
-    };
-
-    if let Some(mut sh) = old_sh {
-        sh.unload();
-    }
-    if !hwnd_sh.is_null() {
-        ShowWindow(hwnd_sh, SW_HIDE);
-    }
-
-    if try_shell {
-        if let Some(cid) = clsid {
-            let bw = (body_rc.right - body_rc.left).max(1);
-            let bh = (body_rc.bottom - body_rc.top).max(1);
-            if !hwnd_sh.is_null() {
-                MoveWindow(hwnd_sh, body_rc.left, body_rc.top, bw, bh, 1);
-                ShowWindow(hwnd_sh, SW_SHOW);
-            }
-            let rc_host = RECT { left: 0, top: 0, right: bw, bottom: bh };
-            if let Some(mut sh) = ShellPreviewHost::open(hwnd_sh, rc_host, path, &cid, owner) {
-                let Ok(mut st) = rc.try_borrow_mut() else {
-                    sh.unload();
-                    return;
-                };
-                if st.destroyed || st.gen_slot.load(Ordering::Acquire) != gen {
-                    drop(st);
-                    sh.unload();
-                    return;
-                }
-                st.shell_host = Some(sh);
-                st.content = PreviewContent::ShellActive {
-                    handler_name: String::from("Windows Preview"),
-                };
-                sync_pane_scrollbar(&mut st);
-                InvalidateRect(st.hwnd, null(), 0);
-                return;
-            }
-            if !hwnd_sh.is_null() {
-                ShowWindow(hwnd_sh, SW_HIDE);
-            }
-        }
-    }
 
     let Ok(mut st_ref) = rc.try_borrow_mut() else {
         return;
     };
     let st = &mut *st_ref;
-    if st.destroyed || st.gen_slot.load(Ordering::Acquire) != gen {
+    if st.destroyed {
         return;
     }
+    st.cfg_shell_enabled = shell_enabled;
+    st.cfg_max_text_kb = max_text_kb;
+
+    if !force_reload && st.current_path.as_deref() == Some(path) && st.current_is_dir == is_dir {
+        return;
+    }
+
+    hide_pane_tip(st);
+    st.video_ctrl.close();
+    st.vid_scrubbing = false;
+    st.vid_scrub_preview_hns = None;
+    st.vid_hot_btn = None;
+    st.vid_hot_scrub = false;
+    st.vid_mouse_inside = is_cursor_inside_pane(st.hwnd);
+    st.visual_rows.clear();
+    st.sel_anchor = None;
+    st.sel_caret = None;
+    st.sel_dragging = false;
+    st.img_view.reset_for_new_image();
+
+    let prev_shell_busy =
+        st.shell_active_gen.take().is_some() || st.shell_pending_gen.take().is_some();
+    st.shell_notice = None;
+    if !force_reload {
+        st.mode_override = PreviewModeOverride::Auto;
+    }
+    st.current_path = Some(path.to_path_buf());
+    st.current_is_dir = is_dir;
+    st.current_size = size;
+    st.current_mtime = mtime;
+    st.scroll_line = 0;
+
+    let gen = st.gen_slot.fetch_add(1, Ordering::AcqRel) + 1;
     let kind = classify_preview_kind(path, is_dir);
-    let b = pane_body_rect(st);
-    let max_dim = ((b.right - b.left).max(b.bottom - b.top).clamp(256, 1280)) as u32;
-    st.content = PreviewContent::Loading;
-    sync_pane_scrollbar(st);
-    InvalidateRect(hwnd_pane, null(), 0);
+    st.shell_available = clsid.is_some();
 
-    if kind == PreviewKind::Video && !try_shell {
-        st.video_ctrl.open(
-            gen,
-            path.to_path_buf(),
-            max_dim.min(960),
-            st.vid_muted,
-            st.vid_speed,
-        );
-        return;
+    let try_shell = match st.mode_override {
+        PreviewModeOverride::ForceShell => clsid.is_some(),
+        PreviewModeOverride::ForceBuiltin => false,
+        PreviewModeOverride::Auto => shell_enabled && kind == PreviewKind::ShellDoc && clsid.is_some(),
+    };
+    let hwnd_sh = st.hwnd_shell_host;
+    if !hwnd_sh.is_null() {
+        ShowWindowAsync(hwnd_sh, SW_HIDE);
     }
 
-    let _ = st.tx.send(PreviewWorkerMsg::Load(PreviewWorkerReq {
-        gen,
-        path: path.to_path_buf(),
-        is_dir,
-        size,
-        max_dim,
-        max_text_kb,
-        shell_available: st.shell_available,
-    }));
+    if try_shell {
+        if let Some(cid) = clsid {
+            let force_retry = st.mode_override == PreviewModeOverride::ForceShell;
+            if !force_retry && st.clsid_breaker.is_open(&cid, Instant::now()) {
+                if prev_shell_busy {
+                    if let Some(mgr) = &st.shell_mgr {
+                        mgr.request_unload(gen);
+                    }
+                }
+                st.shell_notice = Some(st.txt_shell_circuit_open.clone());
+            } else {
+                let b = pane_body_rect(st);
+                let bw = (b.right - b.left).max(1);
+                let bh = (b.bottom - b.top).max(1);
+                if !hwnd_sh.is_null() {
+                    SetWindowPos(
+                        hwnd_sh,
+                        null_mut(),
+                        b.left,
+                        b.top,
+                        bw,
+                        bh,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    );
+                }
+                st.shell_prev_focus = if GetForegroundWindow() == st.owner {
+                    GetFocus()
+                } else {
+                    null_mut()
+                };
+                st.shell_pending_gen = Some(gen);
+                st.content = PreviewContent::Loading;
+                sync_pane_scrollbar(st);
+                InvalidateRect(st.hwnd, null(), 0);
+                if let Some(mgr) = &st.shell_mgr {
+                    mgr.request_load(gen, hwnd_sh, bw, bh, path.to_path_buf(), cid);
+                }
+                return;
+            }
+        }
+    } else if prev_shell_busy {
+        if let Some(mgr) = &st.shell_mgr {
+            mgr.request_unload(gen);
+        }
+    }
+
+    dispatch_builtin_preview(st, gen);
 }
 
 pub struct PreviewPane {
@@ -5250,7 +5276,12 @@ impl PreviewPane {
                 current_mtime: 0,
                 mode_override: PreviewModeOverride::Auto,
                 shell_available: false,
-                shell_host: None,
+                shell_mgr: None,
+                shell_pending_gen: None,
+                shell_active_gen: None,
+                shell_prev_focus: null_mut(),
+                shell_notice: None,
+                clsid_breaker: ClsidCircuitBreaker::default(),
                 content: PreviewContent::Empty,
                 visual_rows: Vec::new(),
                 word_wrap,
@@ -5285,6 +5316,10 @@ impl PreviewPane {
                 txt_shell_lbl: i18n.t("preview.btn.shell").to_string(),
                 txt_builtin_lbl: i18n.t("preview.btn.builtin").to_string(),
                 txt_folder_lbl: i18n.t("preview.folder").to_string(),
+                txt_shell_loading: i18n.t("preview.shell.loading").to_string(),
+                txt_shell_timeout: i18n.t("preview.shell.timeout").to_string(),
+                txt_shell_crashed: i18n.t("preview.shell.crashed").to_string(),
+                txt_shell_circuit_open: i18n.t("preview.shell.circuit_open").to_string(),
                 is_zh: i18n.lang_code().starts_with("zh"),
                 sc_flip_dock: flip_shortcut.to_string(),
                 sc_close_preview: close_shortcut.to_string(),
@@ -5395,6 +5430,7 @@ impl PreviewPane {
                 st.hwnd = hwnd;
                 st.hwnd_tip = htip;
                 st.hwnd_shell_host = hhost;
+                st.shell_mgr = Some(ShellPreviewManager::new(hwnd));
             }
             Some(Self { state: rc })
         }
@@ -5520,6 +5556,10 @@ impl PreviewPane {
                 st.txt_shell_lbl = i18n.t("preview.btn.shell").to_string();
                 st.txt_builtin_lbl = i18n.t("preview.btn.builtin").to_string();
                 st.txt_folder_lbl = i18n.t("preview.folder").to_string();
+                st.txt_shell_loading = i18n.t("preview.shell.loading").to_string();
+                st.txt_shell_timeout = i18n.t("preview.shell.timeout").to_string();
+                st.txt_shell_crashed = i18n.t("preview.shell.crashed").to_string();
+                st.txt_shell_circuit_open = i18n.t("preview.shell.circuit_open").to_string();
                 st.is_zh = i18n.lang_code().starts_with("zh");
                 if matches!(st.content, PreviewContent::Code { .. }) {
                     rebuild_visual_rows(&mut st);
@@ -5610,7 +5650,7 @@ impl PreviewPane {
                 (st.hwnd_shell_host, st.hwnd)
             };
             if !hwnd_sh.is_null() {
-                ShowWindow(hwnd_sh, SW_HIDE);
+                ShowWindowAsync(hwnd_sh, SW_HIDE);
             }
             if !hwnd_pane.is_null() {
                 InvalidateRect(hwnd_pane, null(), 0);
@@ -5620,7 +5660,7 @@ impl PreviewPane {
 
     pub fn unload_and_clear(&mut self) {
         unsafe {
-            let (old_sh, hwnd_sh) = {
+            let hwnd_sh = {
                 let Ok(mut st) = self.state.try_borrow_mut() else {
                     return;
                 };
@@ -5631,7 +5671,7 @@ impl PreviewPane {
                     let _ = KillTimer(st.hwnd, TIMER_VID_FLASH);
                     let _ = KillTimer(st.hwnd, TIMER_IMG_FLASH);
                 }
-                st.gen_slot.fetch_add(1, Ordering::AcqRel);
+                let next_gen = st.gen_slot.fetch_add(1, Ordering::AcqRel) + 1;
                 st.video_ctrl.close();
                 st.img_view.clear_buffers();
                 st.vid_scrubbing = false;
@@ -5639,7 +5679,14 @@ impl PreviewPane {
                 st.vid_hot_btn = None;
                 st.vid_hot_scrub = false;
                 st.vid_mouse_inside = is_cursor_inside_pane(st.hwnd);
-                let old_sh = st.shell_host.take();
+                let had_shell =
+                    st.shell_active_gen.take().is_some() || st.shell_pending_gen.take().is_some();
+                st.shell_notice = None;
+                if had_shell {
+                    if let Some(mgr) = &st.shell_mgr {
+                        mgr.request_unload(next_gen);
+                    }
+                }
                 hide_pane_tip(&mut st);
                 st.current_path = None;
                 st.shell_available = false;
@@ -5651,13 +5698,10 @@ impl PreviewPane {
                 st.sel_dragging = false;
                 st.content = PreviewContent::Empty;
                 release_back_buffer(&mut st);
-                (old_sh, st.hwnd_shell_host)
+                st.hwnd_shell_host
             };
-            if let Some(mut sh) = old_sh {
-                sh.unload();
-            }
             if !hwnd_sh.is_null() {
-                ShowWindow(hwnd_sh, SW_HIDE);
+                ShowWindowAsync(hwnd_sh, SW_HIDE);
             }
             if let Ok(mut st) = self.state.try_borrow_mut() {
                 if !st.destroyed {
@@ -5673,6 +5717,9 @@ impl PreviewPane {
         if let Ok(mut st) = self.state.try_borrow_mut() {
             if !st.destroyed {
                 st.video_ctrl.shutdown();
+                if let Some(mgr) = &st.shell_mgr {
+                    mgr.shutdown_async();
+                }
                 let _ = st.tx.send(PreviewWorkerMsg::Reclaim);
             }
         }
