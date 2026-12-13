@@ -203,10 +203,10 @@ use shell_menu::{
 };
 use theme::{
     apply_combobox_theme, apply_control_theme, apply_listview_theme, apply_window_dark_mode,
-    create_micro_font_bold, create_pinyin_font, create_ui_font_family_bold_sized,
-    create_ui_font_family_sized, disable_ime_for_window, enable_dark_menus,
-    enable_dpi_awareness, is_system_dark_mode, load_app_icon, load_mono_icon, rgb, scale,
-    set_header_sort_arrow, set_window_topmost, wide, window_dpi, ThemePalette,
+    apply_window_title_update_accent, create_micro_font_bold, create_pinyin_font,
+    create_ui_font_family_bold_sized, create_ui_font_family_sized, disable_ime_for_window,
+    enable_dark_menus, enable_dpi_awareness, is_system_dark_mode, load_app_icon, load_mono_icon,
+    rgb, scale, set_header_sort_arrow, set_window_topmost, wide, window_dpi, ThemePalette,
 };
 use tray::{
     TrayHandle, CMD_TRAY_EXIT, CMD_TRAY_SHOW, HOTKEY_APP_TOGGLE_ID, HOTKEY_NEW_ID, HOTKEY_SHOW_ID,
@@ -1055,6 +1055,7 @@ struct GuiState {
     update_btn_tracking: bool,
     available_update: Option<updater::ReleaseInfo>,
     update_check_in_flight: bool,
+    last_update_check_at: Option<std::time::Instant>,
     pending_restart_exe: Option<PathBuf>,
     pending_elevate_restart: bool,
     active_date_tag_label: Option<String>,
@@ -1139,7 +1140,7 @@ impl GuiState {
             self.brush_hdr_border = CreateSolidBrush(self.pal.header_border);
         }
         self.sync_chrome();
-        apply_window_dark_mode(self.hwnd_main, self.dark);
+        apply_window_title_update_accent(self.hwnd_main, self.dark, self.available_update.is_some());
         apply_listview_theme(self.hwnd_list, self.dark, &self.pal);
         apply_control_theme(self.hwnd_edit, self.dark);
         apply_combobox_theme(self.hwnd_filter, self.dark);
@@ -1778,6 +1779,68 @@ fn resolve_configured_index_path(cfg: &AppConfig) -> Option<PathBuf> {
         Some(p)
     } else {
         Some(p.join("index.lthg"))
+    }
+}
+
+const UPDATE_INITIAL_DELAY_MS: u32 = 4_000;
+const UPDATE_ERROR_RETRY_MS: u32 = 30 * 60 * 1_000;
+
+fn compute_next_update_check_delay_ms(
+    auto_check: bool,
+    interval_hours: u32,
+    last_outcome_err: bool,
+    initial: bool,
+) -> Option<u32> {
+    if !auto_check {
+        return None;
+    }
+    if initial {
+        return Some(UPDATE_INITIAL_DELAY_MS);
+    }
+    if interval_hours == 0 {
+        return None;
+    }
+    let period_ms = interval_hours.clamp(1, 168) * 3_600_000;
+    if last_outcome_err {
+        Some(UPDATE_ERROR_RETRY_MS.min(period_ms))
+    } else {
+        Some(period_ms)
+    }
+}
+
+fn should_catchup_update_check(
+    auto_check: bool,
+    interval_hours: u32,
+    in_flight: bool,
+    last_check: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if !auto_check || interval_hours == 0 || in_flight {
+        return false;
+    }
+    let Some(prev) = last_check else {
+        return false;
+    };
+    now.saturating_duration_since(prev)
+        >= std::time::Duration::from_secs(u64::from(interval_hours.clamp(1, 168)) * 3600)
+}
+
+fn sync_update_check_timer(st: &GuiState, initial: bool, last_err: bool) {
+    if st.hwnd_main.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(st.hwnd_main, TIMER_UPDATE_CHECK);
+        if !st.smoke_test {
+            if let Some(delay_ms) = compute_next_update_check_delay_ms(
+                st.cfg.auto_check_updates,
+                st.cfg.update_check_interval_hours,
+                last_err,
+                initial,
+            ) {
+                SetTimer(st.hwnd_main, TIMER_UPDATE_CHECK, delay_ms, None);
+            }
+        }
     }
 }
 
@@ -2742,7 +2805,8 @@ fn update_window_title(st: &GuiState) {
         brand.push_str(&format!(" [{adm}]"));
     }
     if let Some(ref upd) = st.available_update {
-        brand.push_str(&format!("  [↑ {}]", upd.tag_name));
+        let banner = st.i18n.tf("upd.title.banner", &[("tag", &upd.tag_name)]);
+        brand.push_str(&format!("  •  {banner}"));
     }
     let title = if q.is_empty() && st.filter_idx == 0 {
         brand
@@ -3989,14 +4053,17 @@ unsafe fn layout_menubar_items(st: &mut GuiState) {
         let it = &mut st.menubar_items[idx];
         let label = it.display.trim();
         let text_w = if !hdc.is_null() && !label.is_empty() {
+            let bold_f = if !st.font_bold.is_null() { st.font_bold } else { st.font };
+            let prev_f = SelectObject(hdc, bold_f as _);
             let mut sz: SIZE = std::mem::zeroed();
             let ws = wide(label);
             GetTextExtentPoint32W(hdc, ws.as_ptr(), (ws.len() - 1) as i32, &mut sz);
+            SelectObject(hdc, prev_f);
             sz.cx
         } else {
-            scale(48, dpi)
+            scale(56, dpi)
         };
-        let badge_w = (text_w + scale(18, dpi)).max(scale(64, dpi));
+        let badge_w = (text_w + scale(28, dpi)).max(scale(78, dpi));
         let left = (right_cursor - badge_w).max(left_cursor + scale(4, dpi));
         let right = right_cursor;
         if right - left >= scale(40, dpi) {
@@ -4320,6 +4387,7 @@ unsafe extern "system" fn menubar_wnd_proc(
                         let is_open = st.menubar_open_idx == Some(idx);
                         let is_hot = st.menubar_hot_idx == Some(idx);
                         if it.cmd_id == Some(CMD_HELP_UPDATE_BADGE) {
+                            let badge_font = if !st.font_bold.is_null() { st.font_bold } else { st.font };
                             draw_update_badge_pill(
                                 mem_dc,
                                 &it.rect,
@@ -4328,7 +4396,7 @@ unsafe extern "system" fn menubar_wnd_proc(
                                 st.dark,
                                 is_hot || is_open,
                                 dpi,
-                                st.font,
+                                badge_font,
                             );
                             continue;
                         }
@@ -4430,6 +4498,23 @@ unsafe extern "system" fn menubar_wnd_proc(
                 }
                 0
             }
+            WM_SETCURSOR => {
+                if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                        let on_badge = app.state.try_borrow().ok().is_some_and(|st| {
+                            menubar_hit_test(&st.menubar_items, pt.x, pt.y).is_some_and(|idx| {
+                                st.menubar_items[idx].cmd_id == Some(CMD_HELP_UPDATE_BADGE)
+                            })
+                        });
+                        if on_badge {
+                            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                            return 1;
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }))
@@ -4503,17 +4588,18 @@ fn layout_children(st: &mut GuiState) {
         };
         let update_btn_w = if !st.hwnd_update_btn.is_null() && !st.cfg.show_menu_bar {
             if let Some(ref upd) = st.available_update {
-                let badge = format!("↑ {}", upd.tag_name);
+                let badge = st.i18n.tf("upd.badge.label", &[("tag", &upd.tag_name)]);
                 let mut sz: SIZE = std::mem::zeroed();
                 let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(st.hwnd_main);
                 if !hdc.is_null() {
-                    let old_f = SelectObject(hdc, st.font as _);
+                    let badge_font = if !st.font_bold.is_null() { st.font_bold } else { st.font };
+                    let old_f = SelectObject(hdc, badge_font as _);
                     let ws = wide(&badge);
                     GetTextExtentPoint32W(hdc, ws.as_ptr(), (ws.len() - 1) as i32, &mut sz);
                     SelectObject(hdc, old_f);
                     windows_sys::Win32::Graphics::Gdi::ReleaseDC(st.hwnd_main, hdc);
                 }
-                (sz.cx + scale(18, dpi)).max(scale(66, dpi))
+                (sz.cx + scale(28, dpi)).max(scale(82, dpi))
             } else {
                 0
             }
@@ -5387,7 +5473,8 @@ fn build_main_menu(
         AppendMenuW(menu, MF_POPUP, m_help as usize, wide(t("menu.help")).as_ptr());
 
         if let Some(tag) = update_tag {
-            let mut label = wide(&format!("  ↑ {tag}  "));
+            let badge_txt = i18n.tf("upd.badge.label", &[("tag", tag)]);
+            let mut label = wide(&format!("  {badge_txt}  "));
             let mut mii: MENUITEMINFOW = std::mem::zeroed();
             mii.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
             mii.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STRING;
@@ -5422,6 +5509,7 @@ fn rebuild_and_apply_menu(st: &mut GuiState) {
 fn apply_language_change(st: &mut GuiState) {
     st.i18n = I18n::load(&st.cfg.language);
     rebuild_and_apply_menu(st);
+    update_window_title(st);
 
     let col_keys = [
         "col.name",
@@ -9698,6 +9786,10 @@ unsafe extern "system" fn update_btn_subclass_proc(
             RemoveWindowSubclass(hwnd, Some(update_btn_subclass_proc), uid_subclass);
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
+        if msg == WM_SETCURSOR && (lparam & 0xFFFF) as u32 == HTCLIENT {
+            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            return 1;
+        }
         if let Some(app) = dialogs::clone_window_rc::<GuiApp>(GetParent(hwnd)) {
             let mut st = app.state.borrow_mut();
             match msg {
@@ -11329,6 +11421,19 @@ unsafe fn wnd_proc_inner(
                         st.sync_refresh_deferred = false;
                         trigger_live_refresh(&mut st);
                     }
+                    if !st.smoke_test
+                        && should_catchup_update_check(
+                            st.cfg.auto_check_updates,
+                            st.cfg.update_check_interval_hours,
+                            st.update_check_in_flight,
+                            st.last_update_check_at,
+                            std::time::Instant::now(),
+                        )
+                    {
+                        st.update_check_in_flight = true;
+                        st.last_update_check_at = Some(std::time::Instant::now());
+                        updater::spawn_update_check(hwnd, APP_VERSION, false);
+                    }
                     want_focus
                 } else {
                     st.inactive_since.get_or_insert_with(std::time::Instant::now);
@@ -11403,7 +11508,8 @@ unsafe fn wnd_proc_inner(
                 }
                 if dis.CtlID == ID_UPDATE_BTN as u32 {
                     if let Some(ref upd) = st.available_update {
-                        let label = format!("↑ {}", upd.tag_name);
+                        let label = st.i18n.tf("upd.badge.label", &[("tag", &upd.tag_name)]);
+                        let badge_font = if !st.font_bold.is_null() { st.font_bold } else { st.font };
                         draw_update_badge_pill(
                             dis.hDC,
                             &dis.rcItem,
@@ -11412,7 +11518,7 @@ unsafe fn wnd_proc_inner(
                             st.dark,
                             st.update_btn_hot,
                             dpi,
-                            st.font,
+                            badge_font,
                         );
                     }
                     return 1;
@@ -11703,7 +11809,10 @@ unsafe fn wnd_proc_inner(
                 KillTimer(hwnd, TIMER_UPDATE_CHECK);
                 if !st.smoke_test && !st.update_check_in_flight && st.cfg.auto_check_updates {
                     st.update_check_in_flight = true;
+                    st.last_update_check_at = Some(std::time::Instant::now());
                     updater::spawn_update_check(hwnd, APP_VERSION, false);
+                } else {
+                    sync_update_check_timer(&st, false, false);
                 }
             } else if wparam == TIMER_IDLE_RECLAIM {
                 KillTimer(hwnd, TIMER_IDLE_RECLAIM);
@@ -11950,6 +12059,10 @@ unsafe fn wnd_proc_inner(
                         let rescan_iv_changed = old_cfg.folder_rescan_interval_mins
                             != new_cfg.folder_rescan_interval_mins
                             || old_cfg.custom_folders != new_cfg.custom_folders;
+                        let update_cfg_changed = old_cfg.auto_check_updates
+                            != new_cfg.auto_check_updates
+                            || old_cfg.update_check_interval_hours
+                                != new_cfg.update_check_interval_hours;
                         let efu_changed = old_cfg.file_lists != new_cfg.file_lists;
                         let app_catalog_changed = old_cfg.app_portable_exts
                             != new_cfg.app_portable_exts
@@ -12112,6 +12225,9 @@ unsafe fn wnd_proc_inner(
                         if rescan_iv_changed {
                             sync_folder_rescan_timer(&st);
                         }
+                        if update_cfg_changed {
+                            sync_update_check_timer(&st, st.last_update_check_at.is_none(), false);
+                        }
                         if efu_changed {
                             spawn_reload_efu_lists(&mut st);
                         }
@@ -12215,6 +12331,7 @@ unsafe fn wnd_proc_inner(
                 }
                 options_dlg::OPT_ACT_OPEN_INI => handle_command(&app, CMD_TOOLS_EDIT_CONFIG),
                 options_dlg::OPT_ACT_OPEN_APP_ALIASES => handle_command(&app, CMD_TOOLS_EDIT_APP_ALIASES),
+                options_dlg::OPT_ACT_CHECK_UPDATE => handle_command(&app, CMD_HELP_CHECK_UPDATE),
                 options_dlg::OPT_ACT_RESCAN_FOLDERS => {
                     let st = app.state.borrow_mut();
                     spawn_rescan_all_custom_folders(&st, true);
@@ -13180,13 +13297,21 @@ unsafe fn wnd_proc_inner(
                 let post = {
                     let mut st = app.state.borrow_mut();
                     st.update_check_in_flight = false;
+                    st.last_update_check_at = Some(std::time::Instant::now());
                     match res.outcome {
                         updater::UpdateCheckOutcome::Available(info) => {
                             let info = *info;
+                            let tag_for_tip = info.tag_name.clone();
                             st.available_update = Some(info.clone());
+                            apply_window_title_update_accent(st.hwnd_main, st.dark, true);
+                            let gh = st.cfg.global_hotkey.clone();
+                            if let Some(t) = st.tray.as_ref() {
+                                t.set_update_tooltip(&gh, Some(&tag_for_tip));
+                            }
                             rebuild_and_apply_menu(&mut st);
                             update_window_title(&st);
                             layout_children(&mut st);
+                            sync_update_check_timer(&st, false, false);
                             if res.manual {
                                 UpdatePost::ShowDialog(st.dark, st.i18n.clone(), Box::new(info))
                             } else {
@@ -13196,10 +13321,16 @@ unsafe fn wnd_proc_inner(
                         updater::UpdateCheckOutcome::UpToDate { latest_tag } => {
                             let had_badge = st.available_update.take().is_some();
                             if had_badge {
+                                apply_window_title_update_accent(st.hwnd_main, st.dark, false);
+                                let gh = st.cfg.global_hotkey.clone();
+                                if let Some(t) = st.tray.as_ref() {
+                                    t.set_update_tooltip(&gh, None);
+                                }
                                 rebuild_and_apply_menu(&mut st);
                                 update_window_title(&st);
                                 layout_children(&mut st);
                             }
+                            sync_update_check_timer(&st, false, false);
                             if res.manual {
                                 let cur = format!("v{APP_VERSION}");
                                 let msg = st.i18n.tf(
@@ -13216,6 +13347,7 @@ unsafe fn wnd_proc_inner(
                             }
                         }
                         updater::UpdateCheckOutcome::Error(err) => {
+                            sync_update_check_timer(&st, false, true);
                             if res.manual {
                                 let msg = st.i18n.tf("upd.check_err.msg", &[("err", &err)]);
                                 UpdatePost::ShowNotice(
@@ -15524,6 +15656,7 @@ fn main() {
             update_btn_tracking: false,
             available_update: None,
             update_check_in_flight: false,
+            last_update_check_at: None,
             pending_restart_exe: None,
             pending_elevate_restart: false,
             active_date_tag_label: None,
@@ -15850,7 +15983,8 @@ fn main() {
             spawn_reload_efu_lists(&mut st);
         }
         if need_upd {
-            SetTimer(hwnd, TIMER_UPDATE_CHECK, 4000, None);
+            let st = app.state.borrow();
+            sync_update_check_timer(&st, true, false);
         }
         {
             let mut st = app.state.borrow_mut();
@@ -16638,5 +16772,45 @@ mod tests {
         assert!(format_rebuild_status_text(&zh, REBUILD_STAGE_BUILD, 50_000, 4.5).contains("50,000"));
         assert!(format_rebuild_status_text(&en, REBUILD_STAGE_SCAN, 42, 0.9).contains("42 items"));
         assert!(format_rebuild_status_text(&en, REBUILD_STAGE_COMPACT, 0, 1.2).contains("1.2s"));
+    }
+
+    #[test]
+    fn update_check_schedule_and_wake_catchup() {
+        assert_eq!(compute_next_update_check_delay_ms(false, 6, false, true), None);
+        assert_eq!(compute_next_update_check_delay_ms(false, 6, false, false), None);
+        assert_eq!(
+            compute_next_update_check_delay_ms(true, 0, false, true),
+            Some(UPDATE_INITIAL_DELAY_MS)
+        );
+        assert_eq!(compute_next_update_check_delay_ms(true, 0, false, false), None);
+        assert_eq!(compute_next_update_check_delay_ms(true, 0, true, false), None);
+        assert_eq!(
+            compute_next_update_check_delay_ms(true, 6, false, false),
+            Some(6 * 3_600_000)
+        );
+        assert_eq!(
+            compute_next_update_check_delay_ms(true, 6, true, false),
+            Some(UPDATE_ERROR_RETRY_MS)
+        );
+
+        let t0 = std::time::Instant::now();
+        assert!(!should_catchup_update_check(false, 6, false, Some(t0), t0));
+        assert!(!should_catchup_update_check(true, 0, false, Some(t0), t0 + std::time::Duration::from_secs(7200)));
+        assert!(!should_catchup_update_check(true, 6, true, Some(t0), t0 + std::time::Duration::from_secs(25_000)));
+        assert!(!should_catchup_update_check(true, 6, false, None, t0 + std::time::Duration::from_secs(25_000)));
+        assert!(!should_catchup_update_check(
+            true,
+            6,
+            false,
+            Some(t0),
+            t0 + std::time::Duration::from_secs(6 * 3600 - 1)
+        ));
+        assert!(should_catchup_update_check(
+            true,
+            6,
+            false,
+            Some(t0),
+            t0 + std::time::Duration::from_secs(6 * 3600)
+        ));
     }
 }

@@ -216,6 +216,53 @@ impl Canvas {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn fill_round_rect_gradient_v_aa(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        top_col: u32,
+        bot_col: u32,
+        alpha: f32,
+    ) {
+        unsafe {
+            let _ = GdiFlush();
+        }
+        let (r0, g0, b0) = unpack_rgb(top_col);
+        let (r1, g1, b1) = unpack_rgb(bot_col);
+        let hw = ((x1 - x0) * 0.5).max(0.0);
+        let hh = ((y1 - y0) * 0.5).max(0.0);
+        let rad = radius.min(hw).min(hh).max(0.0);
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let span_y = (y1 - y0).max(1.0);
+        let ix0 = (x0.floor() as i32 - 1).max(0);
+        let iy0 = (y0.floor() as i32 - 1).max(0);
+        let ix1 = (x1.ceil() as i32 + 1).min(self.w);
+        let iy1 = (y1.ceil() as i32 + 1).min(self.h);
+
+        for py in iy0..iy1 {
+            let t = ((py as f32 + 0.5 - y0) / span_y).clamp(0.0, 1.0);
+            let r = (r0 as f32 + (r1 as f32 - r0 as f32) * t).round().clamp(0.0, 255.0) as u8;
+            let g = (g0 as f32 + (g1 as f32 - g0 as f32) * t).round().clamp(0.0, 255.0) as u8;
+            let b = (b0 as f32 + (b1 as f32 - b0 as f32) * t).round().clamp(0.0, 255.0) as u8;
+            let dy = (py as f32 + 0.5 - cy).abs() - (hh - rad);
+            for px in ix0..ix1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - (hw - rad);
+                let qx = dx.max(0.0);
+                let qy = dy.max(0.0);
+                let dist = (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - rad;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    self.blend_px(px, py, r, g, b, alpha * cov);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn stroke_round_rect_aa(
         &mut self,
         x0: f32,
@@ -1679,20 +1726,54 @@ pub unsafe fn draw_update_badge_pill(
     let y1 = (h as f32 - pad_y).max(y0 + 4.0);
     let rad = ((y1 - y0) * 0.48).min(scale(9, dpi) as f32).max(3.0);
 
-    let (fill_col, border_col, border_alpha, fg_col) = if dark {
+    let (top_col, bot_col, border_col, border_alpha, fg_col) = if dark {
         if hot {
-            (rgb(20, 148, 102), rgb(110, 231, 183), 0.95, rgb(255, 255, 255))
+            (
+                rgb(34, 197, 140),
+                rgb(16, 148, 102),
+                rgb(167, 243, 208),
+                1.0,
+                rgb(255, 255, 255),
+            )
         } else {
-            (rgb(16, 118, 82), rgb(52, 211, 153), 0.85, rgb(236, 253, 245))
+            (
+                rgb(16, 152, 106),
+                rgb(10, 110, 78),
+                rgb(74, 222, 170),
+                0.90,
+                rgb(240, 253, 248),
+            )
         }
     } else if hot {
-        (rgb(187, 247, 208), rgb(21, 128, 61), 0.95, rgb(20, 83, 45))
+        (
+            rgb(187, 247, 208),
+            rgb(134, 239, 172),
+            rgb(21, 128, 61),
+            1.0,
+            rgb(16, 68, 37),
+        )
     } else {
-        (rgb(220, 252, 231), rgb(22, 163, 74), 0.85, rgb(21, 128, 61))
+        (
+            rgb(220, 252, 231),
+            rgb(187, 247, 208),
+            rgb(22, 163, 74),
+            0.90,
+            rgb(20, 83, 45),
+        )
     };
 
-    cv.fill_round_rect_aa(x0, y0, x1, y1, rad, fill_col, 1.0);
+    cv.fill_round_rect_gradient_v_aa(x0, y0, x1, y1, rad, top_col, bot_col, 1.0);
     cv.stroke_round_rect_aa(x0, y0, x1, y1, rad, 1.0, border_col, border_alpha);
+
+    let dot_r = (scale(3, dpi) as f32 * 0.85).max(2.0);
+    let dot_cx = x0 + scale(8, dpi).max(6) as f32;
+    let dot_cy = (y0 + y1) * 0.5;
+    if dark {
+        cv.fill_circle_aa(dot_cx, dot_cy, dot_r + 1.4, rgb(254, 240, 138), 0.32);
+        cv.fill_circle_aa(dot_cx, dot_cy, dot_r, rgb(254, 240, 138), 0.98);
+    } else {
+        cv.fill_circle_aa(dot_cx, dot_cy, dot_r, rgb(22, 163, 74), 0.95);
+    }
 
     let mem_dc = cv.mem_dc;
     let old_mode = SetBkMode(mem_dc, TRANSPARENT as i32);
@@ -1702,10 +1783,11 @@ pub unsafe fn draw_update_badge_pill(
     } else {
         null_mut()
     };
+    let text_left = scale(14, dpi).min((w / 3).max(8));
     let mut tr = RECT {
-        left: 0,
+        left: text_left,
         top: 0,
-        right: w,
+        right: (w - scale(5, dpi)).max(text_left + 1),
         bottom: h,
     };
     let ws = wide(text);

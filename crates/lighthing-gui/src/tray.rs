@@ -116,6 +116,25 @@ impl TrayHandle {
         handle
     }
 
+    pub fn set_update_tooltip(&self, toggle_spec: &str, update_tag: Option<&str>) {
+        if !self.added {
+            return;
+        }
+        let mut tip = format_tray_tip(toggle_spec);
+        if let Some(tag) = update_tag {
+            tip.push_str(&format!(" · ↑ {tag}"));
+        }
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_TIP;
+        fill_tip(&mut nid, &tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     pub fn set_icon_visible(&mut self, visible: bool, toggle_spec: &str) {
         if visible == self.added {
             return;

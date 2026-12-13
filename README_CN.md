@@ -4,7 +4,7 @@
 
 **[English](README.md) | [简体中文](README_CN.md)**
 
-[![Release](https://img.shields.io/badge/release-v0.5.6-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
+[![Release](https://img.shields.io/badge/release-v0.5.7-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20(Pure%20Win32)-0078d4?style=flat-square)](#为什么选择-lighthing对比-everything)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
@@ -12,7 +12,7 @@
 **使用 Rust + 原生 Win32 API 从零构建的超轻量、超低内存 Windows 实时文件搜索引擎与极速 APP 启动器。**  
 保留 Everything 般的毫秒级交互与语法，新增 **中英双语 APP 快速启动器（`Alt+Space` / `Alt+A`）**、**缩略图网格视图**、**批量重命名（`Shift+F2`）**、**内置 `.efu` 文件列表编辑器**、**Windows 安装包**、NTFS USN 离线追平、Zstd-3 块级 Trigram 剪枝、**免管理员实时同步**、**原生中文拼音首字母搜索**、内置代码/媒体预览、长按透明快捷键浮层（OSD）与 GitHub 自动更新——在 **1,496 万** 本地 NTFS 条目下，Hybrid 模式冷启动私有内存仅 **8.5–9.3 MiB**。
 
-<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.6 中文拼音首字母高亮检索" width="900" />
+<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.5.7 中文拼音首字母高亮检索" width="900" />
 
 </div>
 
@@ -22,7 +22,7 @@
 
 Lighthing 在兼容 Everything 查询语法、配置项与使用习惯的基础上，专门解决了大索引内存占用、应用快速启动、权限门槛、中文检索、文件工具链与高阶键盘效率痛点：
 
-| 对比维度 | **Lighthing v0.5.6** | **Everything 1.4 / 1.5** |
+| 对比维度 | **Lighthing v0.5.7** | **Everything 1.4 / 1.5** |
 |---|---|---|
 | **1,496 万条目的私有内存占用** | **`Hybrid` 默认 mmap 模式仅 8.5 – 9.3 MiB** / `In-RAM` 模式 **344.6 MiB**，多线程 `mimalloc` 空闲回收 | **1,116 – 1,248 MiB**（开启文件夹大小 + 快速排序时） |
 | **热查询延迟 (`kernel32` / `fpga` / `ext:pdf`)** | **1.41 ms / 2.13 ms / 2.61 ms** | 64.40 ms / 81.59 ms / 39.59 ms |
@@ -98,8 +98,8 @@ Lighthing 在兼容 Everything 查询语法、配置项与使用习惯的基础�
 | AllTheThings v0.21.1 | 4,339.3 | 100.65 | 107.59 | 92.49 | — |
 
 Release 产物体积（`opt-level = 3`，Thin LTO，去符号）：
-- `lighthing-v0.5.6-windows-x64-setup.exe`：**4.45 MiB**（Inno Setup 6 固实压缩安装包，打包 GUI + CLI + 协议与说明文档）
-- `lighthing-gui.exe`：**7.73 MiB**（纯 Win32 原生界面，内嵌拼音词表、`mimalloc`、`zstd`、内置与沙盒隔离预览器及 APP 启动器，无 Electron / WebView2 依赖）
+- `lighthing-v0.5.7-windows-x64-setup.exe`：**4.46 MiB**（Inno Setup 6 固实压缩安装包，打包 GUI + CLI + 协议与说明文档）
+- `lighthing-gui.exe`：**7.74 MiB**（纯 Win32 原生界面，内嵌拼音词表、`mimalloc`、`zstd`、内置与沙盒隔离预览器及 APP 启动器，无 Electron / WebView2 依赖）
 - `lighthing-cli.exe`：**3.55 MiB**
 - 统一 `.lthg` v1 索引文件（1,496 万条目，Zstd-3 块压缩 6.35× + Trigram/扩展名索引）：**337.05 MiB**
 
@@ -107,8 +107,8 @@ Release 产物体积（`opt-level = 3`，Thin LTO，去符号）：
 
 ## 内置 GitHub 自动更新
 
-Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈在后台自动检查 GitHub Releases（`frankfoxy/lighthing`，无任何第三方 HTTP 库膨胀，可在 `选项 -> 常规` 中开启或关闭，或点击 `帮助 -> 检查更新...`）：
-- **顶栏更新标签徽章**：当 GitHub 有新版本发布时，顶栏右上角及窗口标题自动出现可点击的绿色圆角标签（`↑ vX.Y.Z`）。
+Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈按**可配置定时间隔**（默认**每 6 小时**，支持仅启动/1h/6h/12h/24h 与“立即检查”按钮，失败 30 分钟重试及睡眠唤醒自动补检，可在 `选项 -> 常规` 配置，或点击 `帮助 -> 检查更新...`）在后台检查 GitHub Releases：
+- **彩色标题栏 & 渐变徽章提示**：有新版本时，Windows 11 原生着色窗口标题栏与边框（深色翠绿暗调 / 浅色清新薄荷），并在标题显示更新横幅（`↑ 发现新版本 vX.Y.Z（可更新）`）；同时在菜单栏右侧（或隐藏菜单栏时的搜索栏旁）渲染带发光圆点的垂直渐变翡翠可点击更新胶囊（`↑ 更新 vX.Y.Z`），并同步更新托盘提示。
 - **三分类更新详情弹窗**：点击标签弹出更新对话框，将变更日志清晰划分为 **新特性**、**修复**、**增强**三大板块展示。
 - **一键自动升级重启**：点击“立即更新”即带进度条下载校验主程序（自动跳过安装包文件）并原子热替换，释放锁后自动以新版无感重启。
 
@@ -118,11 +118,11 @@ Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈在后台自动检查 G
 
 ### 方式一：直接下载 Windows 安装包或免安装版
 前往 [GitHub Releases](https://github.com/frankfoxy/lighthing/releases) 下载：
-1. **Windows x64 安装包（推荐）**：**`lighthing-v0.5.6-windows-x64-setup.exe`**
+1. **Windows x64 安装包（推荐）**：**`lighthing-v0.5.7-windows-x64-setup.exe`**
    - **装完即用 & UAC 极速建索引**：首次启动若尚无 `.lthg` 索引，直接进入主界面并立即启用 APP 快速启动器；同时自动拉起一次性 UAC 提权后台 MFT 极速全盘扫描（数秒完成并建立 USN 游标，若取消提权则自动无缝降级为多核工作窃取目录扫描），并在状态栏与列表区实时显示扫描阶段、条目数与耗时。
    - 默认单用户免 UAC 安装到 `%LOCALAPPDATA%\Programs\Lighthing`，与内置免重启热更新完美配合；也支持在向导中切换到“所有用户”安装至 `Program Files`。
    - 支持一键勾选：开始菜单与桌面快捷方式、文件夹右键菜单（`用 Lighthing 搜索...` / `Search with Lighthing...`）、开机自动静默启动以及将安装目录写入 `PATH` 以便终端直接调用 `lighthing-cli`。
-2. **绿色便携版 / 单文件**：压缩包 **`lighthing-v0.5.6-windows-x64.zip`**（含 `lighthing-gui.exe` 与 `lighthing-cli.exe`）或单文件 **`lighthing-gui.exe`**。
+2. **绿色便携版 / 单文件**：压缩包 **`lighthing-v0.5.7-windows-x64.zip`**（含 `lighthing-gui.exe` 与 `lighthing-cli.exe`）或单文件 **`lighthing-gui.exe`**。
 
 ### 方式二：从源码编译运行
 
@@ -131,7 +131,7 @@ Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈在后台自动检查 G
 cargo build --workspace --release
 
 # 本地打包 Windows 安装包（产物输出至 .\dist\）
-.\packaging\windows\build-installer.ps1 -Version 0.5.6 -Tag v0.5.6
+.\packaging\windows\build-installer.ps1 -Version 0.5.7 -Tag v0.5.7
 
 # 无需管理员权限即可极速构建目录索引：
 .\target\release\lighthing-cli.exe index --dir D:\Projects --out "$env:LOCALAPPDATA\Lighthing\index.lthg"
@@ -169,11 +169,10 @@ cargo build --workspace --release
 
 ---
 
-## `v0.5.6` 核心更新
+## `v0.5.7` 核心更新
 
-- **独立沙盒进程隔离 OS Previewer（`--preview-host`）**：将所有 Windows Shell `IPreviewHandler` COM 调用隔离到受 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）托管的子进程与异步监控线程中，配超时强杀 Watchdog（加载 `3.5s` / 缩放卸载 `1.0s`）、非阻塞异步窗口定位、自动降级内置预览器以及 CLSID 多次超时临时熔断保护——彻底杜绝第三方系统预览器卡死或崩溃拖死整个主界面。
-- **首次启动 UAC 提权极速 MFT 建索引 & 实时进度**：非管理员首次无索引启动时自动通过一次性 UAC 提权调用 `--build-ntfs-index` 直读全盘 MFT 并保存 USN 游标（拒绝 UAC 则自动无缝回退至多核工作窃取 `WalkdirSource`），并在状态栏与空白列表居中横幅实时展示阶段、已扫条目数与用时。
-- **完整包含 `v0.5.5` / `v0.5.4` 核心特性**：72 小时/切电池任务计划修复自愈、APP 双语快速启动器（`Alt+Space` / `Alt+A`）、Windows 安装包、缩略图网格视图、批量重命名（`Shift+F2`）、EFU 编辑器与 Hybrid 极低内存架构。
+- **可配置定时自动检查更新 + 窗口标题彩色更新提示**：在 `选项 -> 常规` 支持设置自动检查间隔（仅启动 / 每 1 小时 / **默认每 6 小时** / 每 12 小时 / 每 24 小时）与「立即检查」按钮，支持 30 分钟错误重试与睡眠唤醒补检；有新版本时自动开启 Windows 11 彩色标题栏与边框提示（深翠暗底配薄荷绿字 / 浅薄荷底配森林绿字）、窗口标题更新横幅、菜单栏垂直翡翠渐变发光胶囊与托盘提示同步。
+- **完整包含 `v0.5.6` 及前期核心特性**：OS Previewer 独立沙盒进程隔离（`--preview-host` + Job Object + Watchdog 超时强杀与 CLSID 熔断）、首次启动 UAC 提权极速 MFT 建索引与实时进度、72 小时/切电池任务计划修复自愈、APP 双语快速启动器（`Alt+Space` / `Alt+A`）、缩略图网格视图、批量重命名（`Shift+F2`）与 Hybrid 极低内存架构。
 - **涵盖 `v0.5.4` 全部重要新特性**：极速中英双语 **APP 快速启动器（`Alt+Space` / `Alt+A`）**、官方 **Windows x64 安装包**、**缩略图网格视图**与 10 列可定制明细、**批量重命名（`Shift+F2`）**、**内置 `.efu` 编辑器**、**NTFS USN 离线追平**以及约 **42% 活跃 GUI 内存优化**。
 
 完整发布说明见 [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)，存储格式与架构详述见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

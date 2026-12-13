@@ -365,6 +365,8 @@
   "upd.up_to_date.msg": "You are already running the latest version ({current}).\nLatest GitHub release: {latest}",
   "upd.check_err.title": "Update Check Failed — Lighthing",
   "upd.check_err.msg": "Could not check GitHub releases:\n{err}",
+  "upd.title.banner": "↑ Update {tag} Available",
+  "upd.badge.label": "↑ Update {tag}",
   "dlg.elevate.title": "Run as Administrator — Lighthing",
   "dlg.elevate.prompt": "Lighthing needs to restart to run as administrator.\n\nRestart as administrator now?",
   "dlg.elevate.fail": "Could not restart as administrator (UAC cancelled or failed):\n{err}"

@@ -266,6 +266,7 @@ pub struct AppConfig {
     pub window_maximized: bool,
     pub auto_refresh: bool,
     pub auto_check_updates: bool,
+    pub update_check_interval_hours: u32,
     pub run_as_administrator: bool,
     pub watched_drives: String,
     pub custom_folders: Vec<String>,
@@ -780,6 +781,7 @@ impl Default for AppConfig {
             window_maximized: false,
             auto_refresh: true,
             auto_check_updates: true,
+            update_check_interval_hours: 6,
             run_as_administrator: false,
             watched_drives: String::from("auto"),
             custom_folders: Vec::new(),
@@ -1472,6 +1474,11 @@ impl AppConfig {
                     self.auto_check_updates = b;
                 }
             }
+            "update_check_interval_hours" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    self.update_check_interval_hours = v.min(168);
+                }
+            }
             "run_as_administrator" => {
                 if let Some(b) = parse_ini_bool(val) {
                     self.run_as_administrator = b;
@@ -1970,6 +1977,7 @@ impl AppConfig {
         let rescan_mins = self.folder_rescan_interval_mins.min(1440);
         let file_lists_joined = self.file_lists.join("|");
         let auto_check_updates = self.auto_check_updates;
+        let update_check_interval_hours = self.update_check_interval_hours.min(168);
         let run_as_administrator = self.run_as_administrator;
         let win_x = self.window_x.map(|v| v.to_string()).unwrap_or_default();
         let win_y = self.window_y.map(|v| v.to_string()).unwrap_or_default();
@@ -2088,6 +2096,7 @@ window_height = {}
 window_maximized = {win_max}
 auto_refresh = {}
 auto_check_updates = {auto_check_updates}
+update_check_interval_hours = {update_check_interval_hours}
 run_as_administrator = {run_as_administrator}
 ; auto (all fixed local NTFS/non-removable drives) or comma-separated letters e.g. C,D,E
 watched_drives = {}
@@ -3261,6 +3270,7 @@ mod tests {
             window_maximized: true,
             auto_refresh: false,
             auto_check_updates: false,
+            update_check_interval_hours: 12,
             run_as_administrator: true,
             watched_drives: "C,D".into(),
             custom_folders: vec![r"E:\Work".into(), r"F:\Media".into()],
@@ -3332,6 +3342,8 @@ mod tests {
         cfg.save_to(&path).unwrap();
         let loaded = AppConfig::load_from(&path);
         assert_eq!(loaded, cfg);
+        assert_eq!(loaded.update_check_interval_hours, 12);
+        assert_eq!(AppConfig::default().update_check_interval_hours, 6);
 
         // Legacy storage_mode spelling still parses cleanly
         let legacy_ini = "[General]\nstorage_mode = ssd-mmap\nenter_scroll_align = top\n[SyncThrottle]\ndisk_busy_pct_threshold = 70\n";

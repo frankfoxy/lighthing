@@ -109,6 +109,7 @@ pub const OPT_ACT_OPEN_INI: usize = 6;
 pub const OPT_ACT_RESCAN_FOLDERS: usize = 7;
 pub const OPT_ACT_OPEN_EFU_EDITOR: usize = 8;
 pub const OPT_ACT_OPEN_APP_ALIASES: usize = 9;
+pub const OPT_ACT_CHECK_UPDATE: usize = 10;
 
 pub struct OptionsResult {
     pub cfg: AppConfig,
@@ -173,6 +174,8 @@ const ID_GEN_RUN_ADMIN: usize = 1108;
 const ID_GEN_FOLDER_CTX: usize = 1109;
 const ID_GEN_START_MENU_LNK: usize = 1110;
 const ID_GEN_DESKTOP_LNK: usize = 1111;
+const ID_GEN_UPDATE_INTERVAL: usize = 1112;
+const ID_GEN_CHECK_UPDATE_NOW: usize = 1113;
 
 // Page 1: UI
 const ID_UI_THEME: usize = 1121;
@@ -504,6 +507,8 @@ struct OptionsState {
     hwnd_pinyin: HWND,
     hwnd_quick_col: HWND,
     hwnd_auto_update: HWND,
+    hwnd_update_interval: HWND,
+    hwnd_check_update_now: HWND,
     hwnd_run_admin: HWND,
     hwnd_folder_ctx: HWND,
     hwnd_start_menu_lnk: HWND,
@@ -1114,6 +1119,37 @@ unsafe fn sync_osd_opacity_enabled(st: &OptionsState) {
     }
 }
 
+fn interval_hours_to_combo_idx(hours: u32) -> isize {
+    match hours {
+        0 => 0,
+        1 => 1,
+        12 => 3,
+        24 => 4,
+        _ => 2,
+    }
+}
+
+fn combo_idx_to_interval_hours(idx: isize) -> u32 {
+    match idx {
+        0 => 0,
+        1 => 1,
+        3 => 12,
+        4 => 24,
+        _ => 6,
+    }
+}
+
+unsafe fn sync_update_interval_enabled(st: &OptionsState) {
+    let en = if SendMessageW(st.hwnd_auto_update, BM_GETCHECK, 0, 0) == BST_CHECKED as isize {
+        1
+    } else {
+        0
+    };
+    if !st.hwnd_update_interval.is_null() {
+        EnableWindow(st.hwnd_update_interval, en);
+    }
+}
+
 unsafe fn listbox_text_at(hwnd: HWND, idx: usize) -> Option<String> {
     let len = SendMessageW(hwnd, LB_GETTEXTLEN, idx, 0);
     if len < 0 {
@@ -1261,6 +1297,13 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             set_chk(st.hwnd_pinyin, st.cfg.pinyin_search);
             set_chk(st.hwnd_quick_col, st.cfg.show_quick_select_col);
             set_chk(st.hwnd_auto_update, st.cfg.auto_check_updates);
+            SendMessageW(
+                st.hwnd_update_interval,
+                CB_SETCURSEL,
+                interval_hours_to_combo_idx(st.cfg.update_check_interval_hours) as WPARAM,
+                0,
+            );
+            sync_update_interval_enabled(st);
         }
         1 => {
             let th_idx = match st.cfg.theme {
@@ -1494,6 +1537,12 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.cfg.pinyin_search = get_chk(st.hwnd_pinyin);
         st.cfg.show_quick_select_col = get_chk(st.hwnd_quick_col);
         st.cfg.auto_check_updates = get_chk(st.hwnd_auto_update);
+        st.cfg.update_check_interval_hours = combo_idx_to_interval_hours(SendMessageW(
+            st.hwnd_update_interval,
+            CB_GETCURSEL,
+            0,
+            0,
+        ));
     }
 
     if st.page_created[1] {
@@ -2096,8 +2145,52 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             );
             gy += row_h + scale(4, dpi);
             let gen_step = scale(24, dpi);
-            st.hwnd_auto_update = make_chk(ID_GEN_AUTO_UPDATE, px, gy, pw, tr(is_zh, "Check for updates on GitHub at startup", "启动时自动检查 GitHub 新版本更新"), &mut ctrls);
+            st.hwnd_auto_update = make_chk(
+                ID_GEN_AUTO_UPDATE,
+                px,
+                gy,
+                pw,
+                tr(is_zh, "Automatically check for GitHub updates", "自动检查 GitHub 新版本更新"),
+                &mut ctrls,
+            );
             gy += gen_step;
+            let iv_indent = scale(18, dpi);
+            let iv_lbl_w = (lbl_w - iv_indent).max(scale(110, dpi));
+            make_lbl(
+                px + iv_indent,
+                gy + scale(3, dpi),
+                iv_lbl_w,
+                scale(20, dpi),
+                tr(is_zh, "Check interval:", "定时检查间隔："),
+                &mut ctrls,
+            );
+            let now_btn_w = scale(96, dpi);
+            let iv_combo_w = (combo_w - now_btn_w - scale(8, dpi)).max(scale(150, dpi)).min(combo_w);
+            st.hwnd_update_interval = make_combo(
+                ID_GEN_UPDATE_INTERVAL,
+                ctrl_x,
+                gy,
+                iv_combo_w,
+                &[
+                    tr(is_zh, "Startup only", "仅启动时检查"),
+                    tr(is_zh, "Every 1 hour", "每 1 小时"),
+                    tr(is_zh, "Every 6 hours (Recommended)", "每 6 小时（推荐）"),
+                    tr(is_zh, "Every 12 hours", "每 12 小时"),
+                    tr(is_zh, "Every 24 hours (Daily)", "每 24 小时（每天）"),
+                ],
+                &mut ctrls,
+            );
+            st.hwnd_check_update_now = make_btn(
+                ID_GEN_CHECK_UPDATE_NOW,
+                ctrl_x + iv_combo_w + scale(8, dpi),
+                gy - scale(1, dpi),
+                now_btn_w,
+                scale(24, dpi),
+                tr(is_zh, "Check Now", "立即检查"),
+                false,
+                &mut ctrls,
+            );
+            gy += row_h;
             st.hwnd_startup = make_chk(ID_GEN_STARTUP, px, gy, pw, tr(is_zh, "Start Lighthing on system startup (minimized to tray)", "开机自启并在后台最小化到系统托盘"), &mut ctrls);
             gy += gen_step;
             st.hwnd_run_admin = make_chk(ID_GEN_RUN_ADMIN, px, gy, pw, tr(is_zh, "Run as administrator (elevated UAC + startup task)", "以管理员身份运行（自动请求提权并支持高权限自启）"), &mut ctrls);
@@ -3724,6 +3817,17 @@ unsafe extern "system" fn options_wnd_proc(
                             mark_dirty(&mut st);
                         }
                     }
+                    ID_GEN_AUTO_UPDATE => {
+                        if let Ok(mut st) = win.state.try_borrow_mut() {
+                            sync_update_interval_enabled(&st);
+                            mark_dirty(&mut st);
+                        }
+                    }
+                    ID_GEN_CHECK_UPDATE_NOW => {
+                        if let Ok(st) = win.state.try_borrow() {
+                            PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_CHECK_UPDATE, 0);
+                        }
+                    }
                     ID_CTX_ITEM_LIST => {
                         if code == LBN_SELCHANGE {
                             if let Ok(mut st) = win.state.try_borrow_mut() {
@@ -4657,6 +4761,8 @@ pub fn open_options_window(
             hwnd_pinyin: null_mut(),
             hwnd_quick_col: null_mut(),
             hwnd_auto_update: null_mut(),
+            hwnd_update_interval: null_mut(),
+            hwnd_check_update_now: null_mut(),
             hwnd_run_admin: null_mut(),
             hwnd_folder_ctx: null_mut(),
             hwnd_start_menu_lnk: null_mut(),

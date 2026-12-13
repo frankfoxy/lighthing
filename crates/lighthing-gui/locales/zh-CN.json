@@ -365,6 +365,8 @@
   "upd.up_to_date.msg": "当前已是最新版本（{current}）。\nGitHub 最新发布版本：{latest}",
   "upd.check_err.title": "检查更新失败 — Lighthing",
   "upd.check_err.msg": "无法从 GitHub 获取最新版本信息：\n{err}",
+  "upd.title.banner": "↑ 发现新版本 {tag}（可更新）",
+  "upd.badge.label": "↑ 更新 {tag}",
   "dlg.elevate.title": "以管理员身份运行 — Lighthing",
   "dlg.elevate.prompt": "“以管理员身份运行”需要重启 Lighthing 才能生效。\n\n是否立即以管理员身份重启？",
   "dlg.elevate.fail": "无法以管理员身份重启（已取消 UAC 或提权失败）：\n{err}"

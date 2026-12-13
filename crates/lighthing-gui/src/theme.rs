@@ -222,6 +222,34 @@ pub fn apply_combobox_theme(hwnd: HWND, dark: bool) {
     }
 }
 
+pub const DWMWA_BORDER_COLOR: u32 = 34;
+pub const DWMWA_CAPTION_COLOR: u32 = 35;
+pub const DWMWA_TEXT_COLOR: u32 = 36;
+pub const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleUpdateAccent {
+    pub caption_bg: u32,
+    pub text_fg: u32,
+    pub border_col: u32,
+}
+
+pub fn title_update_accent_colors(dark: bool) -> TitleUpdateAccent {
+    if dark {
+        TitleUpdateAccent {
+            caption_bg: rgb(15, 45, 36),   // Deep emerald-slate (#0F2D24)
+            text_fg: rgb(110, 231, 183),   // Luminous mint (#6EE7B7)
+            border_col: rgb(16, 185, 129), // Crisp emerald (#10B981)
+        }
+    } else {
+        TitleUpdateAccent {
+            caption_bg: rgb(220, 252, 231), // Soft mint tint (#DCFCE7)
+            text_fg: rgb(21, 128, 61),      // Forest emerald (#15803D)
+            border_col: rgb(22, 163, 74),   // Clean emerald (#16A34A)
+        }
+    }
+}
+
 pub fn apply_window_dark_mode(hwnd: HWND, dark: bool) {
     let val: i32 = i32::from(dark);
     unsafe {
@@ -231,6 +259,34 @@ pub fn apply_window_dark_mode(hwnd: HWND, dark: bool) {
             &val as *const _ as *const _,
             std::mem::size_of::<i32>() as u32,
         );
+    }
+}
+
+/// Applies (or resets) themed DWM title bar & border colors on Windows 11 when an update is ready.
+pub fn apply_window_title_update_accent(hwnd: HWND, dark: bool, has_update: bool) {
+    apply_window_dark_mode(hwnd, dark);
+    if hwnd.is_null() {
+        return;
+    }
+    let (cap, fg, brd) = if has_update {
+        let acc = title_update_accent_colors(dark);
+        (acc.caption_bg, acc.text_fg, acc.border_col)
+    } else {
+        (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT)
+    };
+    unsafe {
+        for (attr, val) in [
+            (DWMWA_CAPTION_COLOR, cap),
+            (DWMWA_TEXT_COLOR, fg),
+            (DWMWA_BORDER_COLOR, brd),
+        ] {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                (&val as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
     }
 }
 
@@ -536,5 +592,21 @@ mod tests {
             },
         );
         assert_eq!(unpack_rgb(custom_light.list_alt_bg), (222, 224, 226));
+    }
+
+    #[test]
+    fn title_update_accent_colors_have_visible_contrast() {
+        for dark in [true, false] {
+            let acc = title_update_accent_colors(dark);
+            let (bg_r, bg_g, bg_b) = unpack_rgb(acc.caption_bg);
+            let (fg_r, fg_g, fg_b) = unpack_rgb(acc.text_fg);
+            let diff = u16::from(bg_r.abs_diff(fg_r))
+                + u16::from(bg_g.abs_diff(fg_g))
+                + u16::from(bg_b.abs_diff(fg_b));
+            assert!(diff >= 180);
+            assert_ne!(acc.caption_bg, DWMWA_COLOR_DEFAULT);
+            assert_ne!(acc.text_fg, DWMWA_COLOR_DEFAULT);
+            assert_ne!(acc.border_col, DWMWA_COLOR_DEFAULT);
+        }
     }
 }
