@@ -2126,13 +2126,19 @@ fn start_scan_rebuild_job(st: &GuiState) {
 }
 
 fn launch_confirmed_scan_rebuild_job(st: &mut GuiState) {
+    launch_confirmed_scan_rebuild_job_ex(st, false);
+}
+
+fn launch_confirmed_scan_rebuild_job_ex(st: &mut GuiState, silent: bool) {
     if st.rebuild_busy.swap(true, Ordering::SeqCst) {
-        show_modeless_notice(
-            st,
-            "rebuild_busy",
-            st.i18n.t("dlg.rebuild.confirm_title"),
-            st.i18n.t("dlg.rebuild.busy"),
-        );
+        if !silent {
+            show_modeless_notice(
+                st,
+                "rebuild_busy",
+                st.i18n.t("dlg.rebuild.confirm_title"),
+                st.i18n.t("dlg.rebuild.busy"),
+            );
+        }
         return;
     }
     let counter = if let Some(live) = &st.live_sync {
@@ -2175,18 +2181,24 @@ fn launch_confirmed_scan_rebuild_job(st: &mut GuiState) {
             Ok(n)
         })();
         drop(_busy_guard);
-        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, false);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, silent);
     });
 }
 
 fn start_ntfs_rebuild_job(st: &mut GuiState) {
+    start_ntfs_rebuild_job_ex(st, false);
+}
+
+fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool) {
     if st.rebuild_busy.swap(true, Ordering::SeqCst) {
-        show_modeless_notice(
-            st,
-            "rebuild_busy",
-            st.i18n.t("dlg.rebuild.confirm_title"),
-            st.i18n.t("dlg.rebuild.busy"),
-        );
+        if !silent {
+            show_modeless_notice(
+                st,
+                "rebuild_busy",
+                st.i18n.t("dlg.rebuild.confirm_title"),
+                st.i18n.t("dlg.rebuild.busy"),
+            );
+        }
         return;
     }
     let counter = if let Some(live) = &st.live_sync {
@@ -2391,8 +2403,32 @@ fn start_ntfs_rebuild_job(st: &mut GuiState) {
             }
         })();
         drop(_busy_guard);
-        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, false);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, silent);
     });
+}
+
+fn start_initial_auto_scan(st: &mut GuiState) {
+    if is_ntfs_admin_available() {
+        start_ntfs_rebuild_job_ex(st, true);
+    } else {
+        launch_confirmed_scan_rebuild_job_ex(st, true);
+    }
+}
+
+fn bootstrap_empty_index_at(preferred: Option<PathBuf>) -> std::io::Result<PathBuf> {
+    let fallback = lighthing_core::default_index_path();
+    let target = preferred.as_ref().unwrap_or(&fallback);
+    match IndexBuilder::build_atomic(Vec::new(), target, None) {
+        Ok(_) => Ok(target.clone()),
+        Err(err) => {
+            if preferred.is_some() && target != &fallback {
+                IndexBuilder::build_atomic(Vec::new(), &fallback, None)?;
+                Ok(fallback)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 fn format_size(sz: Option<u64>, is_dir: bool) -> String {
@@ -14422,6 +14458,12 @@ fn main() {
         null_mut()
     };
 
+    if !smoke_test && !new_window {
+        config::spawn_repair_startup_task_if_needed();
+    }
+
+    let had_explicit_index = explicit_index.is_some();
+    let mut bootstrapped_empty_index = false;
     let index_path = if let Some(p) = explicit_index {
         p
     } else if let Some(p) = resolve_configured_index_path(&cfg).filter(|p| p.is_file()) {
@@ -14432,19 +14474,17 @@ fn main() {
         eprintln!("No .lthg index found. Pass --index <file.lthg>.");
         process::exit(1);
     } else {
-        let msg = "No Lighthing index (.lthg) was found in %LOCALAPPDATA%\\Lighthing\\.\n\nClick YES to select an existing .lthg index file, or NO to exit.\n\nTip: Build an index first with:\n  lighthing-cli index --dir C:\\path --out %LOCALAPPDATA%\\Lighthing\\index.lthg\n  lighthing-cli index-ntfs --drives C,D --out %LOCALAPPDATA%\\Lighthing\\index.lthg";
-        let choice = unsafe {
-            MessageBoxW(
-                null_mut(),
-                wide(msg).as_ptr(),
-                wide("Lighthing — No Index Found").as_ptr(),
-                MB_YESNO | MB_ICONINFORMATION,
-            )
-        };
-        if choice == IDYES {
-            if let Some(p) = pick_index_file_dialog(null_mut(), &i18n) {
+        let preferred = resolve_configured_index_path(&cfg);
+        match bootstrap_empty_index_at(preferred) {
+            Ok(p) => {
+                bootstrapped_empty_index = true;
                 p
-            } else {
+            }
+            Err(e) => {
+                show_error_box(
+                    i18n.t("dlg.open_index.fail_title"),
+                    &format!("Failed to initialize index file:\n{e}"),
+                );
                 if !mutex_handle.is_null() {
                     unsafe {
                         CloseHandle(mutex_handle);
@@ -14452,13 +14492,6 @@ fn main() {
                 }
                 return;
             }
-        } else {
-            if !mutex_handle.is_null() {
-                unsafe {
-                    CloseHandle(mutex_handle);
-                }
-            }
-            return;
         }
     };
 
@@ -15411,6 +15444,14 @@ fn main() {
                 spawn_app_catalog_scan(&st);
             }
             trigger_query(&mut st);
+            let need_initial_scan = !smoke_test
+                && (bootstrapped_empty_index
+                    || (!had_explicit_index
+                        && total_entries == 0
+                        && st.cfg.file_lists.is_empty()));
+            if need_initial_scan {
+                start_initial_auto_scan(&mut st);
+            }
         }
 
         let mut msg: MSG = std::mem::zeroed();
@@ -16145,5 +16186,24 @@ mod tests {
         assert!(should_defer_rebuild_refresh(false, false));
         assert!(should_defer_rebuild_refresh(true, true));
         assert!(should_defer_rebuild_refresh(false, true));
+    }
+
+    #[test]
+    fn bootstrap_empty_index_creates_valid_zero_entry_lthg() {
+        let dir = std::env::temp_dir().join("lighthing_bootstrap_empty_index_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("nested").join("index.lthg");
+
+        let created = bootstrap_empty_index_at(Some(target.clone())).unwrap();
+        assert_eq!(created, target);
+        assert!(created.is_file());
+
+        let (eng, recovered) =
+            HybridEngine::open_with_fallback(&created, StorageMode::SsdMmap).unwrap();
+        assert!(!recovered);
+        assert_eq!(eng.total_entries(), 0);
+        drop(eng);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

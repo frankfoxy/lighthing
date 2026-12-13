@@ -2258,6 +2258,9 @@ fn run_startup_catchup(
         started,
         on_change,
     };
+    if engine.read().unwrap().total_entries() == 0 {
+        return;
+    }
     let ignore_lower = ignore_dir.map(|p| normalize_win_path(&p.to_string_lossy()).to_lowercase());
     let cur_sig = engine.read().unwrap().snapshot_signature();
     let saved_store = {

@@ -6363,4 +6363,65 @@ mod tests {
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn empty_index_build_open_search_and_hot_swap() {
+        let dir = std::env::temp_dir().join("lighthing_empty_index_bootstrap_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("index.lthg");
+        let tmp = dir.join("index.lthg.tmp");
+
+        let summary = IndexBuilder::build_atomic(Vec::new(), &idx, None).unwrap();
+        assert_eq!(summary.total_entries, 0);
+        assert!(idx.is_file());
+
+        for mode in [StorageMode::SsdMmap, StorageMode::InMemory] {
+            let (eng, recovered) = HybridEngine::open_with_fallback(&idx, mode).unwrap();
+            assert!(!recovered);
+            assert_eq!(eng.total_entries(), 0);
+
+            for (q, pinyin) in [("", false), ("hello", false), ("cs", true)] {
+                let opts = SearchOptions {
+                    query: q.into(),
+                    limit: 32,
+                    pinyin,
+                    ..Default::default()
+                };
+                let res = eng
+                    .search_virtual_cancellable(&opts, 64, None, None)
+                    .unwrap();
+                assert_eq!(res.total_hits, 0);
+                assert_eq!(res.visible_count(), 0);
+            }
+        }
+
+        let shared = std::sync::Arc::new(RwLock::new(
+            HybridEngine::open(&idx, StorageMode::SsdMmap).unwrap(),
+        ));
+        let entries = vec![RawInputEntry {
+            full_path: r"D:\Tools\app.exe".into(),
+            is_dir: false,
+            size: Some(128),
+            mtime_sec: 100,
+        }];
+        IndexBuilder::build(entries, &tmp).unwrap();
+        HybridEngine::hot_swap_from_tmp(&shared, &tmp, &idx).unwrap();
+        assert_eq!(shared.read().unwrap().total_entries(), 1);
+
+        let opts = SearchOptions {
+            query: "app.exe".into(),
+            limit: 16,
+            ..Default::default()
+        };
+        let after = shared
+            .read()
+            .unwrap()
+            .search_virtual_cancellable(&opts, 16, None, None)
+            .unwrap();
+        assert_eq!(after.total_hits, 1);
+
+        drop(shared);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

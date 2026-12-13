@@ -2805,6 +2805,213 @@ pub fn is_run_at_startup() -> bool {
     is_hkcu_run_registered() || is_startup_task_registered()
 }
 
+fn xml_escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_unescape_text(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn current_user_id_for_task() -> Option<String> {
+    let user = std::env::var("USERNAME").ok().map(|s| s.trim().to_string())?;
+    if user.is_empty() {
+        return None;
+    }
+    if let Ok(domain) = std::env::var("USERDOMAIN") {
+        let dom = domain.trim();
+        if !dom.is_empty() {
+            return Some(format!("{dom}\\{user}"));
+        }
+    }
+    Some(user)
+}
+
+pub fn build_startup_task_xml(exe: &Path, user_id: Option<&str>) -> String {
+    let exe_escaped = xml_escape_text(&exe.display().to_string());
+    let user_line = user_id
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("      <UserId>{}</UserId>\r\n", xml_escape_text(u)))
+        .unwrap_or_default();
+
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>Start Lighthing elevated at user logon</Description>\r\n\
+    <URI>\\{STARTUP_TASK_NAME}</URI>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+{user_line}\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>5</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>&quot;{exe_escaped}&quot;</Command>\r\n\
+      <Arguments>--minimized</Arguments>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+pub fn encode_utf16le_bom(s: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + s.len() * 2);
+    bytes.push(0xFF);
+    bytes.push(0xFE);
+    for unit in s.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_schtasks_xml_output(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let odd_zeros = bytes
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter(|&&b| b == 0)
+        .count();
+    if bytes.len() >= 8 && bytes.len().is_multiple_of(2) && odd_zeros > bytes.len() / 4 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+pub fn startup_task_xml_needs_repair(xml: &str) -> bool {
+    let compact: String = xml
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    !compact.contains("<executiontimelimit>pt0s</executiontimelimit>")
+        || compact.contains("<disallowstartifonbatteries>true</disallowstartifonbatteries>")
+        || compact.contains("<stopifgoingonbatteries>true</stopifgoingonbatteries>")
+        || compact.contains("<stoponidleend>true</stoponidleend>")
+}
+
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&close)?;
+    let decoded = xml_unescape_text(xml[start..end].trim());
+    let cleaned = if tag.eq_ignore_ascii_case("Command") {
+        decoded.trim().trim_matches('"').trim().to_string()
+    } else {
+        decoded.trim().to_string()
+    };
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn register_startup_task_xml(exe: &Path, user_id: Option<&str>) -> Result<(), String> {
+    let xml = build_startup_task_xml(exe, user_id);
+    let xml_bytes = encode_utf16le_bom(&xml);
+    let xml_path = std::env::temp_dir().join(format!(
+        "lighthing_startup_task_{}.xml",
+        std::process::id()
+    ));
+    fs::write(&xml_path, xml_bytes)
+        .map_err(|e| format!("Failed to write startup task XML: {e}"))?;
+
+    let create_args = format!(
+        "/Create /TN \"{STARTUP_TASK_NAME}\" /XML \"{}\" /F",
+        xml_path.display()
+    );
+    let res = run_schtasks_elevated_if_needed(&create_args);
+    let _ = fs::remove_file(&xml_path);
+    res
+}
+
+pub fn spawn_repair_startup_task_if_needed() {
+    if !is_process_elevated() || !is_startup_task_registered() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("repair-startup-task".into())
+        .spawn(|| {
+            use std::os::windows::process::CommandExt;
+            let schtasks_path = system32_exe("schtasks.exe");
+            let Ok(out) = std::process::Command::new(&schtasks_path)
+                .args(["/Query", "/TN", STARTUP_TASK_NAME, "/XML"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                return;
+            };
+            if !out.status.success() {
+                return;
+            }
+            let xml = decode_schtasks_xml_output(&out.stdout);
+            if !startup_task_xml_needs_repair(&xml) {
+                return;
+            }
+            let existing_cmd = extract_xml_tag_text(&xml, "Command")
+                .map(PathBuf::from)
+                .filter(|p| p.is_file());
+            let exe_path = existing_cmd.unwrap_or_else(|| {
+                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lighthing-gui.exe"))
+            });
+            let user_id =
+                extract_xml_tag_text(&xml, "UserId").or_else(current_user_id_for_task);
+            let _ = register_startup_task_xml(&exe_path, user_id.as_deref());
+        });
+}
+
 pub fn set_run_at_startup(enabled: bool, run_as_admin: bool) -> Result<(), String> {
     if !enabled {
         let reg_res = set_hkcu_run_entry(false);
@@ -2816,11 +3023,8 @@ pub fn set_run_at_startup(enabled: bool, run_as_admin: bool) -> Result<(), Strin
 
     if run_as_admin {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lighthing-gui.exe"));
-        let tr_cmd = format!("\\\"{}\\\" --minimized", exe.display());
-        let create_args = format!(
-            "/Create /TN \"{STARTUP_TASK_NAME}\" /SC ONLOGON /RL HIGHEST /TR \"{tr_cmd}\" /F"
-        );
-        match run_schtasks_elevated_if_needed(&create_args) {
+        let user_id = current_user_id_for_task();
+        match register_startup_task_xml(&exe, user_id.as_deref()) {
             Ok(()) => {
                 let _ = set_hkcu_run_entry(false);
                 Ok(())
@@ -3321,6 +3525,62 @@ mod tests {
         assert_eq!(
             parse_app_exclude_patterns(" *Setup* ; D:/backup/ ; *setup* "),
             vec!["*setup*", "d:/backup/"]
+        );
+    }
+
+    #[test]
+    fn startup_task_xml_disables_timeout_and_battery_stops() {
+        let exe = Path::new(r"D:\Apps\R&D Tools\lighthing-gui.exe");
+        let xml = build_startup_task_xml(exe, Some(r"DOMAIN\user&1"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<StopOnIdleEnd>false</StopOnIdleEnd>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<Priority>5</Priority>"));
+        assert!(xml.contains("<Command>&quot;D:\\Apps\\R&amp;D Tools\\lighthing-gui.exe&quot;</Command>"));
+        assert!(xml.contains("<UserId>DOMAIN\\user&amp;1</UserId>"));
+        assert!(!startup_task_xml_needs_repair(&xml));
+
+        let bytes = encode_utf16le_bom(&xml);
+        assert!(bytes.starts_with(&[0xFF, 0xFE]));
+        assert_eq!(decode_schtasks_xml_output(&bytes), xml);
+    }
+
+    #[test]
+    fn startup_task_xml_needs_repair_flags_legacy_72h_and_battery_xml() {
+        let legacy_xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-21-100-200-300-1004</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>
+    <IdleSettings>
+      <StopOnIdleEnd>true</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>"D:\project\git\lighthing\target\release\lighthing-gui.exe"</Command>
+      <Arguments>--minimized</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#;
+        assert!(startup_task_xml_needs_repair(legacy_xml));
+        assert_eq!(
+            extract_xml_tag_text(legacy_xml, "Command").as_deref(),
+            Some(r"D:\project\git\lighthing\target\release\lighthing-gui.exe")
+        );
+        assert_eq!(
+            extract_xml_tag_text(legacy_xml, "UserId").as_deref(),
+            Some("S-1-5-21-100-200-300-1004")
         );
     }
 }
