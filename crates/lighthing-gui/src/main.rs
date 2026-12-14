@@ -91,12 +91,12 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
-    GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, MapWindowPoints, MonitorFromRect,
-    MonitorFromWindow, RedrawWindow, RestoreDC, SaveDC, ScreenToClient, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
-    RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
+    GetTextExtentPoint32W, GetUpdateRect, IntersectClipRect, InvalidateRect, MapWindowPoints,
+    MonitorFromRect, MonitorFromWindow, RedrawWindow, RestoreDC, SaveDC, ScreenToClient,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, ValidateRect, DT_CENTER,
+    DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::{
     CoFreeUnusedLibrariesEx, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -430,6 +430,8 @@ const WM_APP_INDEX_SUPPLEMENT: u32 = WM_APP + 29;
 const WM_TRANSFER_DONE: u32 = WM_APP + 34;
 const WM_HEADER_RCLICK: u32 = WM_APP + 35;
 const WM_RAM_REFRESH: u32 = WM_APP + 36;
+const WM_SETREDRAW: u32 = 0x000B;
+const WM_NCPAINT: u32 = 0x0085;
 const WM_DROPFILES: u32 = 0x0233;
 const WM_VSCROLL: u32 = 0x0115;
 const LVM_GETCOLUMNORDERARRAY: u32 = 0x103B;
@@ -451,6 +453,7 @@ const LVM_SCROLL: u32 = 0x1014;
 const LVM_GETCOUNTPERPAGE: u32 = 0x1028;
 const LVM_SETITEMSTATE: u32 = 0x102B;
 const LVM_GETSELECTEDCOUNT: u32 = 0x1032;
+const LVNI_FOCUSED: usize = 0x0001;
 const LVNI_SELECTED: usize = 0x0002;
 const LVIR_BOUNDS: usize = 0;
 const LVIS_FOCUSED: u32 = 0x0001;
@@ -532,6 +535,7 @@ struct GuiApp {
     in_deferred_repaint: Cell<bool>,
     paint_retry_count: Cell<u8>,
     suppress_en_change: Rc<Cell<bool>>,
+    suppress_list_sync_notify: Rc<Cell<bool>>,
 }
 
 const MAX_CONSECUTIVE_PAINT_RETRIES: u8 = 2;
@@ -604,6 +608,8 @@ impl Drop for SuppressEnChangeGuard {
         self.0.set(self.1);
     }
 }
+
+type SuppressListSyncGuard = SuppressEnChangeGuard;
 
 struct ListPaintDepthGuard(Rc<Cell<u32>>);
 
@@ -875,6 +881,40 @@ impl VirtualSnapshot {
         self.cache[slot].as_ref().map(|(_, h)| h)
     }
 
+    fn vis_row_fp_at(&self, row: usize) -> Option<VisRowFp> {
+        let eid = self.entry_id_at(row)?;
+        if (eid & DELTA_BIT) != 0 {
+            let idx = (eid & !DELTA_BIT) as usize;
+            let de = self.overlay_snap.added_get(idx)?;
+            Some(VisRowFp {
+                eid,
+                delta_size: de.size.unwrap_or(u64::MAX),
+                delta_mtime: de.mtime_sec,
+            })
+        } else {
+            Some(VisRowFp {
+                eid,
+                delta_size: u64::MAX,
+                delta_mtime: 0,
+            })
+        }
+    }
+
+    fn visible_row_fps(&self, top: usize, count: usize) -> Vec<VisRowFp> {
+        let total = self.visible_count();
+        let end = top.saturating_add(count).min(total);
+        if top >= end {
+            return Vec::new();
+        }
+        (top..end).filter_map(|r| self.vis_row_fp_at(r)).collect()
+    }
+
+    fn entry_size_and_is_dir_at(&self, row: usize) -> Option<(Option<u64>, bool)> {
+        let eid = self.entry_id_at(row)?;
+        let eng = self.engine.read().unwrap();
+        eng.entry_size_and_is_dir(eid, Some(&*self.overlay_snap))
+    }
+
     fn clear_cache(&mut self) {
         for slot in &mut self.cache {
             *slot = None;
@@ -905,6 +945,32 @@ impl VirtualSnapshot {
             self.clear_cache();
         }
         removed
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VisRowFp {
+    eid: u32,
+    delta_size: u64,
+    delta_mtime: u32,
+}
+
+#[inline]
+fn is_alt_list_row(row: usize, parity_xor: usize, enabled: bool) -> bool {
+    enabled && ((row ^ parity_xor) & 1) == 1
+}
+
+#[inline]
+fn updated_zebra_parity_xor(prev_xor: usize, old_top: usize, new_top: usize) -> usize {
+    prev_xor ^ ((old_top ^ new_top) & 1)
+}
+
+#[inline]
+fn live_refresh_delay_ms(raw_query: &str, total_hits: usize) -> u32 {
+    if raw_query.trim().is_empty() || total_hits > 100_000 {
+        1200
+    } else {
+        250
     }
 }
 
@@ -1022,8 +1088,8 @@ struct GuiState {
     wsl_progress_total: usize,
     last_sync_perf_sample: std::time::Instant,
     preserved_sel_paths: Vec<String>,
-    preserved_top_index: usize,
-    preserved_visible_eids: Vec<u32>,
+    sync_refresh_timer_armed: bool,
+    zebra_parity_xor: usize,
     pending_shell_reconcile_paths: Vec<(String, bool)>,
     smoke_test: bool,
     tray: Option<TrayHandle>,
@@ -1048,6 +1114,7 @@ struct GuiState {
     chrome: Rc<Cell<GuiChrome>>,
     pending_defer_flags: Rc<Cell<u32>>,
     suppress_en_change: Rc<Cell<bool>>,
+    suppress_list_sync_notify: Rc<Cell<bool>>,
     hist_btn_hot: bool,
     hist_btn_tracking: bool,
     hwnd_update_btn: HWND,
@@ -2867,22 +2934,6 @@ fn should_defer_rebuild_refresh(window_visible: bool, minimized: bool) -> bool {
 }
 
 fn trigger_live_refresh(st: &mut GuiState) {
-    let top = unsafe { SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize };
-    st.preserved_top_index = top;
-    {
-        let total = st.snap.visible_count();
-        let end = (top + 64).min(total);
-        st.preserved_visible_eids = (top..end)
-            .filter_map(|r| st.snap.entry_id_at(r))
-            .collect();
-    }
-    if st.preserved_sel_paths.is_empty() {
-        st.preserved_sel_paths = selected_items_info(st)
-            .into_iter()
-            .take(64)
-            .map(|(_, p, _)| p)
-            .collect();
-    }
     trigger_query_ex(st, true);
 }
 
@@ -2905,7 +2956,10 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
     if !is_live_refresh {
         st.priority_gate.note_user_input();
         st.preserved_sel_paths.clear();
-        st.preserved_visible_eids.clear();
+        st.sync_refresh_timer_armed = false;
+        unsafe {
+            let _ = KillTimer(st.hwnd_main, TIMER_SYNC_REFRESH);
+        }
     }
     let (raw, full_q) = composed_query_parts(st);
     if st.filter_idx == FILTER_APP_IDX {
@@ -2931,6 +2985,24 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
             st.app_supplement_query = trimmed.clone();
         }
 
+        let is_thumb = st.cfg.view_mode == ViewMode::Thumbnails && !st.hwnd_thumb.is_null();
+        let old_vis_slice: Vec<String> = if is_live_refresh && !is_thumb {
+            let top = unsafe { SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize };
+            let page =
+                unsafe { SendMessageW(st.hwnd_list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize };
+            let end = top.saturating_add(page + 1).min(st.app_hits.len());
+            (top..end)
+                .map(|r| st.app_hits[r].entry.launch_full_path())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let app_live_anchor = if is_live_refresh {
+            Some(unsafe { capture_live_selection_anchor(st) })
+        } else {
+            st.zebra_parity_xor = 0;
+            None
+        };
         let t0 = std::time::Instant::now();
         let (need_scan, alias_rules) = {
             let cat = st.app_catalog.read().unwrap();
@@ -2966,16 +3038,34 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         let n = st.app_hits.len();
         st.thumb_grid.set_item_count(n, !is_live_refresh);
         unsafe {
-            SendMessageW(
-                st.hwnd_list,
-                LVM_SETITEMCOUNT,
-                n,
-                if is_live_refresh {
-                    (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM
-                } else {
-                    0
-                },
-            );
+            let _sync_guard = SuppressListSyncGuard::enter(&st.suppress_list_sync_notify);
+            let old_app_count = SendMessageW(st.hwnd_list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+            let was_clean_before = !is_thumb
+                && !st.hwnd_list.is_null()
+                && GetUpdateRect(st.hwnd_list, null_mut(), 0) == 0;
+            let row_h = if !is_thumb && !st.hwnd_list.is_null() {
+                let probe_row = app_live_anchor.as_ref().map_or(0, |a| a.old_top);
+                measure_list_row_height(st.hwnd_list, st.hwnd_main, probe_row, old_app_count)
+            } else {
+                scale(22, window_dpi(st.hwnd_main))
+            };
+            let old_zebra_xor = st.zebra_parity_xor;
+            if !is_thumb && !st.hwnd_list.is_null() {
+                SendMessageW(st.hwnd_list, WM_SETREDRAW, 0, 0);
+            }
+            if !is_live_refresh || n != old_app_count {
+                SendMessageW(
+                    st.hwnd_list,
+                    LVM_SETITEMCOUNT,
+                    n,
+                    if is_live_refresh {
+                        (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM
+                    } else {
+                        0
+                    },
+                );
+            }
+            let mut app_client_identical = false;
             if n == 0 {
                 clear_list_selection(st.hwnd_list);
                 st.thumb_grid.clear_selection();
@@ -2987,12 +3077,36 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
                     st.thumb_grid.clear_selection();
                     st.manual_selection = false;
                 }
-            } else if !st.preserved_sel_paths.is_empty() {
-                let preserved = std::mem::take(&mut st.preserved_sel_paths);
-                let _ = restore_app_selection_by_paths(st, &preserved);
+            } else {
+                let explicit = std::mem::take(&mut st.preserved_sel_paths);
+                if let Some(anchor) = app_live_anchor {
+                    app_client_identical = restore_app_selection_and_scroll(
+                        st,
+                        &anchor,
+                        &explicit,
+                        n,
+                        row_h,
+                        &old_vis_slice,
+                        old_app_count,
+                        was_clean_before,
+                        old_zebra_xor,
+                    );
+                } else if !explicit.is_empty() {
+                    let _ = restore_app_selection_by_paths(st, &explicit);
+                }
             }
-            InvalidateRect(st.hwnd_list, null(), 0);
-            if !st.hwnd_thumb.is_null() {
+            if !is_thumb && !st.hwnd_list.is_null() {
+                if app_client_identical {
+                    ValidateRect(st.hwnd_list, null());
+                    SendMessageW(st.hwnd_list, WM_SETREDRAW, 1, 0);
+                    SendMessageW(st.hwnd_list, WM_NCPAINT, 1, 0);
+                } else {
+                    SendMessageW(st.hwnd_list, WM_SETREDRAW, 1, 0);
+                    SendMessageW(st.hwnd_list, WM_NCPAINT, 1, 0);
+                    InvalidateRect(st.hwnd_list, null(), 0);
+                }
+            }
+            if !st.hwnd_thumb.is_null() && is_thumb {
                 InvalidateRect(st.hwnd_thumb, null(), 0);
             }
         }
@@ -3581,9 +3695,9 @@ fn update_status_bar(st: &mut GuiState) {
     } else {
         let mut bytes = 0u64;
         for &r in &sel_rows {
-            if let Some(h) = st.snap.get_row(r) {
-                if !h.is_dir {
-                    bytes = bytes.saturating_add(h.size.unwrap_or(0));
+            if let Some((sz, is_dir)) = st.snap.entry_size_and_is_dir_at(r) {
+                if !is_dir {
+                    bytes = bytes.saturating_add(sz.unwrap_or(0));
                 }
             }
         }
@@ -7102,6 +7216,920 @@ fn restore_app_selection_by_paths(st: &mut GuiState, targets: &[String]) -> bool
     }
     st.thumb_grid.set_selection(&matched, matched.first().copied());
     true
+}
+
+#[derive(Clone, Debug)]
+struct PreservedSelItem {
+    old_row: usize,
+    eid: Option<u32>,
+    path: String,
+}
+
+#[derive(Clone, Debug)]
+struct LiveSelectionAnchor {
+    items: Vec<PreservedSelItem>,
+    anchor_idx: usize,
+    old_focused_row: Option<usize>,
+    old_top: usize,
+    page_rows: usize,
+    anchor_was_visible: bool,
+    anchor_rel_offset: usize,
+    thumb_anchor_top_px: Option<i32>,
+    is_thumb: bool,
+}
+
+fn pick_selection_anchor_idx(
+    rows: &[usize],
+    focused: Option<usize>,
+    top: usize,
+    page: usize,
+) -> Option<(usize, bool)> {
+    if rows.is_empty() {
+        return None;
+    }
+    let page_eff = page.max(1);
+    let end = top.saturating_add(page_eff);
+    let is_vis = |r: usize| r >= top && r < end;
+    if let Some(f) = focused {
+        if let Some(idx) = rows.iter().position(|&r| r == f) {
+            return Some((idx, is_vis(rows[idx])));
+        }
+    }
+    if let Some(idx) = rows.iter().position(|&r| is_vis(r)) {
+        return Some((idx, true));
+    }
+    Some((0, false))
+}
+
+fn compute_anchored_top_index(
+    new_anchor_row: usize,
+    old_rel_offset: usize,
+    show_n: usize,
+    page_rows: usize,
+) -> usize {
+    let max_top = show_n.saturating_sub(page_rows.max(1));
+    new_anchor_row.saturating_sub(old_rel_offset).min(max_top)
+}
+
+unsafe fn focused_list_row(hwnd_list: HWND) -> Option<usize> {
+    if hwnd_list.is_null() {
+        return None;
+    }
+    let pos = SendMessageW(hwnd_list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as LPARAM);
+    if pos >= 0 {
+        Some(pos as usize)
+    } else {
+        None
+    }
+}
+
+unsafe fn capture_live_selection_anchor_inner(
+    st: &mut GuiState,
+    is_thumb: bool,
+    old_top: usize,
+    page_rows: usize,
+    focused: Option<usize>,
+    mut rows: Vec<usize>,
+) -> LiveSelectionAnchor {
+    if rows.len() > 64 {
+        let mut kept: Vec<usize> = Vec::with_capacity(64);
+        if let Some(f) = focused {
+            if rows.contains(&f) {
+                kept.push(f);
+            }
+        }
+        for r in rows {
+            if kept.len() >= 64 {
+                break;
+            }
+            if !kept.contains(&r) {
+                kept.push(r);
+            }
+        }
+        kept.sort_unstable();
+        rows = kept;
+    }
+
+    let mut items = Vec::with_capacity(rows.len());
+    for r in &rows {
+        if let Some((_, full, _)) = row_full_path_and_meta(st, *r) {
+            let eid = if st.filter_idx == FILTER_APP_IDX {
+                None
+            } else {
+                st.snap.entry_id_at(*r)
+            };
+            items.push(PreservedSelItem {
+                old_row: *r,
+                eid,
+                path: full,
+            });
+        }
+    }
+
+    let captured_rows: Vec<usize> = items.iter().map(|i| i.old_row).collect();
+    if is_thumb {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(st.hwnd_thumb, &mut rc);
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        let dpi = window_dpi(st.hwnd_main);
+
+        let mut chosen_idx = focused
+            .and_then(|f| captured_rows.iter().position(|&r| r == f))
+            .unwrap_or(0);
+        let mut top_px = captured_rows
+            .get(chosen_idx)
+            .and_then(|&r| st.thumb_grid.item_viewport_top(r, cw, ch, dpi));
+        if top_px.is_none() {
+            for (idx, &r) in captured_rows.iter().enumerate() {
+                if let Some(tp) = st.thumb_grid.item_viewport_top(r, cw, ch, dpi) {
+                    chosen_idx = idx;
+                    top_px = Some(tp);
+                    break;
+                }
+            }
+        }
+        let anchor_row = captured_rows.get(chosen_idx).copied().unwrap_or(0);
+        return LiveSelectionAnchor {
+            items,
+            anchor_idx: chosen_idx,
+            old_focused_row: focused,
+            old_top,
+            page_rows,
+            anchor_was_visible: top_px.is_some(),
+            anchor_rel_offset: anchor_row.saturating_sub(old_top),
+            thumb_anchor_top_px: top_px,
+            is_thumb: true,
+        };
+    }
+
+    let (anchor_idx, anchor_was_visible) =
+        pick_selection_anchor_idx(&captured_rows, focused, old_top, page_rows).unwrap_or((0, false));
+    let anchor_row = captured_rows.get(anchor_idx).copied().unwrap_or(0);
+    LiveSelectionAnchor {
+        items,
+        anchor_idx,
+        old_focused_row: focused,
+        old_top,
+        page_rows,
+        anchor_was_visible,
+        anchor_rel_offset: anchor_row.saturating_sub(old_top),
+        thumb_anchor_top_px: None,
+        is_thumb: false,
+    }
+}
+
+unsafe fn capture_live_selection_anchor(st: &mut GuiState) -> LiveSelectionAnchor {
+    let is_thumb = st.cfg.view_mode == ViewMode::Thumbnails && !st.hwnd_thumb.is_null();
+    let old_top = SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    let page_rows = SendMessageW(st.hwnd_list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+    let focused = if is_thumb {
+        st.thumb_grid.focused_row()
+    } else {
+        focused_list_row(st.hwnd_list)
+    };
+    let rows = active_selected_rows(st);
+    capture_live_selection_anchor_inner(st, is_thumb, old_top, page_rows, focused, rows)
+}
+
+#[derive(Clone, Debug)]
+struct ListViewportMetrics {
+    old_count: usize,
+    old_top: usize,
+    page_rows: usize,
+    row_h: i32,
+    old_focused: Option<usize>,
+    old_sel_rows: Vec<usize>,
+    was_clean_before: bool,
+}
+
+unsafe fn measure_list_row_height(
+    hwnd_list: HWND,
+    hwnd_main: HWND,
+    visible_row: usize,
+    show_n: usize,
+) -> i32 {
+    if !hwnd_list.is_null() && show_n > 0 {
+        let mut rc_item: RECT = std::mem::zeroed();
+        rc_item.left = LVIR_BOUNDS as i32;
+        let probe = visible_row.min(show_n.saturating_sub(1));
+        if SendMessageW(
+            hwnd_list,
+            LVM_GETITEMRECT,
+            probe,
+            &mut rc_item as *mut _ as LPARAM,
+        ) != 0
+            && rc_item.bottom > rc_item.top
+        {
+            return rc_item.bottom - rc_item.top;
+        }
+        rc_item = std::mem::zeroed();
+        rc_item.left = LVIR_BOUNDS as i32;
+        if SendMessageW(hwnd_list, LVM_GETITEMRECT, 0, &mut rc_item as *mut _ as LPARAM) != 0
+            && rc_item.bottom > rc_item.top
+        {
+            return rc_item.bottom - rc_item.top;
+        }
+    }
+    scale(22, window_dpi(hwnd_main))
+}
+
+unsafe fn capture_list_viewport_metrics(hwnd_list: HWND, hwnd_main: HWND) -> ListViewportMetrics {
+    if hwnd_list.is_null() {
+        return ListViewportMetrics {
+            old_count: 0,
+            old_top: 0,
+            page_rows: 1,
+            row_h: scale(22, window_dpi(hwnd_main)),
+            old_focused: None,
+            old_sel_rows: Vec::new(),
+            was_clean_before: false,
+        };
+    }
+    let old_count = SendMessageW(hwnd_list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+    let old_top = SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    let page_rows = SendMessageW(hwnd_list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+    let row_h = measure_list_row_height(hwnd_list, hwnd_main, old_top, old_count);
+    let old_focused = focused_list_row(hwnd_list);
+    let old_sel_rows = selected_rows(hwnd_list);
+    let was_clean_before = GetUpdateRect(hwnd_list, null_mut(), 0) == 0;
+    ListViewportMetrics {
+        old_count,
+        old_top,
+        page_rows,
+        row_h,
+        old_focused,
+        old_sel_rows,
+        was_clean_before,
+    }
+}
+
+unsafe fn capture_live_selection_anchor_with_metrics(
+    st: &mut GuiState,
+    metrics: &ListViewportMetrics,
+) -> LiveSelectionAnchor {
+    let is_thumb = st.cfg.view_mode == ViewMode::Thumbnails && !st.hwnd_thumb.is_null();
+    let focused = if is_thumb {
+        st.thumb_grid.focused_row()
+    } else {
+        metrics.old_focused
+    };
+    let rows = if is_thumb {
+        st.thumb_grid.selected_rows()
+    } else {
+        metrics.old_sel_rows.clone()
+    };
+    capture_live_selection_anchor_inner(
+        st,
+        is_thumb,
+        metrics.old_top,
+        metrics.page_rows,
+        focused,
+        rows,
+    )
+}
+
+fn resolve_path_row_fast(
+    snap: &VirtualSnapshot,
+    target_path: &str,
+    show_n: usize,
+) -> Option<usize> {
+    if show_n == 0 {
+        return None;
+    }
+    let norm = lighthing_core::overlay::normalize_win_path(target_path);
+    if norm.is_empty() {
+        return None;
+    }
+    if snap.overlay_snap.has_live_added() {
+        for idx in (0..snap.overlay_snap.added_len()).rev() {
+            if let Some(de) = snap.overlay_snap.added_get(idx) {
+                if !de.deleted && de.full_path().eq_ignore_ascii_case(&norm) {
+                    if let Some(r) = snap.row_of_eid(DELTA_BIT | (idx as u32)) {
+                        if r < show_n {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let base_ids = {
+        let eng = snap.engine.read().unwrap();
+        eng.find_all_entry_ids_by_paths_batch(&[norm.as_str()])
+    };
+    if let Some(ids) = base_ids.first() {
+        for &gid in ids {
+            if !snap.overlay_snap.is_deleted(gid as usize) {
+                if let Some(r) = snap.row_of_eid(gid) {
+                    if r < show_n {
+                        return Some(r);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_preserved_item_row(
+    snap: &VirtualSnapshot,
+    item: &PreservedSelItem,
+    show_n: usize,
+) -> Option<usize> {
+    if show_n == 0 {
+        return None;
+    }
+    if let Some(eid) = item.eid {
+        if let Some(r) = snap.row_of_eid(eid) {
+            if r < show_n {
+                if (eid & DELTA_BIT) == 0 {
+                    if !snap.overlay_snap.is_deleted(eid as usize) {
+                        return Some(r);
+                    }
+                } else {
+                    let idx = (eid & !DELTA_BIT) as usize;
+                    if let Some(de) = snap.overlay_snap.added_get(idx) {
+                        let norm = lighthing_core::overlay::normalize_win_path(&item.path);
+                        if !de.deleted && de.full_path().eq_ignore_ascii_case(&norm) {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    resolve_path_row_fast(snap, &item.path, show_n)
+}
+
+unsafe fn apply_list_and_thumb_selection(
+    st: &mut GuiState,
+    matched_rows: &[usize],
+    focused_row: Option<usize>,
+) {
+    clear_list_selection(st.hwnd_list);
+    if matched_rows.is_empty() {
+        st.thumb_grid.clear_selection();
+        return;
+    }
+    let focus = focused_row
+        .filter(|r| matched_rows.contains(r))
+        .unwrap_or(matched_rows[0]);
+    for &mr in matched_rows {
+        let state = if mr == focus {
+            LVIS_SELECTED | LVIS_FOCUSED
+        } else {
+            LVIS_SELECTED
+        };
+        let set = LVITEMW {
+            stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+            state,
+            ..std::mem::zeroed()
+        };
+        SendMessageW(st.hwnd_list, LVM_SETITEMSTATE, mr, &set as *const _ as LPARAM);
+    }
+    SendMessageW(st.hwnd_list, LVM_SETSELECTIONMARK, 0, focus as LPARAM);
+    st.thumb_grid.set_selection(matched_rows, Some(focus));
+}
+
+unsafe fn scroll_list_to_top_index_with_row_h(
+    hwnd_list: HWND,
+    target_top: usize,
+    must_visible_row: Option<usize>,
+    show_n: usize,
+    page_rows: usize,
+    row_h: i32,
+) -> usize {
+    if show_n == 0 || hwnd_list.is_null() {
+        return 0;
+    }
+    let clamped_target = target_top.min(show_n.saturating_sub(1));
+    let eff_row_h = row_h.max(1);
+
+    for _ in 0..2 {
+        let cur_top = SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+        if cur_top == clamped_target {
+            break;
+        }
+        let dy = ((clamped_target as i64 - cur_top as i64).saturating_mul(eff_row_h as i64))
+            .clamp(i32::MIN as i64, i32::MAX as i64);
+        SendMessageW(hwnd_list, LVM_SCROLL, 0, dy as LPARAM);
+    }
+
+    let mut final_top = SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    if let Some(row) = must_visible_row {
+        if row < show_n {
+            let page = page_rows.max(1);
+            if row < final_top || row >= final_top.saturating_add(page) {
+                SendMessageW(hwnd_list, LVM_ENSUREVISIBLE, row, 0);
+                final_top = SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+            }
+        }
+    }
+    final_top
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_live_viewport_visually_identical<T: PartialEq>(
+    is_thumb: bool,
+    show_n: usize,
+    old_count: usize,
+    was_clean_before: bool,
+    old_vis_fps: &[T],
+    new_vis_fps: &[T],
+    old_top: usize,
+    new_top: usize,
+    page_rows: usize,
+    old_sel_rows: &[usize],
+    new_sel_rows: &[usize],
+    old_focused: Option<usize>,
+    new_focused: Option<usize>,
+    alt_row_color: bool,
+    old_zebra_xor: usize,
+    new_zebra_xor: usize,
+) -> bool {
+    if is_thumb || show_n == 0 || old_count == 0 || !was_clean_before {
+        return false;
+    }
+    if old_vis_fps != new_vis_fps {
+        return false;
+    }
+    if alt_row_color && ((old_top ^ old_zebra_xor) & 1) != ((new_top ^ new_zebra_xor) & 1) {
+        return false;
+    }
+    let vis_span = page_rows.saturating_add(1);
+    let rel_slice = |rows: &[usize], base: usize| -> Vec<usize> {
+        rows.iter()
+            .filter_map(|&r| {
+                let d = r.checked_sub(base)?;
+                (d < vis_span).then_some(d)
+            })
+            .collect()
+    };
+    if rel_slice(old_sel_rows, old_top) != rel_slice(new_sel_rows, new_top) {
+        return false;
+    }
+    let rel_focus = |f: Option<usize>, base: usize| -> Option<usize> {
+        let r = f?;
+        let d = r.checked_sub(base)?;
+        (d < vis_span).then_some(d)
+    };
+    rel_focus(old_focused, old_top) == rel_focus(new_focused, new_top)
+}
+
+#[derive(Clone, Debug)]
+struct ListSyncPlan {
+    hwnd_list: HWND,
+    hwnd_thumb: HWND,
+    hwnd_main: HWND,
+    is_thumb: bool,
+    show_n: usize,
+    old_top: usize,
+    page_rows: usize,
+    row_h: i32,
+    set_count_flags: Option<LPARAM>,
+    clear_selection: bool,
+    new_selection: Option<(Vec<usize>, Option<usize>)>,
+    scroll_target_top: Option<usize>,
+    must_visible_row: Option<usize>,
+    select_aligned: Option<(usize, EnterScrollAlign)>,
+    client_pixels_identical: bool,
+    invalidate_thumb: bool,
+}
+
+unsafe fn apply_list_sync_plan(app: &GuiApp, plan: &ListSyncPlan) {
+    let _sync_guard = SuppressListSyncGuard::enter(&app.suppress_list_sync_notify);
+    if !plan.is_thumb && !plan.hwnd_list.is_null() {
+        let need_list_op = plan.set_count_flags.is_some()
+            || plan.clear_selection
+            || plan.new_selection.is_some()
+            || plan.scroll_target_top.is_some_and(|t| t != plan.old_top)
+            || plan.select_aligned.is_some()
+            || !plan.client_pixels_identical;
+        if need_list_op {
+            SendMessageW(plan.hwnd_list, WM_SETREDRAW, 0, 0);
+            if let Some(flags) = plan.set_count_flags {
+                SendMessageW(plan.hwnd_list, LVM_SETITEMCOUNT, plan.show_n, flags);
+            }
+            if plan.clear_selection {
+                clear_list_selection(plan.hwnd_list);
+            }
+            if let Some((ref matched, focus_opt)) = plan.new_selection {
+                if !plan.clear_selection {
+                    clear_list_selection(plan.hwnd_list);
+                }
+                if !matched.is_empty() {
+                    let focus = focus_opt
+                        .filter(|r| matched.contains(r))
+                        .unwrap_or(matched[0]);
+                    for &mr in matched {
+                        let state = if mr == focus {
+                            LVIS_SELECTED | LVIS_FOCUSED
+                        } else {
+                            LVIS_SELECTED
+                        };
+                        let set = LVITEMW {
+                            stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+                            state,
+                            ..std::mem::zeroed()
+                        };
+                        SendMessageW(
+                            plan.hwnd_list,
+                            LVM_SETITEMSTATE,
+                            mr,
+                            &set as *const _ as LPARAM,
+                        );
+                    }
+                    SendMessageW(plan.hwnd_list, LVM_SETSELECTIONMARK, 0, focus as LPARAM);
+                }
+            }
+            let mut scrolled_top = SendMessageW(plan.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+            if let Some(target_top) = plan.scroll_target_top {
+                scrolled_top = scroll_list_to_top_index_with_row_h(
+                    plan.hwnd_list,
+                    target_top,
+                    plan.must_visible_row,
+                    plan.show_n,
+                    plan.page_rows,
+                    plan.row_h,
+                );
+            }
+            if let Some((row, align)) = plan.select_aligned {
+                let set = LVITEMW {
+                    stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+                    state: LVIS_SELECTED | LVIS_FOCUSED,
+                    ..std::mem::zeroed()
+                };
+                SendMessageW(plan.hwnd_list, LVM_SETITEMSTATE, row, &set as *const _ as LPARAM);
+                SendMessageW(plan.hwnd_list, LVM_SETSELECTIONMARK, 0, row as LPARAM);
+                scroll_list_row_with_align(plan.hwnd_list, plan.hwnd_main, row, plan.show_n, align);
+            }
+
+            let skip_client_paint = plan.client_pixels_identical
+                && plan.select_aligned.is_none()
+                && plan.scroll_target_top.is_none_or(|t| scrolled_top == t);
+            if skip_client_paint {
+                ValidateRect(plan.hwnd_list, null());
+                SendMessageW(plan.hwnd_list, WM_SETREDRAW, 1, 0);
+                SendMessageW(plan.hwnd_list, WM_NCPAINT, 1, 0);
+            } else {
+                SendMessageW(plan.hwnd_list, WM_SETREDRAW, 1, 0);
+                SendMessageW(plan.hwnd_list, WM_NCPAINT, 1, 0);
+                InvalidateRect(plan.hwnd_list, null(), 0);
+            }
+            if plan.select_aligned.is_some() {
+                SetFocus(plan.hwnd_list);
+            }
+        }
+    } else if plan.is_thumb && !plan.hwnd_thumb.is_null() {
+        if plan.select_aligned.is_some() {
+            SetFocus(plan.hwnd_thumb);
+        }
+        if plan.invalidate_thumb {
+            InvalidateRect(plan.hwnd_thumb, null(), 0);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_snap_live_sync(
+    st: &mut GuiState,
+    metrics: &ListViewportMetrics,
+    anchor: &LiveSelectionAnchor,
+    explicit: &[String],
+    show_n: usize,
+    is_live_stage: bool,
+    old_vis_fps: &[VisRowFp],
+    old_zebra_xor: usize,
+) -> ListSyncPlan {
+    let is_thumb = anchor.is_thumb;
+    let set_count_flags = if !is_live_stage || show_n != metrics.old_count {
+        Some((LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM)
+    } else {
+        None
+    };
+
+    if show_n == 0 {
+        st.thumb_grid.clear_selection();
+        st.manual_selection = false;
+        return ListSyncPlan {
+            hwnd_list: st.hwnd_list,
+            hwnd_thumb: st.hwnd_thumb,
+            hwnd_main: st.hwnd_main,
+            is_thumb,
+            show_n: 0,
+            old_top: metrics.old_top,
+            page_rows: metrics.page_rows,
+            row_h: metrics.row_h,
+            set_count_flags,
+            clear_selection: true,
+            new_selection: None,
+            scroll_target_top: None,
+            must_visible_row: None,
+            select_aligned: None,
+            client_pixels_identical: false,
+            invalidate_thumb: is_thumb,
+        };
+    }
+
+    let mut new_anchor_row: Option<usize> = None;
+    let mut new_focused_row: Option<usize> = None;
+    let mut ensure_explicit_row: Option<usize> = None;
+    let mut clear_selection = false;
+    let mut new_selection: Option<(Vec<usize>, Option<usize>)> = None;
+    let mut effective_sel_rows = metrics.old_sel_rows.clone();
+    let mut effective_focused = metrics.old_focused;
+
+    if !explicit.is_empty() {
+        let mut matched = Vec::with_capacity(explicit.len());
+        for target in explicit {
+            if let Some(r) = resolve_path_row_fast(&st.snap, target, show_n) {
+                if !matched.contains(&r) {
+                    matched.push(r);
+                }
+            }
+        }
+        let focus = matched.first().copied();
+        st.thumb_grid.set_selection(&matched, focus);
+        effective_sel_rows = matched.clone();
+        effective_focused = focus;
+        if matched.is_empty() {
+            clear_selection = true;
+        } else {
+            new_selection = Some((matched, focus));
+        }
+        new_anchor_row = focus;
+        ensure_explicit_row = focus;
+    } else if !anchor.items.is_empty() {
+        let mut matched: Vec<usize> = Vec::with_capacity(anchor.items.len());
+        for (idx, item) in anchor.items.iter().enumerate() {
+            if let Some(r) = find_preserved_item_row(&st.snap, item, show_n) {
+                if !matched.contains(&r) {
+                    matched.push(r);
+                }
+                if idx == anchor.anchor_idx {
+                    new_anchor_row = Some(r);
+                }
+                if anchor.old_focused_row == Some(item.old_row) {
+                    new_focused_row = Some(r);
+                }
+            }
+        }
+        if new_anchor_row.is_none() {
+            new_anchor_row = matched.first().copied();
+        }
+        let old_rows: Vec<usize> = anchor.items.iter().map(|i| i.old_row).collect();
+        let selection_changed = matched != old_rows || new_focused_row != anchor.old_focused_row;
+        if selection_changed {
+            let focus = new_focused_row
+                .filter(|r| matched.contains(r))
+                .or_else(|| matched.first().copied());
+            st.thumb_grid.set_selection(&matched, focus);
+            effective_sel_rows = matched.clone();
+            effective_focused = focus;
+            if matched.is_empty() {
+                st.manual_selection = false;
+                clear_selection = true;
+            } else {
+                new_selection = Some((matched, focus));
+            }
+        }
+    }
+
+    let pin_viewport = anchor.anchor_was_visible && new_anchor_row.is_some();
+    if is_thumb {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(st.hwnd_thumb, &mut rc) };
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        let dpi = window_dpi(st.hwnd_main);
+        if pin_viewport {
+            if let (Some(ar), Some(top_px)) = (new_anchor_row, anchor.thumb_anchor_top_px) {
+                st.thumb_grid.anchor_scroll_to_row(st.hwnd_thumb, ar, top_px, cw, ch, dpi);
+            } else if let Some(ar) = new_anchor_row {
+                st.thumb_grid.ensure_row_visible(st.hwnd_thumb, ar, cw, ch, dpi);
+            } else {
+                st.thumb_grid.sync_scrollbar(st.hwnd_thumb, cw, ch, dpi);
+            }
+        } else if let Some(ar) = ensure_explicit_row {
+            st.thumb_grid.ensure_row_visible(st.hwnd_thumb, ar, cw, ch, dpi);
+        } else {
+            st.thumb_grid.sync_scrollbar(st.hwnd_thumb, cw, ch, dpi);
+        }
+        return ListSyncPlan {
+            hwnd_list: st.hwnd_list,
+            hwnd_thumb: st.hwnd_thumb,
+            hwnd_main: st.hwnd_main,
+            is_thumb: true,
+            show_n,
+            old_top: metrics.old_top,
+            page_rows: metrics.page_rows,
+            row_h: metrics.row_h,
+            set_count_flags,
+            clear_selection,
+            new_selection,
+            scroll_target_top: None,
+            must_visible_row: None,
+            select_aligned: None,
+            client_pixels_identical: false,
+            invalidate_thumb: true,
+        };
+    }
+
+    let max_top = show_n.saturating_sub(anchor.page_rows.max(1));
+    let target_top = if pin_viewport {
+        compute_anchored_top_index(
+            new_anchor_row.unwrap(),
+            anchor.anchor_rel_offset,
+            show_n,
+            anchor.page_rows,
+        )
+    } else {
+        anchor.old_top.min(max_top)
+    };
+    if pin_viewport && target_top != metrics.old_top {
+        st.zebra_parity_xor = updated_zebra_parity_xor(old_zebra_xor, metrics.old_top, target_top);
+    }
+    let must_vis = if pin_viewport {
+        new_anchor_row
+    } else {
+        ensure_explicit_row
+    };
+    let new_vis_fps = if is_live_stage {
+        st.snap.visible_row_fps(target_top, metrics.page_rows + 1)
+    } else {
+        Vec::new()
+    };
+    let client_pixels_identical = is_live_stage
+        && is_live_viewport_visually_identical(
+            false,
+            show_n,
+            metrics.old_count,
+            metrics.was_clean_before,
+            old_vis_fps,
+            &new_vis_fps,
+            metrics.old_top,
+            target_top,
+            metrics.page_rows,
+            &metrics.old_sel_rows,
+            &effective_sel_rows,
+            metrics.old_focused,
+            effective_focused,
+            st.cfg.alternate_row_color,
+            old_zebra_xor,
+            st.zebra_parity_xor,
+        );
+
+    ListSyncPlan {
+        hwnd_list: st.hwnd_list,
+        hwnd_thumb: st.hwnd_thumb,
+        hwnd_main: st.hwnd_main,
+        is_thumb: false,
+        show_n,
+        old_top: metrics.old_top,
+        page_rows: metrics.page_rows,
+        row_h: metrics.row_h,
+        set_count_flags,
+        clear_selection,
+        new_selection,
+        scroll_target_top: Some(target_top),
+        must_visible_row: must_vis,
+        select_aligned: None,
+        client_pixels_identical,
+        invalidate_thumb: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn restore_app_selection_and_scroll(
+    st: &mut GuiState,
+    anchor: &LiveSelectionAnchor,
+    explicit: &[String],
+    show_n: usize,
+    row_h: i32,
+    old_vis_slice: &[String],
+    old_app_count: usize,
+    was_clean_before: bool,
+    old_zebra_xor: usize,
+) -> bool {
+    if show_n == 0 {
+        return false;
+    }
+    let find_app = |hits: &[apps::AppHit], p: &str| -> Option<usize> {
+        hits.iter()
+            .position(|h| h.entry.launch_full_path().eq_ignore_ascii_case(p))
+    };
+
+    let old_sel_rows: Vec<usize> = anchor.items.iter().map(|i| i.old_row).collect();
+    let mut new_sel_rows = old_sel_rows.clone();
+    let mut new_focused = anchor.old_focused_row;
+    let mut new_anchor_row: Option<usize> = None;
+    let mut new_focused_row: Option<usize> = None;
+
+    if !explicit.is_empty() {
+        let mut matched = Vec::with_capacity(explicit.len());
+        for p in explicit {
+            if let Some(r) = find_app(&st.app_hits, p) {
+                if !matched.contains(&r) {
+                    matched.push(r);
+                }
+            }
+        }
+        apply_list_and_thumb_selection(st, &matched, matched.first().copied());
+        new_anchor_row = matched.first().copied();
+        new_sel_rows = matched;
+        new_focused = new_anchor_row;
+    } else if !anchor.items.is_empty() {
+        let mut matched = Vec::with_capacity(anchor.items.len());
+        for (idx, item) in anchor.items.iter().enumerate() {
+            if let Some(r) = find_app(&st.app_hits, &item.path) {
+                if !matched.contains(&r) {
+                    matched.push(r);
+                }
+                if idx == anchor.anchor_idx {
+                    new_anchor_row = Some(r);
+                }
+                if anchor.old_focused_row == Some(item.old_row) {
+                    new_focused_row = Some(r);
+                }
+            }
+        }
+        if new_anchor_row.is_none() {
+            new_anchor_row = matched.first().copied();
+        }
+        let sel_changed = matched != old_sel_rows || new_focused_row != anchor.old_focused_row;
+        let resolved_focus = new_focused_row
+            .filter(|r| matched.contains(r))
+            .or_else(|| matched.first().copied());
+        if sel_changed {
+            apply_list_and_thumb_selection(st, &matched, resolved_focus);
+        }
+        new_sel_rows = matched;
+        new_focused = resolved_focus;
+    }
+
+    let pin_viewport = anchor.anchor_was_visible && new_anchor_row.is_some();
+    if anchor.is_thumb {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(st.hwnd_thumb, &mut rc);
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        let dpi = window_dpi(st.hwnd_main);
+        if pin_viewport {
+            if let (Some(ar), Some(top_px)) = (new_anchor_row, anchor.thumb_anchor_top_px) {
+                st.thumb_grid.anchor_scroll_to_row(st.hwnd_thumb, ar, top_px, cw, ch, dpi);
+                return false;
+            }
+        }
+        st.thumb_grid.sync_scrollbar(st.hwnd_thumb, cw, ch, dpi);
+        return false;
+    }
+
+    let max_top = show_n.saturating_sub(anchor.page_rows.max(1));
+    let target_top = if pin_viewport {
+        compute_anchored_top_index(
+            new_anchor_row.unwrap(),
+            anchor.anchor_rel_offset,
+            show_n,
+            anchor.page_rows,
+        )
+    } else {
+        anchor.old_top.min(max_top)
+    };
+    if pin_viewport && target_top != anchor.old_top {
+        st.zebra_parity_xor = updated_zebra_parity_xor(old_zebra_xor, anchor.old_top, target_top);
+    }
+    let scrolled_top = scroll_list_to_top_index_with_row_h(
+        st.hwnd_list,
+        target_top,
+        if pin_viewport { new_anchor_row } else { None },
+        show_n,
+        anchor.page_rows,
+        row_h,
+    );
+    let end = target_top.saturating_add(anchor.page_rows + 1).min(show_n);
+    let new_vis_slice: Vec<String> = (target_top..end)
+        .map(|r| st.app_hits[r].entry.launch_full_path())
+        .collect();
+    scrolled_top == target_top
+        && is_live_viewport_visually_identical(
+            false,
+            show_n,
+            old_app_count,
+            was_clean_before,
+            old_vis_slice,
+            &new_vis_slice,
+            anchor.old_top,
+            target_top,
+            anchor.page_rows,
+            &old_sel_rows,
+            &new_sel_rows,
+            anchor.old_focused_row,
+            new_focused,
+            st.cfg.alternate_row_color,
+            old_zebra_xor,
+            st.zebra_parity_xor,
+        )
 }
 
 unsafe fn scroll_list_row_with_align(
@@ -11748,12 +12776,15 @@ unsafe fn wnd_proc_inner(
             } else if wparam == TIMER_SYNC_REFRESH {
                 KillTimer(hwnd, TIMER_SYNC_REFRESH);
                 if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || st.context_menu_open {
+                    st.sync_refresh_timer_armed = false;
                     st.sync_refresh_deferred = true;
                 } else if GetKeyState(VK_LBUTTON as i32) < 0
                     || GetKeyState(VK_RBUTTON as i32) < 0
                 {
+                    st.sync_refresh_timer_armed = true;
                     SetTimer(hwnd, TIMER_SYNC_REFRESH, 350, None);
                 } else {
+                    st.sync_refresh_timer_armed = false;
                     trigger_live_refresh(&mut st);
                     update_status_bar(&mut st);
                 }
@@ -11839,12 +12870,12 @@ unsafe fn wnd_proc_inner(
                 st.sync_refresh_deferred = true;
                 return 0;
             }
-            let delay_ms = if st.active_opts.query.trim().is_empty() {
-                1200
-            } else {
-                200
-            };
-            SetTimer(hwnd, TIMER_SYNC_REFRESH, delay_ms, None);
+            if !st.sync_refresh_timer_armed {
+                let raw = composed_query_parts(&st).0;
+                let delay_ms = live_refresh_delay_ms(&raw, st.snap.result.total_hits);
+                st.sync_refresh_timer_armed = true;
+                SetTimer(hwnd, TIMER_SYNC_REFRESH, delay_ms, None);
+            }
             0
         }
         WM_REBUILD_DONE => {
@@ -12869,6 +13900,7 @@ unsafe fn wnd_proc_inner(
                         st.context_menu_open = false;
                         if st.sync_refresh_deferred {
                             st.sync_refresh_deferred = false;
+                            st.sync_refresh_timer_armed = true;
                             SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
                         }
                     }
@@ -12903,6 +13935,7 @@ unsafe fn wnd_proc_inner(
                             SetTimer(hwnd, TIMER_SHELL_RECONCILE, 250, None);
                         } else if st.sync_refresh_deferred {
                             st.sync_refresh_deferred = false;
+                            st.sync_refresh_timer_armed = true;
                             SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
                         }
                     }
@@ -13629,7 +14662,8 @@ unsafe fn wnd_proc_inner(
                                     };
                                     cd.clrText = st.pal.sel_fg;
                                 } else {
-                                    let is_alt = st.cfg.alternate_row_color && (row & 1) == 1;
+                                    let is_alt =
+                                        is_alt_list_row(row, st.zebra_parity_xor, st.cfg.alternate_row_color);
                                     cd.clrTextBk = if is_alt {
                                         st.pal.list_alt_bg
                                     } else {
@@ -13649,13 +14683,14 @@ unsafe fn wnd_proc_inner(
                                         LVIS_SELECTED as LPARAM,
                                     ) != 0;
                                 let want_alt_fill = !is_sel
-                                    && (row & 1) == 1
                                     && app.list_paint_depth.get() > 0
-                                    && app
-                                        .state
-                                        .try_borrow()
-                                        .ok()
-                                        .is_some_and(|s| s.cfg.alternate_row_color);
+                                    && app.state.try_borrow().ok().is_some_and(|s| {
+                                        is_alt_list_row(
+                                            row,
+                                            s.zebra_parity_xor,
+                                            s.cfg.alternate_row_color,
+                                        )
+                                    });
                                 let cell_rc = if (is_sel || want_alt_fill)
                                     && app.list_paint_depth.get() > 0
                                 {
@@ -13674,7 +14709,12 @@ unsafe fn wnd_proc_inner(
                                     }
                                     return CDRF_DODEFAULT as LRESULT;
                                 };
-                                let is_alt = !is_sel && st.cfg.alternate_row_color && (row & 1) == 1;
+                                let is_alt = !is_sel
+                                    && is_alt_list_row(
+                                        row,
+                                        st.zebra_parity_xor,
+                                        st.cfg.alternate_row_color,
+                                    );
                                 let is_cut = if !st.cut_paths.is_empty() {
                                     if st.filter_idx == FILTER_APP_IDX {
                                         st.app_hits.get(row).is_some_and(|h| {
@@ -13782,8 +14822,12 @@ unsafe fn wnd_proc_inner(
                                     return CDRF_DODEFAULT as LRESULT;
                                 };
                                 if is_subitem_highlight_active(&st, col) {
-                                    let is_alt =
-                                        !is_selected && st.cfg.alternate_row_color && (row & 1) == 1;
+                                    let is_alt = !is_selected
+                                        && is_alt_list_row(
+                                            row,
+                                            st.zebra_parity_xor,
+                                            st.cfg.alternate_row_color,
+                                        );
                                     let is_cut = if !st.cut_paths.is_empty() {
                                         if st.filter_idx == FILTER_APP_IDX {
                                             st.app_hits.get(row).is_some_and(|h| {
@@ -14085,6 +15129,9 @@ unsafe fn wnd_proc_inner(
                         }
                     }
                     LVN_ENDSCROLL => {
+                        if app.suppress_list_sync_notify.get() {
+                            return 0;
+                        }
                         if let Ok(st) = app.state.try_borrow() {
                             if st.cfg.show_quick_select_col {
                                 InvalidateRect(st.hwnd_list, null(), 0);
@@ -14178,12 +15225,16 @@ unsafe fn wnd_proc_inner(
                                 st.context_menu_open = false;
                                 if st.sync_refresh_deferred {
                                     st.sync_refresh_deferred = false;
+                                    st.sync_refresh_timer_armed = true;
                                     SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
                                 }
                             }
                         }
                     }
                     LVN_ITEMCHANGED => {
+                        if app.suppress_list_sync_notify.get() {
+                            return 0;
+                        }
                         if let Ok(mut st) = app.state.try_borrow_mut() {
                             st.manual_selection = true;
                             update_status_bar(&mut st);
@@ -14222,6 +15273,7 @@ unsafe fn wnd_proc_inner(
                                 SetTimer(hwnd, TIMER_SHELL_RECONCILE, 250, None);
                             } else if st.sync_refresh_deferred {
                                 st.sync_refresh_deferred = false;
+                                st.sync_refresh_timer_armed = true;
                                 SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
                             }
                         }
@@ -14275,265 +15327,315 @@ unsafe fn wnd_proc_inner(
                 None
             };
             if let Some(p) = payload {
-                let smoke_destroy = {
+                enum QueryDoneOutcome {
+                    Ignore,
+                    Handled,
+                    Apply {
+                        plan: ListSyncPlan,
+                        stage: LPARAM,
+                        is_refining: bool,
+                        show_n: usize,
+                        want_preview: bool,
+                    },
+                }
+
+                let hwnd_list_pre = app.chrome.get().hwnd_list;
+                let metrics = if p.stage != STAGE_MODE_ONLY {
+                    Some(capture_list_viewport_metrics(hwnd_list_pre, hwnd))
+                } else {
+                    None
+                };
+
+                let outcome = {
                     let mut st = app.state.borrow_mut();
                     if (wparam as u64) != st.current_gen || p.gen != st.current_gen {
-                        return 0;
-                    }
-                    let stage = p.stage;
-                    if stage == STAGE_MODE_ONLY {
+                        QueryDoneOutcome::Ignore
+                    } else if p.stage == STAGE_MODE_ONLY {
                         st.snap.mode_label = p.mode_label;
                         st.snap.total_items = p.total_items;
                         st.snap.last_ov_added = p.live_added;
                         st.snap.last_ov_deleted = p.live_deleted;
                         sync_menu_checks(&st);
                         update_status_bar(&mut st);
-                        return 0;
-                    }
-                    let cap = if stage == STAGE_RESET && p.is_refining {
-                        FAST_PREVIEW_CAP
+                        QueryDoneOutcome::Handled
                     } else {
-                        VIRTUAL_ID_CAP
-                    };
-                    st.snap.overlay_snap = p.overlay_snap;
-                    st.snap.set_result(p.result, &p.boosted_eids, cap);
-                    st.snap.mode_label = p.mode_label;
-                    st.snap.total_items = p.total_items;
-                    st.snap.first_paint_ms = p.first_paint_ms;
-                    st.snap.is_refining = p.is_refining;
-                    st.snap.gen = p.gen;
-                    st.snap.last_ov_added = p.live_added;
-                    st.snap.last_ov_deleted = p.live_deleted;
-                    if stage != STAGE_LIVE_UPDATE {
-                        st.best_run_hit = p.best_run_hit;
-                        st.best_run_eid = p.best_run_eid;
-                    }
-
-                    let show_n = st.snap.visible_count();
-                    let is_refining = st.snap.is_refining;
-
-                    if stage == STAGE_LIVE_UPDATE {
-                        let old_count =
-                            SendMessageW(st.hwnd_list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
-                        let cur_top =
-                            SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-                        let visible_unchanged =
-                            if show_n == old_count && cur_top == st.preserved_top_index {
-                                let end = (cur_top + 64).min(show_n);
-                                let cur_eids: Vec<u32> = (cur_top..end)
-                                    .filter_map(|r| st.snap.entry_id_at(r))
-                                    .collect();
-                                cur_eids == st.preserved_visible_eids
-                            } else {
-                                false
-                            };
-
-                        if visible_unchanged {
-                            update_status_bar(&mut st);
-                            return 0;
-                        }
-
-                        if show_n != old_count {
-                            st.thumb_grid.set_item_count(show_n, false);
-                            SendMessageW(
-                                st.hwnd_list,
-                                LVM_SETITEMCOUNT,
-                                show_n,
-                                (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM,
-                            );
-                        }
-
-                        if !st.preserved_sel_paths.is_empty() && show_n > 0 {
-                            let cur_sel = selected_rows(st.hwnd_list);
-                            let cur_sel_paths: Vec<String> = selected_items_info(&mut st)
-                                .into_iter()
-                                .map(|(_, p, _)| p)
-                                .collect();
-                            let same_sel = cur_sel_paths.len() == st.preserved_sel_paths.len()
-                                && cur_sel_paths
-                                    .iter()
-                                    .zip(st.preserved_sel_paths.iter())
-                                    .all(|(a, b)| a.eq_ignore_ascii_case(b));
-                            if !same_sel {
-                                let hint_row = cur_sel.first().copied().unwrap_or(cur_top);
-                                let start_r = hint_row.saturating_sub(512);
-                                let end_r = (hint_row + 512).min(show_n);
-                                let preserved = std::mem::take(&mut st.preserved_sel_paths);
-                                let mut matched_rows: Vec<usize> = Vec::new();
-                                for target in &preserved {
-                                    let mut found = None;
-                                    for r in start_r..end_r {
-                                        if let Some(h) = st.snap.get_row(r) {
-                                            let full = if h.path.is_empty() {
-                                                h.name.clone()
-                                            } else {
-                                                format!("{}\\{}", h.path, h.name)
-                                            };
-                                            if full.eq_ignore_ascii_case(target) {
-                                                found = Some(r);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if found.is_none() {
-                                        let cap = show_n.min(4096);
-                                        for r in 0..cap {
-                                            if (start_r..end_r).contains(&r) {
-                                                continue;
-                                            }
-                                            if let Some(h) = st.snap.get_row(r) {
-                                                let full = if h.path.is_empty() {
-                                                    h.name.clone()
-                                                } else {
-                                                    format!("{}\\{}", h.path, h.name)
-                                                };
-                                                if full.eq_ignore_ascii_case(target) {
-                                                    found = Some(r);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if let Some(mr) = found {
-                                        matched_rows.push(mr);
-                                    }
-                                }
-                                clear_list_selection(st.hwnd_list);
-                                for mr in matched_rows {
-                                    let set = LVITEMW {
-                                        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-                                        state: LVIS_SELECTED | LVIS_FOCUSED,
-                                        ..std::mem::zeroed()
-                                    };
-                                    SendMessageW(
-                                        st.hwnd_list,
-                                        LVM_SETITEMSTATE,
-                                        mr,
-                                        &set as *const _ as LPARAM,
-                                    );
-                                }
-                            }
-                        }
-                        st.preserved_sel_paths.clear();
-
-                        let target_top = cur_top.min(show_n.saturating_sub(1));
-                        let new_top =
-                            SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-                        if show_n > 0 && new_top != target_top {
-                            let mut rc_item: RECT = std::mem::zeroed();
-                            rc_item.left = LVIR_BOUNDS as i32;
-                            let row_h = if SendMessageW(
-                                st.hwnd_list,
-                                LVM_GETITEMRECT,
-                                0,
-                                &mut rc_item as *mut _ as LPARAM,
-                            ) != 0
-                            {
-                                (rc_item.bottom - rc_item.top).max(1)
-                            } else {
-                                scale(22, window_dpi(st.hwnd_main))
-                            };
-                            let dy = ((target_top as i64 - new_top as i64).saturating_mul(row_h as i64))
-                                .clamp(i32::MIN as i64, i32::MAX as i64);
-                            SendMessageW(st.hwnd_list, LVM_SCROLL, 0, dy as LPARAM);
-                        }
-                        InvalidateRect(st.hwnd_list, null(), 0);
-                        if !st.hwnd_thumb.is_null() && st.cfg.view_mode == ViewMode::Thumbnails {
-                            InvalidateRect(st.hwnd_thumb, null(), 0);
-                        }
-                        update_status_bar(&mut st);
-                        return 0;
-                    }
-
-                    st.thumb_grid.set_item_count(show_n, stage != STAGE_EXPAND);
-                    let flags = if stage == STAGE_EXPAND {
-                        (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM
-                    } else {
-                        if st.cfg.clear_selection_on_search {
-                            clear_list_selection(st.hwnd_list);
-                            st.thumb_grid.clear_selection();
-                            st.manual_selection = false;
-                        }
-                        0
-                    };
-                    SendMessageW(st.hwnd_list, LVM_SETITEMCOUNT, show_n, flags);
-                    InvalidateRect(st.hwnd_list, null(), 0);
-                    if !st.hwnd_thumb.is_null() && st.cfg.view_mode == ViewMode::Thumbnails {
-                        InvalidateRect(st.hwnd_thumb, null(), 0);
-                    }
-                    if st.pending_select_on_done && (stage == STAGE_RESET || stage == STAGE_EXPAND) {
-                        let wait_expand = stage == STAGE_RESET
-                            && is_refining
-                            && st.best_run_eid.is_some()
-                            && best_run_eid_in_result(&st).is_none();
-                        if wait_expand {
-                            update_status_bar(&mut st);
+                        let metrics = metrics.unwrap();
+                        let stage = p.stage;
+                        let cap = if stage == STAGE_RESET && p.is_refining {
+                            FAST_PREVIEW_CAP
                         } else {
-                            st.pending_select_on_done = false;
-                            if let Some(r) = find_best_run_count_row(&st) {
-                                let align = st.cfg.enter_scroll_align;
-                                select_list_row_aligned(&mut st, r, Some(align));
+                            VIRTUAL_ID_CAP
+                        };
+                        let want_anchor = stage == STAGE_LIVE_UPDATE
+                            || (stage == STAGE_EXPAND
+                                && !st.pending_select_on_done
+                                && st.manual_selection);
+                        let live_anchor = if want_anchor {
+                            Some(capture_live_selection_anchor_with_metrics(&mut st, &metrics))
+                        } else {
+                            None
+                        };
+                        let old_vis_fps = if stage == STAGE_LIVE_UPDATE && !live_anchor.as_ref().is_some_and(|a| a.is_thumb) {
+                            st.snap.visible_row_fps(metrics.old_top, metrics.page_rows + 1)
+                        } else {
+                            Vec::new()
+                        };
+                        let old_zebra_xor = st.zebra_parity_xor;
+                        if stage == STAGE_RESET {
+                            st.zebra_parity_xor = 0;
+                        }
+
+                        st.snap.overlay_snap = p.overlay_snap;
+                        st.snap.set_result(p.result, &p.boosted_eids, cap);
+                        st.snap.mode_label = p.mode_label;
+                        st.snap.total_items = p.total_items;
+                        st.snap.first_paint_ms = p.first_paint_ms;
+                        st.snap.is_refining = p.is_refining;
+                        st.snap.gen = p.gen;
+                        st.snap.last_ov_added = p.live_added;
+                        st.snap.last_ov_deleted = p.live_deleted;
+                        if stage != STAGE_LIVE_UPDATE {
+                            st.best_run_hit = p.best_run_hit;
+                            st.best_run_eid = p.best_run_eid;
+                        }
+
+                        let show_n = st.snap.visible_count();
+                        let is_refining = st.snap.is_refining;
+
+                        if stage == STAGE_LIVE_UPDATE {
+                            st.thumb_grid.set_item_count(show_n, false);
+                            let explicit = std::mem::take(&mut st.preserved_sel_paths);
+                            let anchor = live_anchor.unwrap();
+                            let plan = compute_snap_live_sync(
+                                &mut st,
+                                &metrics,
+                                &anchor,
+                                &explicit,
+                                show_n,
+                                true,
+                                &old_vis_fps,
+                                old_zebra_xor,
+                            );
+                            QueryDoneOutcome::Apply {
+                                plan,
+                                stage,
+                                is_refining,
+                                show_n,
+                                want_preview: false,
+                            }
+                        } else {
+                            let is_thumb =
+                                st.cfg.view_mode == ViewMode::Thumbnails && !st.hwnd_thumb.is_null();
+                            st.thumb_grid.set_item_count(show_n, stage != STAGE_EXPAND);
+                            let mut clear_selection = false;
+                            let flags = if stage == STAGE_EXPAND {
+                                (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM
                             } else {
-                                update_status_bar(&mut st);
+                                if st.cfg.clear_selection_on_search {
+                                    clear_selection = true;
+                                    st.thumb_grid.clear_selection();
+                                    st.manual_selection = false;
+                                }
+                                0
+                            };
+
+                            let mut plan = if stage == STAGE_EXPAND {
+                                if let Some(ref anchor) = live_anchor {
+                                    if !anchor.items.is_empty() {
+                                        let mut p = compute_snap_live_sync(
+                                            &mut st,
+                                            &metrics,
+                                            anchor,
+                                            &[],
+                                            show_n,
+                                            false,
+                                            &[],
+                                            old_zebra_xor,
+                                        );
+                                        p.set_count_flags = Some(flags);
+                                        p
+                                    } else {
+                                        ListSyncPlan {
+                                            hwnd_list: st.hwnd_list,
+                                            hwnd_thumb: st.hwnd_thumb,
+                                            hwnd_main: st.hwnd_main,
+                                            is_thumb,
+                                            show_n,
+                                            old_top: metrics.old_top,
+                                            page_rows: metrics.page_rows,
+                                            row_h: metrics.row_h,
+                                            set_count_flags: Some(flags),
+                                            clear_selection,
+                                            new_selection: None,
+                                            scroll_target_top: None,
+                                            must_visible_row: None,
+                                            select_aligned: None,
+                                            client_pixels_identical: false,
+                                            invalidate_thumb: is_thumb,
+                                        }
+                                    }
+                                } else {
+                                    ListSyncPlan {
+                                        hwnd_list: st.hwnd_list,
+                                        hwnd_thumb: st.hwnd_thumb,
+                                        hwnd_main: st.hwnd_main,
+                                        is_thumb,
+                                        show_n,
+                                        old_top: metrics.old_top,
+                                        page_rows: metrics.page_rows,
+                                        row_h: metrics.row_h,
+                                        set_count_flags: Some(flags),
+                                        clear_selection,
+                                        new_selection: None,
+                                        scroll_target_top: None,
+                                        must_visible_row: None,
+                                        select_aligned: None,
+                                        client_pixels_identical: false,
+                                        invalidate_thumb: is_thumb,
+                                    }
+                                }
+                            } else {
+                                ListSyncPlan {
+                                    hwnd_list: st.hwnd_list,
+                                    hwnd_thumb: st.hwnd_thumb,
+                                    hwnd_main: st.hwnd_main,
+                                    is_thumb,
+                                    show_n,
+                                    old_top: metrics.old_top,
+                                    page_rows: metrics.page_rows,
+                                    row_h: metrics.row_h,
+                                    set_count_flags: Some(flags),
+                                    clear_selection,
+                                    new_selection: None,
+                                    scroll_target_top: None,
+                                    must_visible_row: None,
+                                    select_aligned: None,
+                                    client_pixels_identical: false,
+                                    invalidate_thumb: is_thumb,
+                                }
+                            };
+
+                            let mut want_preview = stage == STAGE_RESET && st.cfg.show_preview_panel;
+                            if st.pending_select_on_done
+                                && (stage == STAGE_RESET || stage == STAGE_EXPAND)
+                            {
+                                let wait_expand = stage == STAGE_RESET
+                                    && is_refining
+                                    && st.best_run_eid.is_some()
+                                    && best_run_eid_in_result(&st).is_none();
+                                if !wait_expand {
+                                    st.pending_select_on_done = false;
+                                    if let Some(r) = find_best_run_count_row(&st) {
+                                        st.manual_selection = true;
+                                        want_preview = st.cfg.show_preview_panel;
+                                        if is_thumb && !st.hwnd_thumb.is_null() {
+                                            let hwnd_thumb = st.hwnd_thumb;
+                                            let mut rc: RECT = std::mem::zeroed();
+                                            GetClientRect(hwnd_thumb, &mut rc);
+                                            let dpi = window_dpi(st.hwnd_main);
+                                            st.thumb_grid.select_row_aligned(
+                                                hwnd_thumb,
+                                                r,
+                                                rc.right - rc.left,
+                                                rc.bottom - rc.top,
+                                                dpi,
+                                            );
+                                            plan.select_aligned =
+                                                Some((r, st.cfg.enter_scroll_align));
+                                        } else {
+                                            plan.clear_selection = true;
+                                            plan.new_selection = None;
+                                            plan.select_aligned =
+                                                Some((r, st.cfg.enter_scroll_align));
+                                        }
+                                    }
+                                }
+                            }
+
+                            QueryDoneOutcome::Apply {
+                                plan,
+                                stage,
+                                is_refining,
+                                show_n,
+                                want_preview,
                             }
                         }
-                    } else {
-                        update_status_bar(&mut st);
-                        if stage == STAGE_RESET && st.cfg.show_preview_panel {
-                            schedule_preview_debounce(&st, false);
-                        }
-                    }
-                    if !st.smoke_test && !is_refining {
-                        let mem = ProcessMem::current();
-                        st.perf.log_query(
-                            st.active_opts.query.chars().count(),
-                            st.active_opts.query.trim().is_empty(),
-                            stage == STAGE_LIVE_UPDATE,
-                            &format!("{:?}", st.sort),
-                            st.pinyin,
-                            st.snap.first_paint_ms,
-                            st.snap.result.elapsed_ms,
-                            st.snap.result.total_hits,
-                            show_n,
-                            st.snap.result.blocks_scanned,
-                            st.snap.result.blocks_total,
-                            st.snap.result.ssd_bytes_read,
-                            mem.private_mib(),
-                        );
-                        let ui_ms = t_qd.elapsed().as_secs_f64() * 1000.0;
-                        if ui_ms >= 20.0 {
-                            st.perf.log_ui_slow("query_done", ui_ms);
-                        }
-                    }
-                    if st.smoke_test && !is_refining {
-                        let mem = ProcessMem::current();
-                        let eng = st.engine.read().unwrap();
-                        let py_n = eng.pinyin_indexed_entries().unwrap_or(0);
-                        let py_mib = eng.pinyin_memory_bytes() as f64 / 1048576.0;
-                        drop(eng);
-                        println!(
-                            "GUI_SMOKE_OK|{}|sort={:?}|asc={}|pinyin={}|py_n={}|py_mib={:.2}|total={}|hits={}|view={}|first_ms={:.2}|full_ms={:.2}|priv_mib={:.1}|ws_mib={:.1}",
-                            st.snap.mode_label,
-                            st.sort,
-                            st.ascending,
-                            st.pinyin,
-                            py_n,
-                            py_mib,
-                            st.snap.total_items,
-                            st.snap.result.total_hits,
-                            show_n,
-                            st.snap.first_paint_ms,
-                            st.snap.result.elapsed_ms,
-                            mem.private_mib(),
-                            mem.working_set_mib(),
-                        );
-                        true
-                    } else {
-                        false
                     }
                 };
-                if smoke_destroy {
-                    DestroyWindow(hwnd);
+
+                match outcome {
+                    QueryDoneOutcome::Ignore | QueryDoneOutcome::Handled => return 0,
+                    QueryDoneOutcome::Apply {
+                        plan,
+                        stage,
+                        is_refining,
+                        show_n,
+                        want_preview,
+                    } => {
+                        apply_list_sync_plan(&app, &plan);
+                        let smoke_destroy = {
+                            let mut st = app.state.borrow_mut();
+                            update_status_bar(&mut st);
+                            if want_preview {
+                                schedule_preview_debounce(&st, false);
+                            }
+                            let ui_ms = t_qd.elapsed().as_secs_f64() * 1000.0;
+                            if stage == STAGE_LIVE_UPDATE {
+                                if ui_ms >= 20.0 {
+                                    st.perf.log_ui_slow("live_update", ui_ms);
+                                }
+                            } else if !st.smoke_test && !is_refining {
+                                let mem = ProcessMem::current();
+                                st.perf.log_query(
+                                    st.active_opts.query.chars().count(),
+                                    st.active_opts.query.trim().is_empty(),
+                                    false,
+                                    &format!("{:?}", st.sort),
+                                    st.pinyin,
+                                    st.snap.first_paint_ms,
+                                    st.snap.result.elapsed_ms,
+                                    st.snap.result.total_hits,
+                                    show_n,
+                                    st.snap.result.blocks_scanned,
+                                    st.snap.result.blocks_total,
+                                    st.snap.result.ssd_bytes_read,
+                                    mem.private_mib(),
+                                );
+                                if ui_ms >= 20.0 {
+                                    st.perf.log_ui_slow("query_done", ui_ms);
+                                }
+                            }
+                            if stage != STAGE_LIVE_UPDATE && st.smoke_test && !is_refining {
+                                let mem = ProcessMem::current();
+                                let eng = st.engine.read().unwrap();
+                                let py_n = eng.pinyin_indexed_entries().unwrap_or(0);
+                                let py_mib = eng.pinyin_memory_bytes() as f64 / 1048576.0;
+                                drop(eng);
+                                println!(
+                                    "GUI_SMOKE_OK|{}|sort={:?}|asc={}|pinyin={}|py_n={}|py_mib={:.2}|total={}|hits={}|view={}|first_ms={:.2}|full_ms={:.2}|priv_mib={:.1}|ws_mib={:.1}",
+                                    st.snap.mode_label,
+                                    st.sort,
+                                    st.ascending,
+                                    st.pinyin,
+                                    py_n,
+                                    py_mib,
+                                    st.snap.total_items,
+                                    st.snap.result.total_hits,
+                                    show_n,
+                                    st.snap.first_paint_ms,
+                                    st.snap.result.elapsed_ms,
+                                    mem.private_mib(),
+                                    mem.working_set_mib(),
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if smoke_destroy {
+                            DestroyWindow(hwnd);
+                        }
+                    }
                 }
             }
             0
@@ -14627,6 +15729,7 @@ unsafe fn wnd_proc_inner(
                 *st.hwnd_slot.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                 let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
                 let _ = KillTimer(hwnd, TIMER_WARMUP);
+                st.sync_refresh_timer_armed = false;
                 let _ = KillTimer(hwnd, TIMER_SYNC_REFRESH);
                 let _ = KillTimer(hwnd, TIMER_SYNC_PROGRESS);
                 let _ = KillTimer(hwnd, TIMER_SHELL_RECONCILE);
@@ -15212,6 +16315,8 @@ fn main() {
         };
         let mut heap_dirty = false;
         let mut pending_trim_ws = false;
+        let mut live_queries_since_trim: u32 = 0;
+        let mut last_heap_trim = std::time::Instant::now();
 
         loop {
             let mut req = if heap_dirty {
@@ -15224,6 +16329,8 @@ fn main() {
                             pending_trim_ws = false;
                         }
                         heap_dirty = false;
+                        live_queries_since_trim = 0;
+                        last_heap_trim = std::time::Instant::now();
                         post_ram_refresh();
                         continue;
                     }
@@ -15266,6 +16373,8 @@ fn main() {
                 }
                 pending_trim_ws = false;
                 heap_dirty = false;
+                live_queries_since_trim = 0;
+                last_heap_trim = std::time::Instant::now();
                 post_ram_refresh();
                 continue;
             }
@@ -15300,6 +16409,8 @@ fn main() {
                 if req.mode != StorageMode::InMemory {
                     trim_process_heap_thorough();
                     heap_dirty = false;
+                    live_queries_since_trim = 0;
+                    last_heap_trim = std::time::Instant::now();
                 } else {
                     heap_dirty = true;
                 }
@@ -15394,6 +16505,16 @@ fn main() {
                     best_run_eid: None,
                     boosted_eids: boosted,
                 });
+                live_queries_since_trim = live_queries_since_trim.saturating_add(1);
+                if live_queries_since_trim >= 6
+                    || last_heap_trim.elapsed() >= std::time::Duration::from_secs(3)
+                {
+                    trim_process_heap_thorough();
+                    heap_dirty = false;
+                    live_queries_since_trim = 0;
+                    last_heap_trim = std::time::Instant::now();
+                    post_ram_refresh();
+                }
                 continue;
             }
 
@@ -15502,6 +16623,8 @@ fn main() {
                 if req.gen == req_gen_bg.load(Ordering::Acquire) {
                     trim_process_heap_thorough();
                     heap_dirty = false;
+                    live_queries_since_trim = 0;
+                    last_heap_trim = std::time::Instant::now();
                     post_ram_refresh();
                 }
             }
@@ -15628,6 +16751,7 @@ fn main() {
     let list_paint_depth = Rc::new(Cell::new(0u32));
     let pending_defer_flags = Rc::new(Cell::new(0u32));
     let suppress_en_change = Rc::new(Cell::new(false));
+    let suppress_list_sync_notify = Rc::new(Cell::new(false));
     let app = Rc::new(GuiApp {
         state: RefCell::new(GuiState {
             hwnd_main: null_mut(),
@@ -15759,8 +16883,8 @@ fn main() {
             wsl_progress_total: 0,
             last_sync_perf_sample: std::time::Instant::now(),
             preserved_sel_paths: Vec::new(),
-            preserved_top_index: 0,
-            preserved_visible_eids: Vec::new(),
+            sync_refresh_timer_armed: false,
+            zebra_parity_xor: 0,
             pending_shell_reconcile_paths: Vec::new(),
             smoke_test,
             tray: None,
@@ -15785,6 +16909,7 @@ fn main() {
             chrome: Rc::clone(&chrome),
             pending_defer_flags: Rc::clone(&pending_defer_flags),
             suppress_en_change: Rc::clone(&suppress_en_change),
+            suppress_list_sync_notify: Rc::clone(&suppress_list_sync_notify),
             thumb_grid: thumb_grid::ThumbGrid::new(null_mut(), init_thumb_size),
             cut_paths: hashbrown::HashSet::new(),
             undo_stack: Vec::new(),
@@ -15798,6 +16923,7 @@ fn main() {
         in_deferred_repaint: Cell::new(false),
         paint_retry_count: Cell::new(0),
         suppress_en_change,
+        suppress_list_sync_notify,
     });
 
     unsafe {
@@ -16812,5 +17938,252 @@ mod tests {
             Some(t0),
             t0 + std::time::Duration::from_secs(6 * 3600)
         ));
+    }
+
+    #[test]
+    fn live_viewport_anchor_preserves_visual_row_offset() {
+        // Selected row 15 while viewport top=0 (offset=15). 40 new items arrive above it -> now row 55.
+        assert_eq!(compute_anchored_top_index(55, 15, 5000, 34), 40);
+        // Large burst (10,000 items arrive above selected row) -> shifts viewport right down to keep offset 15.
+        assert_eq!(compute_anchored_top_index(10_015, 15, 250_000, 34), 10_000);
+        // Selected item itself gets modified and jumps to row 0 -> clamps cleanly to top 0.
+        assert_eq!(compute_anchored_top_index(0, 15, 5000, 34), 0);
+        // Anchored at row 0 of viewport (offset=0) -> viewport tracks exact top of item.
+        assert_eq!(compute_anchored_top_index(27, 0, 5000, 34), 27);
+        // Near end of list -> clamps cleanly to max_top = show_n - page_rows.
+        assert_eq!(compute_anchored_top_index(99, 5, 100, 30), 70);
+    }
+
+    #[test]
+    fn live_anchor_picker_prefers_focused_then_visible_then_first() {
+        // Viewport shows rows 20..54 (top=20, page=34). Focused row 28 wins.
+        assert_eq!(pick_selection_anchor_idx(&[12, 28, 35], Some(28), 20, 34), Some((1, true)));
+        // Focused row 12 is scrolled off-screen; picker tracks focused item as off-screen.
+        assert_eq!(pick_selection_anchor_idx(&[12, 28, 35], Some(12), 20, 34), Some((0, false)));
+        // No focused row -> picks first visible selected row (28).
+        assert_eq!(pick_selection_anchor_idx(&[12, 28, 35], None, 20, 34), Some((1, true)));
+        // All selected rows off-screen -> falls back to first selected, was_visible=false.
+        assert_eq!(pick_selection_anchor_idx(&[2, 5], None, 20, 34), Some((0, false)));
+        assert_eq!(pick_selection_anchor_idx(&[], Some(0), 20, 34), None);
+    }
+
+    #[test]
+    fn live_viewport_visually_identical_allows_scrollbar_only_update() {
+        let fps: Vec<VisRowFp> = (0..35)
+            .map(|i| VisRowFp {
+                eid: 1000 + i,
+                delta_size: u64::MAX,
+                delta_mtime: 0,
+            })
+            .collect();
+        // 101 new items arrived above row 0; pinned selection shifted 15 -> 116, parity XOR flipped by 1.
+        let new_xor = updated_zebra_parity_xor(0, 0, 101);
+        assert!(is_live_viewport_visually_identical(
+            false,
+            5000,
+            4899,
+            true,
+            &fps,
+            &fps,
+            0,
+            101,
+            34,
+            &[15],
+            &[116],
+            Some(15),
+            Some(116),
+            true,
+            0,
+            new_xor,
+        ));
+
+        // If a delta entry updated size/mtime in-place inside the viewport -> must repaint.
+        let mut altered_fps = fps.clone();
+        altered_fps[3].delta_size = 4096;
+        altered_fps[3].delta_mtime = 1797158000;
+        assert!(!is_live_viewport_visually_identical(
+            false,
+            5000,
+            5000,
+            true,
+            &fps,
+            &altered_fps,
+            0,
+            0,
+            34,
+            &[15],
+            &[15],
+            Some(15),
+            Some(15),
+            true,
+            0,
+            0,
+        ));
+
+        // Dirty update rect beforehand -> must repaint.
+        assert!(!is_live_viewport_visually_identical(
+            false,
+            5000,
+            4899,
+            false,
+            &fps,
+            &fps,
+            0,
+            101,
+            34,
+            &[15],
+            &[116],
+            Some(15),
+            Some(116),
+            true,
+            0,
+            new_xor,
+        ));
+
+        // Changed selection -> must repaint.
+        assert!(!is_live_viewport_visually_identical(
+            false,
+            5000,
+            4899,
+            true,
+            &fps,
+            &fps,
+            0,
+            101,
+            34,
+            &[15],
+            &[117],
+            Some(15),
+            Some(117),
+            true,
+            0,
+            new_xor,
+        ));
+    }
+
+    #[test]
+    fn zebra_parity_xor_keeps_pinned_rows_stable_on_odd_and_even_shifts() {
+        let mut xor = 0usize;
+        let was_alt = is_alt_list_row(15, xor, true);
+        // Shift by odd delta (+7 rows: 0 -> 7, item 15 -> 22)
+        xor = updated_zebra_parity_xor(xor, 0, 7);
+        assert_eq!(is_alt_list_row(22, xor, true), was_alt);
+        // Shift again by odd delta (+3 rows: 7 -> 10, item 22 -> 25)
+        xor = updated_zebra_parity_xor(xor, 7, 10);
+        assert_eq!(is_alt_list_row(25, xor, true), was_alt);
+        // Shift by even delta (+12 rows: 10 -> 22, item 25 -> 37)
+        xor = updated_zebra_parity_xor(xor, 10, 22);
+        assert_eq!(is_alt_list_row(37, xor, true), was_alt);
+    }
+
+    #[test]
+    fn live_refresh_delay_throttles_chip_only_empty_search_and_large_views() {
+        // Empty user search box with File filter chip active -> 1200 ms even if hits < 100k.
+        assert_eq!(live_refresh_delay_ms("", 100), 1200);
+        assert_eq!(live_refresh_delay_ms("   ", 500), 1200);
+        // Broad typed query with >100k hits -> 1200 ms.
+        assert_eq!(live_refresh_delay_ms("log", 250_000), 1200);
+        // Narrow typed query -> 250 ms.
+        assert_eq!(live_refresh_delay_ms("stats.json", 42), 250);
+    }
+
+    #[test]
+    fn listview_setredraw_scroll_updates_top_and_leaves_client_clean() {
+        unsafe {
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            InitCommonControlsEx(&icc);
+
+            let hinst = GetModuleHandleW(null());
+            let host = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                480,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!host.is_null());
+
+            let lv = CreateWindowExW(
+                0,
+                WC_LISTVIEWW,
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+                0,
+                0,
+                620,
+                440,
+                host,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!lv.is_null());
+            SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_DOUBLEBUFFER as LPARAM);
+
+            let mut wt = wide("Name");
+            let mut col: LVCOLUMNW = std::mem::zeroed();
+            col.mask = LVCF_TEXT | LVCF_WIDTH;
+            col.cx = 300;
+            col.pszText = wt.as_mut_ptr();
+            SendMessageW(lv, LVM_INSERTCOLUMNW, 0, &col as *const _ as LPARAM);
+
+            SendMessageW(lv, LVM_SETITEMCOUNT, 250_000, 0);
+            let set_init = LVITEMW {
+                stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+                state: LVIS_SELECTED | LVIS_FOCUSED,
+                ..std::mem::zeroed()
+            };
+            SendMessageW(lv, LVM_SETITEMSTATE, 15, &set_init as *const _ as LPARAM);
+            ValidateRect(lv, null());
+
+            let page = SendMessageW(lv, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+            let row_h = measure_list_row_height(lv, host, 0, 250_000);
+
+            SendMessageW(lv, WM_SETREDRAW, 0, 0);
+            SendMessageW(
+                lv,
+                LVM_SETITEMCOUNT,
+                250_100,
+                (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM,
+            );
+            clear_list_selection(lv);
+            let set_new = LVITEMW {
+                stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+                state: LVIS_SELECTED | LVIS_FOCUSED,
+                ..std::mem::zeroed()
+            };
+            SendMessageW(lv, LVM_SETITEMSTATE, 115, &set_new as *const _ as LPARAM);
+            SendMessageW(lv, LVM_SETSELECTIONMARK, 0, 115);
+
+            let scrolled_top = scroll_list_to_top_index_with_row_h(
+                lv,
+                100,
+                Some(115),
+                250_100,
+                page,
+                row_h,
+            );
+            ValidateRect(lv, null());
+            SendMessageW(lv, WM_SETREDRAW, 1, 0);
+            SendMessageW(lv, WM_NCPAINT, 1, 0);
+
+            assert_eq!(scrolled_top, 100);
+            assert_eq!(SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) as usize, 100);
+            assert_eq!(selected_rows(lv), vec![115]);
+            assert_eq!(focused_list_row(lv), Some(115));
+            assert_eq!(GetUpdateRect(lv, null_mut(), 0), 0);
+
+            DestroyWindow(host);
+        }
     }
 }

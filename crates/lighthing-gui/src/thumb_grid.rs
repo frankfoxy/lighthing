@@ -416,6 +416,46 @@ impl ThumbGrid {
         out
     }
 
+    pub fn focused_row(&self) -> Option<usize> {
+        self.focused
+    }
+
+    pub fn item_viewport_top(&self, row: usize, client_w: i32, client_h: i32, dpi: u32) -> Option<i32> {
+        if row >= self.total_items || client_h <= 0 {
+            return None;
+        }
+        let layout = compute_grid_layout(client_w, self.thumb_size, self.total_items, dpi);
+        if layout.cell_h <= 0 {
+            return None;
+        }
+        let rc = layout.item_rect(row, self.scroll_y);
+        if rc.bottom > 0 && rc.top < client_h {
+            Some(rc.top)
+        } else {
+            None
+        }
+    }
+
+    pub fn anchor_scroll_to_row(
+        &mut self,
+        hwnd_thumb: HWND,
+        row: usize,
+        target_top_px: i32,
+        client_w: i32,
+        client_h: i32,
+        dpi: u32,
+    ) {
+        if self.total_items == 0 || row >= self.total_items || client_h <= 0 {
+            self.sync_scrollbar(hwnd_thumb, client_w, client_h, dpi);
+            return;
+        }
+        let layout = compute_grid_layout(client_w, self.thumb_size, self.total_items, dpi);
+        let virtual_top = 8 + ((row / layout.cols) as i32) * layout.cell_h;
+        let max_scroll = (layout.total_h - client_h).max(0);
+        self.scroll_y = (virtual_top - target_top_px).clamp(0, max_scroll);
+        self.sync_scrollbar(hwnd_thumb, client_w, client_h, dpi);
+    }
+
     pub fn ensure_row_visible(&mut self, hwnd_thumb: HWND, row: usize, client_w: i32, client_h: i32, dpi: u32) {
         if self.total_items == 0 || client_h <= 0 {
             return;
@@ -1086,5 +1126,21 @@ mod tests {
         assert_eq!(grid.cache_len(), 0);
         assert_eq!(grid.cache.capacity(), 0);
         assert_eq!(grid.lru_order.capacity(), 0);
+    }
+
+    #[test]
+    fn anchor_scroll_keeps_item_at_same_viewport_y() {
+        let mut grid = ThumbGrid::new(null_mut(), 128);
+        grid.set_item_count(200, true);
+        let client_w = 600;
+        let client_h = 400;
+        let dpi = 96;
+        let old_top = grid
+            .item_viewport_top(4, client_w, client_h, dpi)
+            .expect("item 4 (row 1) should be visible at initial scroll");
+
+        grid.set_item_count(260, false);
+        grid.anchor_scroll_to_row(null_mut(), 42, old_top, client_w, client_h, dpi);
+        assert_eq!(grid.item_viewport_top(42, client_w, client_h, dpi), Some(old_top));
     }
 }

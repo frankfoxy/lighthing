@@ -2623,10 +2623,42 @@ impl HybridEngine {
     }
 
     fn decompress_block(&self, b_idx: usize) -> Vec<u8> {
+        thread_local! {
+            static TL_DECOMP: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+                const { std::cell::RefCell::new(None) };
+        }
         let mut out = Vec::new();
-        let mut decomp = zstd::bulk::Decompressor::new().unwrap();
-        self.decompress_block_into(b_idx, &mut decomp, &mut out);
+        let handled = TL_DECOMP.with(|cell| {
+            let Ok(mut slot) = cell.try_borrow_mut() else {
+                return false;
+            };
+            let decomp = slot.get_or_insert_with(|| zstd::bulk::Decompressor::new().unwrap());
+            self.decompress_block_into(b_idx, decomp, &mut out);
+            true
+        });
+        if !handled {
+            let mut decomp = zstd::bulk::Decompressor::new().unwrap();
+            self.decompress_block_into(b_idx, &mut decomp, &mut out);
+        }
         out
+    }
+
+    pub fn entry_size_and_is_dir(
+        &self,
+        entry_id: u32,
+        overlay: Option<&DeltaSnapshot>,
+    ) -> Option<(Option<u64>, bool)> {
+        if (entry_id & DELTA_BIT) != 0 {
+            let idx = (entry_id & !DELTA_BIT) as usize;
+            let de = overlay?.added_get(idx)?;
+            return Some((de.size, de.is_dir));
+        }
+        let gid = entry_id as usize;
+        let paf = self.paf_slice();
+        let f = *paf.get(gid)?;
+        let is_dir = (f & FLAG_IS_DIR) != 0;
+        let size = self.entry_size(gid);
+        Some((size, is_dir))
     }
 
     fn fetch_name(&self, gid: usize) -> Vec<u8> {
@@ -6422,6 +6454,53 @@ mod tests {
         assert_eq!(after.total_hits, 1);
 
         drop(shared);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_size_and_is_dir_matches_materialize_base_and_delta() {
+        let dir = std::env::temp_dir().join("lighthing_entry_meta_no_zstd_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("index.lthg");
+
+        let entries = vec![
+            RawInputEntry {
+                full_path: r"D:\Work".into(),
+                is_dir: true,
+                size: None,
+                mtime_sec: 100,
+            },
+            RawInputEntry {
+                full_path: r"D:\Work\report.pdf".into(),
+                is_dir: false,
+                size: Some(4096),
+                mtime_sec: 200,
+            },
+        ];
+        IndexBuilder::build_atomic(entries, &idx, None).unwrap();
+        let eng = HybridEngine::open(&idx, StorageMode::SsdMmap).unwrap();
+
+        let mut ov = DeltaOverlay::new(eng.total_entries());
+        assert!(ov.apply_upsert(&eng, r"D:\Work\live.bin", false, Some(98765), 300));
+        let snap = ov.snapshot();
+
+        for gid in 0..eng.total_entries() as u32 {
+            let mat = eng.materialize_entry(gid, Some(&snap));
+            assert_eq!(
+                eng.entry_size_and_is_dir(gid, Some(&snap)),
+                Some((mat.size, mat.is_dir))
+            );
+        }
+
+        let delta_eid = DELTA_BIT;
+        let mat_delta = eng.materialize_entry(delta_eid, Some(&snap));
+        assert_eq!(
+            eng.entry_size_and_is_dir(delta_eid, Some(&snap)),
+            Some((mat_delta.size, mat_delta.is_dir))
+        );
+        assert_eq!(eng.entry_size_and_is_dir(eng.total_entries() as u32 + 10, Some(&snap)), None);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
