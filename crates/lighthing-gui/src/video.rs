@@ -42,7 +42,7 @@ const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
 const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED: u32 = 0x20;
 
 const MAX_HISTORY_FRAMES: usize = 20;
-const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
 
 const GUID_NULL: GUID = GUID::from_u128(0);
 const IID_IMF2DBUFFER: GUID = GUID::from_u128(0x7dc9d5f9_9ed9_44ec_9bbf_0600bb589fbb);
@@ -450,7 +450,7 @@ impl VideoController {
         let cmd = VideoCmd::Open {
             gen,
             path,
-            max_dim: max_dim.clamp(320, 960),
+            max_dim: max_dim.clamp(320, 2048),
             muted,
             speed,
         };

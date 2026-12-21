@@ -110,6 +110,7 @@ pub const OPT_ACT_RESCAN_FOLDERS: usize = 7;
 pub const OPT_ACT_OPEN_EFU_EDITOR: usize = 8;
 pub const OPT_ACT_OPEN_APP_ALIASES: usize = 9;
 pub const OPT_ACT_CHECK_UPDATE: usize = 10;
+pub const OPT_ACT_OPEN_DEFAULT_APPS: usize = 11;
 
 pub struct OptionsResult {
     pub cfg: AppConfig,
@@ -117,6 +118,10 @@ pub struct OptionsResult {
     pub startup_changed: bool,
     pub folder_context_menu: bool,
     pub folder_ctx_changed: bool,
+    pub file_assoc_registered: bool,
+    pub file_assoc_changed: bool,
+    pub media_context_menu: bool,
+    pub media_ctx_changed: bool,
     pub start_menu_shortcut: bool,
     pub start_menu_changed: bool,
     pub desktop_shortcut: bool,
@@ -176,6 +181,9 @@ const ID_GEN_START_MENU_LNK: usize = 1110;
 const ID_GEN_DESKTOP_LNK: usize = 1111;
 const ID_GEN_UPDATE_INTERVAL: usize = 1112;
 const ID_GEN_CHECK_UPDATE_NOW: usize = 1113;
+const ID_GEN_FILE_ASSOC: usize = 1114;
+const ID_GEN_MEDIA_CTX: usize = 1115;
+const ID_GEN_DEFAULT_APPS_BTN: usize = 1116;
 
 // Page 1: UI
 const ID_UI_THEME: usize = 1121;
@@ -465,6 +473,10 @@ struct OptionsState {
     orig_run_at_startup: bool,
     folder_context_menu: bool,
     orig_folder_context_menu: bool,
+    file_assoc_registered: bool,
+    orig_file_assoc_registered: bool,
+    media_context_menu: bool,
+    orig_media_context_menu: bool,
     start_menu_shortcut: bool,
     orig_start_menu_shortcut: bool,
     desktop_shortcut: bool,
@@ -511,6 +523,9 @@ struct OptionsState {
     hwnd_check_update_now: HWND,
     hwnd_run_admin: HWND,
     hwnd_folder_ctx: HWND,
+    hwnd_file_assoc: HWND,
+    hwnd_media_ctx: HWND,
+    hwnd_default_apps_btn: HWND,
     hwnd_start_menu_lnk: HWND,
     hwnd_desktop_lnk: HWND,
 
@@ -1291,6 +1306,8 @@ unsafe fn sync_page_controls_from_cfg(st: &mut OptionsState, page: usize) {
             set_chk(st.hwnd_startup, st.run_at_startup);
             set_chk(st.hwnd_run_admin, st.cfg.run_as_administrator);
             set_chk(st.hwnd_folder_ctx, st.folder_context_menu);
+            set_chk(st.hwnd_file_assoc, st.file_assoc_registered);
+            set_chk(st.hwnd_media_ctx, st.media_context_menu);
             set_chk(st.hwnd_start_menu_lnk, st.start_menu_shortcut);
             set_chk(st.hwnd_desktop_lnk, st.desktop_shortcut);
             set_chk(st.hwnd_ime, st.cfg.ime_default_off);
@@ -1531,6 +1548,8 @@ unsafe fn read_controls_into_cfg(st: &mut OptionsState) {
         st.run_at_startup = get_chk(st.hwnd_startup);
         st.cfg.run_as_administrator = get_chk(st.hwnd_run_admin);
         st.folder_context_menu = get_chk(st.hwnd_folder_ctx);
+        st.file_assoc_registered = get_chk(st.hwnd_file_assoc);
+        st.media_context_menu = get_chk(st.hwnd_media_ctx);
         st.start_menu_shortcut = get_chk(st.hwnd_start_menu_lnk);
         st.desktop_shortcut = get_chk(st.hwnd_desktop_lnk);
         st.cfg.ime_default_off = get_chk(st.hwnd_ime);
@@ -1958,10 +1977,14 @@ unsafe fn submit_options(st: &mut OptionsState, close_after: bool) {
     }
     let startup_changed = st.run_at_startup != st.orig_run_at_startup;
     let folder_ctx_changed = st.folder_context_menu != st.orig_folder_context_menu;
+    let file_assoc_changed = st.file_assoc_registered != st.orig_file_assoc_registered;
+    let media_ctx_changed = st.media_context_menu != st.orig_media_context_menu;
     let start_menu_changed = st.start_menu_shortcut != st.orig_start_menu_shortcut;
     let desktop_changed = st.desktop_shortcut != st.orig_desktop_shortcut;
     st.orig_run_at_startup = st.run_at_startup;
     st.orig_folder_context_menu = st.folder_context_menu;
+    st.orig_file_assoc_registered = st.file_assoc_registered;
+    st.orig_media_context_menu = st.media_context_menu;
     st.orig_start_menu_shortcut = st.start_menu_shortcut;
     st.orig_desktop_shortcut = st.desktop_shortcut;
 
@@ -1971,6 +1994,10 @@ unsafe fn submit_options(st: &mut OptionsState, close_after: bool) {
         startup_changed,
         folder_context_menu: st.folder_context_menu,
         folder_ctx_changed,
+        file_assoc_registered: st.file_assoc_registered,
+        file_assoc_changed,
+        media_context_menu: st.media_context_menu,
+        media_ctx_changed,
         start_menu_shortcut: st.start_menu_shortcut,
         start_menu_changed,
         desktop_shortcut: st.desktop_shortcut,
@@ -2197,6 +2224,47 @@ unsafe fn ensure_page_created(st: &mut OptionsState, page: usize) {
             gy += gen_step;
             st.hwnd_folder_ctx = make_chk(ID_GEN_FOLDER_CTX, px, gy, pw, tr(is_zh, "Show \"Search with Lighthing...\" folder context menu item", "在文件夹右键菜单显示“用 Lighthing 搜索...”"), &mut ctrls);
             gy += gen_step;
+            st.hwnd_file_assoc = make_chk(
+                ID_GEN_FILE_ASSOC,
+                px,
+                gy,
+                pw,
+                tr(
+                    is_zh,
+                    "Register as \"Open With\" & Default App for videos / images (directory browse)",
+                    "注册为视频/图片的“打开方式”与默认程序（打开即按目录快览）",
+                ),
+                &mut ctrls,
+            );
+            gy += gen_step;
+            st.hwnd_media_ctx = make_chk(
+                ID_GEN_MEDIA_CTX,
+                px,
+                gy,
+                pw,
+                tr(
+                    is_zh,
+                    "Show \"Preview in Lighthing\" right-click menu on videos & images",
+                    "在视频/图片右键菜单直接显示“用 Lighthing 预览”",
+                ),
+                &mut ctrls,
+            );
+            gy += gen_step;
+            st.hwnd_default_apps_btn = make_btn(
+                ID_GEN_DEFAULT_APPS_BTN,
+                px + scale(18, dpi),
+                gy,
+                scale(236, dpi),
+                scale(24, dpi),
+                tr(
+                    is_zh,
+                    "Open Windows Default Apps Settings...",
+                    "打开 Windows 默认应用设置...",
+                ),
+                false,
+                &mut ctrls,
+            );
+            gy += scale(28, dpi);
             st.hwnd_start_menu_lnk = make_chk(ID_GEN_START_MENU_LNK, px, gy, pw, tr(is_zh, "Start menu shortcut", "创建“开始”菜单快捷方式"), &mut ctrls);
             gy += gen_step;
             st.hwnd_desktop_lnk = make_chk(ID_GEN_DESKTOP_LNK, px, gy, pw, tr(is_zh, "Desktop shortcut", "创建桌面快捷方式"), &mut ctrls);
@@ -3828,6 +3896,11 @@ unsafe extern "system" fn options_wnd_proc(
                             PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_CHECK_UPDATE, 0);
                         }
                     }
+                    ID_GEN_DEFAULT_APPS_BTN => {
+                        if let Ok(st) = win.state.try_borrow() {
+                            PostMessageW(st.owner, WM_OPTIONS_ACTION, OPT_ACT_OPEN_DEFAULT_APPS, 0);
+                        }
+                    }
                     ID_CTX_ITEM_LIST => {
                         if code == LBN_SELCHANGE {
                             if let Ok(mut st) = win.state.try_borrow_mut() {
@@ -4512,6 +4585,8 @@ unsafe extern "system" fn options_wnd_proc(
                             st.cfg = AppConfig::default();
                             st.run_at_startup = false;
                             st.folder_context_menu = false;
+                            st.file_assoc_registered = false;
+                            st.media_context_menu = false;
                             st.start_menu_shortcut = false;
                             st.desktop_shortcut = false;
                             mark_dirty(&mut st);
@@ -4699,6 +4774,8 @@ pub fn open_options_window(
 
     let run_at_startup = is_run_at_startup();
     let folder_context_menu = is_folder_context_menu_enabled();
+    let file_assoc_registered = crate::file_assoc::is_file_assoc_registered();
+    let media_context_menu = crate::file_assoc::is_media_context_menu_enabled();
     let start_menu_shortcut = is_start_menu_shortcut_installed();
     let desktop_shortcut = is_desktop_shortcut_installed();
 
@@ -4724,6 +4801,10 @@ pub fn open_options_window(
             orig_run_at_startup: run_at_startup,
             folder_context_menu,
             orig_folder_context_menu: folder_context_menu,
+            file_assoc_registered,
+            orig_file_assoc_registered: file_assoc_registered,
+            media_context_menu,
+            orig_media_context_menu: media_context_menu,
             start_menu_shortcut,
             orig_start_menu_shortcut: start_menu_shortcut,
             desktop_shortcut,
@@ -4765,6 +4846,9 @@ pub fn open_options_window(
             hwnd_check_update_now: null_mut(),
             hwnd_run_admin: null_mut(),
             hwnd_folder_ctx: null_mut(),
+            hwnd_file_assoc: null_mut(),
+            hwnd_media_ctx: null_mut(),
+            hwnd_default_apps_btn: null_mut(),
             hwnd_start_menu_lnk: null_mut(),
             hwnd_desktop_lnk: null_mut(),
             hwnd_theme: null_mut(),

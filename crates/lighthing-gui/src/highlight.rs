@@ -111,10 +111,15 @@ impl HighlightMatcher {
                 }
                 _ => {
                     let start = i;
+                    let mut in_quote = false;
                     while i < bytes.len()
-                        && !bytes[i].is_ascii_whitespace()
-                        && !matches!(bytes[i], b'|' | b'(' | b')')
+                        && (in_quote
+                            || (!bytes[i].is_ascii_whitespace()
+                                && !matches!(bytes[i], b'|' | b'(' | b')')))
                     {
+                        if bytes[i] == b'"' {
+                            in_quote = !in_quote;
+                        }
                         i += 1;
                     }
                     let tok = &trimmed[start..i];
@@ -123,6 +128,7 @@ impl HighlightMatcher {
                         if lower == "file:"
                             || lower == "folder:"
                             || lower.starts_with("ext:")
+                            || lower.starts_with("parent:")
                             || lower.starts_with("size:")
                             || lower.starts_with("dm:")
                             || lower.starts_with("date:")
@@ -132,7 +138,8 @@ impl HighlightMatcher {
                             || lower.starts_with("time:")
                         {
                             // filter modifiers don't highlight text in filename
-                        } else if let Some(rest) = tok.strip_prefix("path:") {
+                        } else if let Some(rest_raw) = tok.strip_prefix("path:") {
+                            let rest = rest_raw.trim_matches('"');
                             if !rest.is_empty() {
                                 if rest.contains('*') || rest.contains('?') {
                                     for seg in rest.split(['*', '?']) {
@@ -145,8 +152,8 @@ impl HighlightMatcher {
                                     push_unique(&mut path_terms, rest, match_case);
                                 }
                             }
-                        } else if let Some(_rest) = lower.strip_prefix("path:") {
-                            let actual = &tok[5..];
+                        } else if lower.starts_with("path:") {
+                            let actual = tok[5..].trim_matches('"');
                             if !actual.is_empty() {
                                 if actual.contains('*') || actual.contains('?') {
                                     for seg in actual.split(['*', '?']) {
@@ -547,5 +554,20 @@ mod tests {
             m_dt_off.find_utf16_spans("yesterday_clip.MP4", false),
             vec![(0, 9), (14, 18)]
         );
+
+        let m_parent = HighlightMatcher::from_query(
+            r#"parent:"D:\My Videos" cats"#,
+            false,
+            WholeMatchMode::Off,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            m_parent.find_utf16_spans("x12_cats_195042.mp4", false),
+            vec![(4, 8)]
+        );
+        assert!(m_parent.find_utf16_spans(r"D:\My Videos", true).is_empty());
     }
 }

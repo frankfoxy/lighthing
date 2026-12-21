@@ -137,6 +137,10 @@ pub enum Expr {
         raw: String,
         lower: String,
     },
+    ParentDir {
+        raw: String,
+        lower: String,
+    },
     Wildcard {
         raw: String,
         lower: String,
@@ -169,6 +173,7 @@ pub enum CompiledPred {
         dir_bitset: Option<Vec<u64>>,
     },
     PathMask { bitset: Vec<u64> },
+    ParentDirIds { ids: Vec<u32> },
     PathExact {
         needle: String,
         match_case: bool,
@@ -269,10 +274,15 @@ fn tokenize_with_opts(input: &str, allow_literal_ops: bool) -> Vec<Token> {
             }
             _ => {
                 let start = i;
+                let mut in_quote = false;
                 while i < bytes.len()
-                    && !bytes[i].is_ascii_whitespace()
-                    && !matches!(bytes[i], b'|' | b'(' | b')')
+                    && (in_quote
+                        || (!bytes[i].is_ascii_whitespace()
+                            && !matches!(bytes[i], b'|' | b'(' | b')')))
                 {
+                    if bytes[i] == b'"' {
+                        in_quote = !in_quote;
+                    }
                     i += 1;
                 }
                 let word = &input[start..i];
@@ -648,6 +658,36 @@ fn parse_atom(
     }
 }
 
+fn strip_outer_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed.trim_matches('"')
+    }
+}
+
+fn normalize_parent_dir_target(raw: &str, replace_slashes: bool) -> String {
+    let mut s = strip_outer_quotes(raw).to_string();
+    if replace_slashes && s.contains('/') {
+        s = s.replace('/', "\\");
+    }
+    if s.len() >= 4 && s.starts_with(r"\\?\") {
+        if s.len() >= 8 && s[4..8].eq_ignore_ascii_case(r"UNC\") {
+            s = format!(r"\\{}", &s[8..]);
+        } else {
+            s = s[4..].to_string();
+        }
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if s.len() == 3 && s.as_bytes()[0].is_ascii_alphabetic() && s.ends_with(":\\") {
+        s.pop();
+    }
+    s
+}
+
 fn parse_word(
     w: &str,
     date_ctx: &DateContext,
@@ -670,8 +710,20 @@ fn parse_word(
             .collect();
         return if exts.is_empty() { Expr::Never } else { Expr::Ext(exts) };
     }
-    if let Some(rest_l) = wl.strip_prefix("path:") {
-        let raw_rest = &w[5..];
+    if wl.starts_with("parent:") {
+        let norm_raw = normalize_parent_dir_target(&w[7..], replace_slashes);
+        if norm_raw.is_empty() {
+            return Expr::All;
+        }
+        let norm_lower = norm_raw.to_lowercase();
+        return Expr::ParentDir {
+            raw: norm_raw,
+            lower: norm_lower,
+        };
+    }
+    if wl.starts_with("path:") {
+        let raw_rest = strip_outer_quotes(&w[5..]);
+        let rest_l = raw_rest.to_lowercase();
         if rest_l.is_empty() {
             return Expr::All;
         }
@@ -683,7 +735,7 @@ fn parse_word(
         let norm_lower = if replace_slashes && rest_l.contains('/') {
             rest_l.replace('/', "\\")
         } else {
-            rest_l.to_string()
+            rest_l
         };
         if norm_lower.contains('*') || norm_lower.contains('?') {
             return make_wildcard_expr(
@@ -854,7 +906,7 @@ fn parse_size_expr(rest: &str) -> Expr {
 
 pub fn expr_needs_dir_table(e: &Expr, opts: &SearchOptions) -> bool {
     match e {
-        Expr::PathText { .. } => true,
+        Expr::PathText { .. } | Expr::ParentDir { .. } => true,
         Expr::Text { .. } => opts.match_path,
         Expr::Regex { match_path, .. } => *match_path || opts.match_path,
         Expr::And(v) | Expr::Or(v) => v.iter().any(|x| expr_needs_dir_table(x, opts)),
@@ -910,7 +962,8 @@ fn compiled_expr_cost(c: &CompiledExpr) -> u8 {
             | CompiledPred::FolderOnly
             | CompiledPred::SizeRange { .. }
             | CompiledPred::ModifiedRange { .. }
-            | CompiledPred::ExtIds { .. },
+            | CompiledPred::ExtIds { .. }
+            | CompiledPred::ParentDirIds { .. },
         ) => 0,
         CompiledExpr::Pred(CompiledPred::PathMask { .. }) => 1,
         CompiledExpr::Pred(CompiledPred::Text { .. } | CompiledPred::Wildcard { .. }) => 2,
@@ -982,6 +1035,10 @@ pub fn compile_expr_with_opts(
                 pinyin: use_pinyin,
                 dir_bitset,
             })
+        }
+        Expr::ParentDir { raw, .. } => {
+            let ids = dirs.find_exact_dir_ids(raw, opts.match_case);
+            CompiledExpr::Pred(CompiledPred::ParentDirIds { ids })
         }
         Expr::PathText { raw, lower } => {
             if !opts.match_case && !lower.contains('\\') {
@@ -1181,6 +1238,13 @@ pub fn build_trigram_plan(c: &CompiledExpr) -> TrigramPlan {
                     TrigramPlan::Empty
                 } else {
                     TrigramPlan::ExtIds(ids.clone())
+                }
+            }
+            CompiledPred::ParentDirIds { ids } => {
+                if ids.is_empty() {
+                    TrigramPlan::Empty
+                } else {
+                    TrigramPlan::FullScan
                 }
             }
             CompiledPred::Wildcard {
@@ -1499,6 +1563,10 @@ where
                 let w = p >> 6;
                 w < bitset.len() && ((bitset[w] >> (p & 63)) & 1) != 0
             }
+            CompiledPred::ParentDirIds { ids } => {
+                let pid = parent_and_flags & PARENT_MASK;
+                pid != PARENT_MASK && ids.contains(&pid)
+            }
             CompiledPred::PathExact { needle, match_case } => {
                 let pid = parent_and_flags & PARENT_MASK;
                 let mut full = String::with_capacity(260);
@@ -1772,6 +1840,7 @@ fn expr_needs_meta(expr: &Expr) -> bool {
         | Expr::Never
         | Expr::Text { .. }
         | Expr::PathText { .. }
+        | Expr::ParentDir { .. }
         | Expr::Wildcard { .. }
         | Expr::Regex { .. } => false,
     }
@@ -1847,6 +1916,18 @@ where
                 return false;
             }
             min_sec.is_none_or(|m| mtime_sec >= m) && max_sec.is_none_or(|m| mtime_sec <= m)
+        }
+        Expr::ParentDir { raw, lower } => {
+            let parent = full_path.rsplit_once('\\').map_or("", |(p, _)| p);
+            if parent.is_empty() {
+                false
+            } else if opts.match_case {
+                parent == raw
+            } else if lower.is_ascii() {
+                parent.eq_ignore_ascii_case(lower)
+            } else {
+                parent.to_lowercase() == *lower
+            }
         }
         Expr::PathText { raw, lower } => {
             if opts.match_case {
@@ -2390,5 +2471,128 @@ mod tests {
         let mut out_ids = Vec::new();
         scan_block_substr(&giant_block, "abc", true, &mut out_ids);
         assert_eq!(out_ids, vec![0]);
+    }
+
+    #[test]
+    fn parent_dir_query_direct_children_quotes_and_engine_overlay() {
+        use crate::builder::{IndexBuilder, RawInputEntry};
+        use crate::engine::{HybridEngine, StorageMode};
+        use crate::overlay::DeltaOverlay;
+
+        let base = SearchOptions::default();
+
+        // Direct children match; nested children & the folder itself do NOT match
+        for q in [
+            r"parent:D:\Videos",
+            r#"parent:"D:\Videos""#,
+            r#"parent:"D:\Videos\""#,
+            r"parent:D:/Videos",
+        ] {
+            let opts = SearchOptions { query: q.into(), ..base.clone() };
+            assert!(matches_path_query(&opts, r"D:\Videos\clip.mp4", false, Some(10), 100), "{q}");
+            assert!(matches_path_query(&opts, r"D:\Videos\sub", true, None, 100), "{q}");
+            assert!(!matches_path_query(&opts, r"D:\Videos", true, None, 100), "{q}");
+            assert!(!matches_path_query(&opts, r"D:\Videos\sub\nested.mp4", false, Some(10), 100), "{q}");
+            assert!(!matches_path_query(&opts, r"D:\Videos2\other.mp4", false, Some(10), 100), "{q}");
+        }
+
+        // Quoted path with spaces & parentheses
+        let q_space = SearchOptions {
+            query: r#"parent:"D:\My Videos\Sub (1)""#.into(),
+            ..base.clone()
+        };
+        assert!(matches_path_query(&q_space, r"D:\My Videos\Sub (1)\a.mp4", false, Some(10), 100));
+        assert!(!matches_path_query(&q_space, r"D:\My Videos\Sub (1)\deep\b.mp4", false, Some(10), 100));
+
+        // Drive root C:\ and C:
+        for q in [r"parent:C:\", r"parent:C:", r#"parent:"C:\""#] {
+            let opts = SearchOptions { query: q.into(), ..base.clone() };
+            assert!(matches_path_query(&opts, r"C:\pagefile.sys", false, Some(10), 100), "{q}");
+            assert!(!matches_path_query(&opts, r"C:\Windows\a.dll", false, Some(10), 100), "{q}");
+        }
+
+        // Combined with filename/ext filter
+        let q_combo = SearchOptions {
+            query: r#"parent:"D:\My Videos" *.mp4"#.into(),
+            ..base.clone()
+        };
+        assert!(matches_path_query(&q_combo, r"D:\My Videos\cats.mp4", false, Some(10), 100));
+        assert!(!matches_path_query(&q_combo, r"D:\My Videos\cats.png", false, Some(10), 100));
+        assert!(!matches_path_query(&q_combo, r"D:\My Videos\sub\cats.mp4", false, Some(10), 100));
+
+        let q_text = SearchOptions {
+            query: r#"parent:"D:\My Videos" cats"#.into(),
+            ..base.clone()
+        };
+        assert!(matches_path_query(&q_text, r"D:\My Videos\x12_cats.mp4", false, Some(10), 100));
+        assert!(!matches_path_query(&q_text, r"D:\My Videos\dogs.mp4", false, Some(10), 100));
+
+        // Quoted path: with spaces also works
+        let q_path = SearchOptions {
+            query: r#"path:"C:\Program Files""#.into(),
+            ..base
+        };
+        assert!(matches_path_query(&q_path, r"C:\Program Files\App\a.exe", false, Some(10), 100));
+
+        // HybridEngine + DeltaOverlay (including a brand-new folder only in overlay)
+        let tmp = std::env::temp_dir().join("lighthing_parent_dir_query_test.lthg");
+        let _ = std::fs::remove_file(&tmp);
+        let entries = vec![
+            RawInputEntry {
+                full_path: r"D:\My Videos\a.mp4".into(),
+                is_dir: false,
+                size: Some(100),
+                mtime_sec: 1000,
+            },
+            RawInputEntry {
+                full_path: r"D:\My Videos\b.png".into(),
+                is_dir: false,
+                size: Some(50),
+                mtime_sec: 1000,
+            },
+            RawInputEntry {
+                full_path: r"D:\My Videos\sub\nested.mp4".into(),
+                is_dir: false,
+                size: Some(200),
+                mtime_sec: 1000,
+            },
+            RawInputEntry {
+                full_path: r"C:\root_clip.mp4".into(),
+                is_dir: false,
+                size: Some(10),
+                mtime_sec: 1000,
+            },
+        ];
+        IndexBuilder::build(entries, &tmp).unwrap();
+        let eng = HybridEngine::open(&tmp, StorageMode::InMemory).unwrap();
+        let mut ov = DeltaOverlay::new(eng.total_entries());
+        ov.apply_upsert_prepared(r"E:\Unindexed\fresh.mp4", false, Some(77), 2000, 0, &[]);
+        ov.apply_upsert_prepared(r"E:\Unindexed\sub\deep.mp4", false, Some(88), 2000, 0, &[]);
+        let snap = ov.snapshot();
+
+        let r1 = eng.search(
+            &SearchOptions { query: r#"parent:"D:\My Videos""#.into(), ..Default::default() },
+            Some(&snap),
+        );
+        let mut names1: Vec<&str> = r1.hits.iter().map(|h| h.name.as_str()).collect();
+        names1.sort_unstable();
+        assert_eq!(names1, vec!["a.mp4", "b.png"]);
+
+        let r_root = eng.search(
+            &SearchOptions { query: r"parent:C:\".into(), ..Default::default() },
+            Some(&snap),
+        );
+        assert!(r_root.hits.iter().any(|h| h.name == "root_clip.mp4"));
+        assert!(!r_root.hits.iter().any(|h| h.name == "a.mp4"));
+
+        let r_ov = eng.search(
+            &SearchOptions { query: r"parent:E:\Unindexed".into(), ..Default::default() },
+            Some(&snap),
+        );
+        assert_eq!(r_ov.hits.len(), 1);
+        assert_eq!(r_ov.hits[0].name, "fresh.mp4");
+
+        drop(eng);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

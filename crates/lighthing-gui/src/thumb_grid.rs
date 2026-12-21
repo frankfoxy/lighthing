@@ -335,6 +335,10 @@ impl ThumbGrid {
         }
     }
 
+    pub fn scroll_y(&self) -> i32 {
+        self.scroll_y
+    }
+
     pub fn set_owner(&mut self, hwnd_owner: HWND) {
         self.hwnd_owner = hwnd_owner;
     }
@@ -489,6 +493,38 @@ impl ThumbGrid {
                 };
                 SetScrollInfo(hwnd_thumb, SB_VERT, &si, 1);
             }
+        }
+    }
+
+    pub fn set_frozen_scrollbar_hint(
+        &self,
+        hwnd_thumb: HWND,
+        total_delta: i64,
+        above_delta: i64,
+        client_w: i32,
+        client_h: i32,
+        dpi: u32,
+    ) {
+        if hwnd_thumb.is_null() {
+            return;
+        }
+        let virt_items = (self.total_items as i64 + total_delta).clamp(1, 250_000) as usize;
+        let layout = compute_grid_layout(client_w, self.thumb_size, virt_items, dpi);
+        let max_scroll = (layout.total_h - client_h).max(0);
+        let above_rows = above_delta.max(0) as usize / layout.cols.max(1);
+        let virt_y = (self.scroll_y as i64 + (above_rows as i64 * layout.cell_h as i64))
+            .clamp(0, max_scroll as i64) as i32;
+        unsafe {
+            let si = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                nMin: 0,
+                nMax: layout.total_h.max(0),
+                nPage: client_h.max(1) as u32,
+                nPos: virt_y,
+                nTrackPos: 0,
+            };
+            SetScrollInfo(hwnd_thumb, SB_VERT, &si, 1);
         }
     }
 

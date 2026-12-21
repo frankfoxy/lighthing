@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.5.8"
+  #define MyAppVersion "0.6.0"
 #endif
 #ifndef MyAppTag
   #define MyAppTag "v" + MyAppVersion
@@ -41,6 +41,7 @@ CloseApplications=yes
 CloseApplicationsFilter=lighthing-gui.exe,lighthing-cli.exe
 RestartApplications=yes
 ChangesEnvironment=yes
+ChangesAssociations=yes
 VersionInfoVersion={#MyAppVersion}.0
 VersionInfoProductName=Lighthing
 VersionInfoDescription=Lighthing Windows Installer
@@ -57,6 +58,8 @@ english.GroupIntegration=Windows integration:
 english.CreateDesktopIcon=Create a &desktop shortcut
 english.ContextMenuTask=Add "Search with Lighthing..." to folder &context menu
 english.ContextMenuLabel=Search with Lighthing...
+english.FileAssocTask=Register Lighthing in "&Open With" and Default Apps for videos && images
+english.MediaCtxTask=Add "Preview in Lighthing" right-click menu on videos && images
 english.AutoStartTask=Start Lighthing automatically at &logon (minimized)
 english.AddPathTask=Add Lighthing directory to &PATH (for lighthing-cli)
 #if HasZhCn
@@ -65,6 +68,8 @@ chinesesimplified.GroupIntegration=系统集成选项:
 chinesesimplified.CreateDesktopIcon=创建桌面快捷方式(&D)
 chinesesimplified.ContextMenuTask=添加文件夹右键菜单“用 Lighthing 搜索...”(&C)
 chinesesimplified.ContextMenuLabel=用 Lighthing 搜索...
+chinesesimplified.FileAssocTask=注册为视频和图片的“打开方式”与默认应用（打开即按目录快览）(&O)
+chinesesimplified.MediaCtxTask=在视频和图片右键菜单添加“用 Lighthing 预览”(&M)
 chinesesimplified.AutoStartTask=开机自动启动并最小化到托盘(&A)
 chinesesimplified.AddPathTask=将安装目录添加到环境变量 PATH（命令行直接调用 lighthing-cli）(&P)
 #endif
@@ -72,6 +77,8 @@ chinesesimplified.AddPathTask=将安装目录添加到环境变量 PATH（命令
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "contextmenu"; Description: "{cm:ContextMenuTask}"; GroupDescription: "{cm:GroupIntegration}"
+Name: "fileassoc"; Description: "{cm:FileAssocTask}"; GroupDescription: "{cm:GroupIntegration}"
+Name: "mediactx"; Description: "{cm:MediaCtxTask}"; GroupDescription: "{cm:GroupIntegration}"
 Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:GroupIntegration}"; Flags: unchecked
 Name: "addpath"; Description: "{cm:AddPathTask}"; GroupDescription: "{cm:GroupIntegration}"; Flags: unchecked
 
@@ -108,7 +115,12 @@ Type: files; Name: "{app}\lighthing-cli.exe.old"
 Type: filesandordirs; Name: "{app}\lighthing-update-tmp"
 
 [Run]
+Filename: "{app}\lighthing-gui.exe"; Parameters: "--register-file-assoc"; Flags: runhidden waituntilterminated; Tasks: fileassoc
+Filename: "{app}\lighthing-gui.exe"; Parameters: "--register-media-ctx"; Flags: runhidden waituntilterminated; Tasks: mediactx
 Filename: "{app}\lighthing-gui.exe"; Description: "{cm:LaunchProgram,Lighthing}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\lighthing-gui.exe"; Parameters: "--unregister-file-assoc --unregister-media-ctx"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterShellMedia"
 
 [Code]
 function EnvRootKey: Integer;

@@ -5,6 +5,7 @@ mod batch_rename;
 mod config;
 mod dialogs;
 mod efu_editor;
+mod file_assoc;
 mod highlight;
 mod history;
 mod i18n;
@@ -19,6 +20,7 @@ mod shell_menu;
 mod theme;
 mod thumb_grid;
 mod tray;
+mod uia;
 mod ui_draw;
 mod updater;
 mod video;
@@ -105,6 +107,7 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{DROPEFFECT_MOVE, OleInitialize, OleUninitialize};
 use windows_sys::Win32::System::Threading::{
@@ -116,8 +119,8 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT,
-    CDDS_SUBITEM, CDIS_HOT, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
+    InitCommonControlsEx, SetScrollInfo, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_POSTPAINT,
+    CDDS_PREPAINT, CDDS_SUBITEM, CDIS_HOT, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
     CDRF_NOTIFYPOSTPAINT,
     CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, HDF_CENTER, HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP,
     HDI_FORMAT, HDI_TEXT, HDITEMW, HDM_GETITEMRECT, HDM_GETITEMW, ICC_BAR_CLASSES,
@@ -138,8 +141,9 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1,
-    VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+    VK_HOME, VK_LBUTTON, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RWIN,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, RemoveWindowSubclass,
@@ -147,34 +151,37 @@ use windows_sys::Win32::UI::Shell::{
     HDROP, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BeginDeferWindowPos, BringWindowToTop, CallNextHookEx, CheckMenuItem,
-    CheckMenuRadioItem, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DeferWindowPos, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnableMenuItem,
-    EndDeferWindowPos, EndMenu, FindWindowW, GetAncestor, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMenuItemCount, GetMenuItemInfoW, GetMessageW, GetParent, GetSubMenu,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, InsertMenuItemW,
-    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-    SetWindowTextW, SetWindowsHookExW, ShowWindow, TrackPopupMenu, TrackPopupMenuEx,
-    TranslateMessage,
-    UnhookWindowsHookEx, WindowFromPoint, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWL_EXSTYLE, HDWP, HHOOK, HICON, HMENU,
-    HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE, IDYES, LWA_ALPHA,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MENUITEMINFOW, MFT_RIGHTJUSTIFY,
-    MFT_STRING, MF_BYCOMMAND, MF_CHECKED, MF_DISABLED, MF_ENABLED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MIIM_SUBMENU, MSG,
-    MSGF_MENU, SIZE_MAXIMIZED, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWMAXIMIZED, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-    WH_MSGFILTER, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_NOTIFY, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
-    WS_EX_LAYERED, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AllowSetForegroundWindow, AppendMenuW, BeginDeferWindowPos, BringWindowToTop, CallNextHookEx,
+    ChangeWindowMessageFilterEx, CheckMenuItem, CheckMenuRadioItem, CreateMenu, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW, EnableMenuItem, EndDeferWindowPos, EndMenu, FindWindowW, GetAncestor,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMenuItemInfoW,
+    GetMessageW, GetParent, GetScrollInfo, GetSubMenu, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, InsertMenuItemW, IsIconic,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
+    SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowLongW,
+    SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
+    TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CB_SHOWDROPDOWN, CBN_SELCHANGE, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT, GWLP_USERDATA, GWL_EXSTYLE, HDWP,
+    HHOOK, HICON, HMENU, HTBOTTOMRIGHT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IDC_SIZEWE,
+    IDYES, LWA_ALPHA, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MENUITEMINFOW,
+    MFT_RIGHTJUSTIFY, MFT_STRING, MF_BYCOMMAND, MF_CHECKED, MF_DISABLED, MF_ENABLED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_FTYPE, MIIM_ID, MIIM_STRING,
+    MIIM_SUBMENU, MSG, MSGF_MENU, MSGFLT_ALLOW, SIZE_MAXIMIZED, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, WH_MSGFILTER, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCLBUTTONDOWN,
+    WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_LAYERED, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use config::{
@@ -413,6 +420,7 @@ const TIMER_OSD_POLL: usize = 10;
 const TIMER_FOLDER_RESCAN: usize = 11;
 const TIMER_UPDATE_CHECK: usize = 12;
 const TIMER_IDLE_RECLAIM: usize = 13;
+const TIMER_TRAY_RESTORE: usize = 14;
 const WM_QUERY_DONE: u32 = WM_APP + 1;
 const WM_INDEX_UPDATED: u32 = WM_APP + 3;
 const WM_REBUILD_DONE: u32 = WM_APP + 4;
@@ -430,6 +438,8 @@ const WM_APP_INDEX_SUPPLEMENT: u32 = WM_APP + 29;
 const WM_TRANSFER_DONE: u32 = WM_APP + 34;
 const WM_HEADER_RCLICK: u32 = WM_APP + 35;
 const WM_RAM_REFRESH: u32 = WM_APP + 36;
+const COPYDATA_OPEN_FILE: usize = 0x4C54_4847; // "LTHG"
+const COPYDATA_ACTIVATE: usize = 0x4C54_4841; // "LTHA"
 const WM_SETREDRAW: u32 = 0x000B;
 const WM_NCPAINT: u32 = 0x0085;
 const WM_DROPFILES: u32 = 0x0233;
@@ -536,6 +546,7 @@ struct GuiApp {
     paint_retry_count: Cell<u8>,
     suppress_en_change: Rc<Cell<bool>>,
     suppress_list_sync_notify: Rc<Cell<bool>>,
+    suppress_list_client_paint: Rc<Cell<bool>>,
 }
 
 const MAX_CONSECUTIVE_PAINT_RETRIES: u8 = 2;
@@ -610,6 +621,7 @@ impl Drop for SuppressEnChangeGuard {
 }
 
 type SuppressListSyncGuard = SuppressEnChangeGuard;
+type SuppressListPaintGuard = SuppressEnChangeGuard;
 
 struct ListPaintDepthGuard(Rc<Cell<u32>>);
 
@@ -631,6 +643,7 @@ struct QueryReq {
     mode: StorageMode,
     opts: SearchOptions,
     is_live_refresh: bool,
+    force_live_update: bool,
     mode_switch_only: bool,
     reclaim_only: bool,
     trim_ws: bool,
@@ -641,6 +654,7 @@ struct QueryReq {
 struct QueryResultPayload {
     gen: u64,
     stage: LPARAM,
+    force_live_update: bool,
     result: VirtualSearchResult,
     overlay_snap: Arc<DeltaSnapshot>,
     mode_label: &'static str,
@@ -974,11 +988,34 @@ fn live_refresh_delay_ms(raw_query: &str, total_hits: usize) -> u32 {
     }
 }
 
+#[inline]
+fn is_hidden_dispinfo_col(col: i32, col_visible: &[bool; 10]) -> bool {
+    col > 0 && (col as usize) < col_visible.len() && !col_visible[col as usize]
+}
+
+#[inline]
+fn is_row_near_viewport(row: usize, top: usize, page: usize) -> bool {
+    row >= top.saturating_sub(4) && row <= top.saturating_add(page).saturating_add(8)
+}
+
 struct RebuildOutcome {
     kind: String,
     ok: Result<usize, String>,
     target_path: PathBuf,
     silent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingScrollAfterRefresh {
+    DeltaLines(i32),
+    AbsoluteTop(usize),
+    Bottom,
+}
+
+#[derive(Clone, Debug)]
+struct ViewportRowAnchor {
+    old_rel_offset: usize,
+    item: PreservedSelItem,
 }
 
 struct GuiState {
@@ -1059,6 +1096,8 @@ struct GuiState {
     pinyin: bool,
     debounce_pending: bool,
     pending_select_on_done: bool,
+    pending_open_select_path: Option<String>,
+    pending_open_focus_list: bool,
     matcher: HighlightMatcher,
     active_opts: SearchOptions,
     best_run_hit: Option<RunRecord>,
@@ -1090,6 +1129,10 @@ struct GuiState {
     preserved_sel_paths: Vec<String>,
     sync_refresh_timer_armed: bool,
     zebra_parity_xor: usize,
+    frozen_above_delta: i64,
+    frozen_total_delta: i64,
+    pending_scroll_after_refresh: Option<PendingScrollAfterRefresh>,
+    frozen_viewport_anchor: Option<ViewportRowAnchor>,
     pending_shell_reconcile_paths: Vec<(String, bool)>,
     smoke_test: bool,
     tray: Option<TrayHandle>,
@@ -1115,6 +1158,7 @@ struct GuiState {
     pending_defer_flags: Rc<Cell<u32>>,
     suppress_en_change: Rc<Cell<bool>>,
     suppress_list_sync_notify: Rc<Cell<bool>>,
+    suppress_list_client_paint: Rc<Cell<bool>>,
     hist_btn_hot: bool,
     hist_btn_tracking: bool,
     hwnd_update_btn: HWND,
@@ -2890,7 +2934,7 @@ fn update_window_title(st: &GuiState) {
 }
 
 fn trigger_query(st: &mut GuiState) {
-    trigger_query_ex(st, false);
+    trigger_query_ex(st, false, false);
 }
 
 fn trigger_mode_switch(st: &mut GuiState) {
@@ -2906,6 +2950,7 @@ fn trigger_mode_switch(st: &mut GuiState) {
         mode: st.mode,
         opts: st.active_opts.clone(),
         is_live_refresh: false,
+        force_live_update: false,
         mode_switch_only: true,
         reclaim_only: false,
         trim_ws: false,
@@ -2920,6 +2965,7 @@ fn request_bg_heap_reclaim(st: &GuiState, trim_ws: bool) {
         mode: st.mode,
         opts: SearchOptions::default(),
         is_live_refresh: false,
+        force_live_update: false,
         mode_switch_only: false,
         reclaim_only: true,
         trim_ws,
@@ -2933,8 +2979,224 @@ fn should_defer_rebuild_refresh(window_visible: bool, minimized: bool) -> bool {
     !window_visible || minimized
 }
 
+#[inline]
+fn should_defer_auto_live_refresh(
+    visible: bool,
+    minimized: bool,
+    context_menu_open: bool,
+    has_selection: bool,
+    scrolled_away_from_top: bool,
+) -> bool {
+    !visible || minimized || context_menu_open || has_selection || scrolled_away_from_top
+}
+
+#[inline]
+fn should_drop_inflight_live_update(
+    stage: LPARAM,
+    force_live_update: bool,
+    has_selection: bool,
+    scrolled_away_from_top: bool,
+) -> bool {
+    stage == STAGE_LIVE_UPDATE && !force_live_update && (has_selection || scrolled_away_from_top)
+}
+
+#[inline]
+fn wheel_delta_to_scroll_lines(delta: i16) -> i32 {
+    if delta == 0 {
+        0
+    } else if delta > 0 {
+        -((delta as i32 * 3) / 120).max(1)
+    } else {
+        ((-delta as i32 * 3) / 120).max(1)
+    }
+}
+
+fn merge_pending_scroll(
+    existing: PendingScrollAfterRefresh,
+    next: PendingScrollAfterRefresh,
+) -> PendingScrollAfterRefresh {
+    match (existing, next) {
+        (PendingScrollAfterRefresh::DeltaLines(a), PendingScrollAfterRefresh::DeltaLines(b)) => {
+            PendingScrollAfterRefresh::DeltaLines(a.saturating_add(b))
+        }
+        (_, PendingScrollAfterRefresh::AbsoluteTop(p)) => PendingScrollAfterRefresh::AbsoluteTop(p),
+        (_, PendingScrollAfterRefresh::Bottom) => PendingScrollAfterRefresh::Bottom,
+        (PendingScrollAfterRefresh::AbsoluteTop(p), PendingScrollAfterRefresh::DeltaLines(d)) => {
+            PendingScrollAfterRefresh::AbsoluteTop((p as i64 + d as i64).max(0) as usize)
+        }
+        (PendingScrollAfterRefresh::Bottom, PendingScrollAfterRefresh::DeltaLines(d)) => {
+            if d < 0 {
+                PendingScrollAfterRefresh::DeltaLines(d)
+            } else {
+                PendingScrollAfterRefresh::Bottom
+            }
+        }
+    }
+}
+
+fn apply_pending_scroll_target(
+    base_anchored_top: usize,
+    intent: Option<PendingScrollAfterRefresh>,
+    max_top: usize,
+) -> usize {
+    match intent {
+        None => base_anchored_top.min(max_top),
+        Some(PendingScrollAfterRefresh::DeltaLines(d)) => {
+            ((base_anchored_top as i64) + (d as i64)).clamp(0, max_top as i64) as usize
+        }
+        Some(PendingScrollAfterRefresh::AbsoluteTop(p)) => p.min(max_top),
+        Some(PendingScrollAfterRefresh::Bottom) => max_top,
+    }
+}
+
+fn compute_frozen_scrollbar_metrics(
+    base_count: usize,
+    base_top: usize,
+    page: usize,
+    total_delta: i64,
+    above_delta: i64,
+) -> (i32, i32, u32) {
+    let virt_count = (base_count as i64 + total_delta).clamp(1, VIRTUAL_ID_CAP as i64);
+    let n_max = (virt_count - 1).max(0) as i32;
+    let n_page = page.max(1).min(virt_count as usize) as u32;
+    let max_pos = (virt_count - n_page as i64).max(0);
+    let n_pos = (base_top as i64 + above_delta).clamp(0, max_pos) as i32;
+    (n_max, n_pos, n_page)
+}
+
+fn has_active_selection(st: &GuiState) -> bool {
+    if st.cfg.view_mode == ViewMode::Thumbnails {
+        !st.thumb_grid.selected_rows().is_empty()
+    } else if !st.hwnd_list.is_null() {
+        unsafe { SendMessageW(st.hwnd_list, LVM_GETSELECTEDCOUNT, 0, 0) > 0 }
+    } else {
+        false
+    }
+}
+
+fn is_viewport_scrolled_from_top(st: &GuiState) -> bool {
+    if st.cfg.view_mode == ViewMode::Thumbnails && !st.hwnd_thumb.is_null() {
+        st.thumb_grid.scroll_y() > 0
+    } else if !st.hwnd_list.is_null() {
+        unsafe { SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0) > 0 }
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn is_auto_live_frozen(st: &GuiState) -> bool {
+    has_active_selection(st) || is_viewport_scrolled_from_top(st)
+}
+
+fn flush_deferred_sync_if_live(st: &mut GuiState, immediate: bool) {
+    if !st.sync_refresh_deferred || st.context_menu_open || is_auto_live_frozen(st) {
+        return;
+    }
+    st.sync_refresh_deferred = false;
+    st.frozen_above_delta = 0;
+    st.frozen_total_delta = 0;
+    if immediate {
+        trigger_live_refresh(st);
+    } else if !st.sync_refresh_timer_armed {
+        st.sync_refresh_timer_armed = true;
+        unsafe {
+            SetTimer(st.hwnd_main, TIMER_SYNC_REFRESH, 150, None);
+        }
+    }
+}
+
+fn update_frozen_scrollbar_only(st: &GuiState) {
+    if st.cfg.view_mode == ViewMode::Thumbnails && !st.hwnd_thumb.is_null() {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(st.hwnd_thumb, &mut rc) };
+        let dpi = window_dpi(st.hwnd_main);
+        st.thumb_grid.set_frozen_scrollbar_hint(
+            st.hwnd_thumb,
+            st.frozen_total_delta,
+            st.frozen_above_delta,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            dpi,
+        );
+    } else if !st.hwnd_list.is_null() {
+        unsafe {
+            let base_count = st.snap.visible_count();
+            let base_top = SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+            let page = SendMessageW(st.hwnd_list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+            let (n_max, n_pos, n_page) = compute_frozen_scrollbar_metrics(
+                base_count,
+                base_top,
+                page,
+                st.frozen_total_delta,
+                st.frozen_above_delta,
+            );
+            let si = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                nMin: 0,
+                nMax: n_max,
+                nPage: n_page,
+                nPos: n_pos,
+                nTrackPos: 0,
+            };
+            SetScrollInfo(st.hwnd_list, SB_VERT, &si, 1);
+        }
+    }
+}
+
+fn capture_unselected_viewport_anchor(st: &mut GuiState) -> Option<ViewportRowAnchor> {
+    if st.filter_idx == FILTER_APP_IDX || st.hwnd_list.is_null() {
+        return None;
+    }
+    let show_n = st.snap.visible_count();
+    if show_n == 0 {
+        return None;
+    }
+    let top = unsafe { SendMessageW(st.hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize };
+    let page = unsafe { SendMessageW(st.hwnd_list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize };
+    let mid = top.saturating_add(page / 2).min(show_n - 1);
+    let (_, path, _) = row_full_path_and_meta(st, mid)?;
+    let eid = st.snap.entry_id_at(mid);
+    Some(ViewportRowAnchor {
+        old_rel_offset: mid.saturating_sub(top),
+        item: PreservedSelItem {
+            old_row: mid,
+            eid,
+            path,
+        },
+    })
+}
+
+fn trigger_scroll_triggered_refresh(st: &mut GuiState, intent: PendingScrollAfterRefresh) -> bool {
+    if !st.sync_refresh_deferred
+        && st.pending_scroll_after_refresh.is_none()
+        && st.frozen_above_delta == 0
+        && st.frozen_total_delta == 0
+    {
+        return false;
+    }
+    if let Some(prev) = st.pending_scroll_after_refresh {
+        st.pending_scroll_after_refresh = Some(merge_pending_scroll(prev, intent));
+        return true;
+    }
+    st.pending_scroll_after_refresh = Some(intent);
+    if !has_active_selection(st) {
+        st.frozen_viewport_anchor = capture_unselected_viewport_anchor(st);
+    }
+    st.sync_refresh_deferred = false;
+    st.frozen_above_delta = 0;
+    st.frozen_total_delta = 0;
+    trigger_live_refresh_forced(st);
+    true
+}
+
 fn trigger_live_refresh(st: &mut GuiState) {
-    trigger_query_ex(st, true);
+    trigger_query_ex(st, true, false);
+}
+
+fn trigger_live_refresh_forced(st: &mut GuiState) {
+    trigger_query_ex(st, true, true);
 }
 
 fn summarize_date_filter_label(raw_query: &str, opts: &SearchOptions) -> Option<String> {
@@ -2951,12 +3213,20 @@ fn summarize_date_filter_label(raw_query: &str, opts: &SearchOptions) -> Option<
     }
 }
 
-fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
+fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool, force_live_update: bool) {
+    if is_live_refresh && !force_live_update && is_auto_live_frozen(st) {
+        st.sync_refresh_deferred = true;
+        return;
+    }
     st.debounce_pending = false;
     if !is_live_refresh {
         st.priority_gate.note_user_input();
         st.preserved_sel_paths.clear();
         st.sync_refresh_timer_armed = false;
+        st.pending_scroll_after_refresh = None;
+        st.frozen_viewport_anchor = None;
+        st.frozen_above_delta = 0;
+        st.frozen_total_delta = 0;
         unsafe {
             let _ = KillTimer(st.hwnd_main, TIMER_SYNC_REFRESH);
         }
@@ -3065,12 +3335,15 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
                     },
                 );
             }
-            let mut app_client_identical = false;
+            let mut app_client_repaint = LiveClientRepaint::Full;
             if n == 0 {
                 clear_list_selection(st.hwnd_list);
                 st.thumb_grid.clear_selection();
                 st.preserved_sel_paths.clear();
                 st.manual_selection = false;
+                if is_live_refresh && old_app_count == 0 && was_clean_before {
+                    app_client_repaint = LiveClientRepaint::None;
+                }
             } else if !is_live_refresh {
                 if st.cfg.clear_selection_on_search {
                     clear_list_selection(st.hwnd_list);
@@ -3080,7 +3353,7 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
             } else {
                 let explicit = std::mem::take(&mut st.preserved_sel_paths);
                 if let Some(anchor) = app_live_anchor {
-                    app_client_identical = restore_app_selection_and_scroll(
+                    app_client_repaint = restore_app_selection_and_scroll(
                         st,
                         &anchor,
                         &explicit,
@@ -3096,15 +3369,11 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
                 }
             }
             if !is_thumb && !st.hwnd_list.is_null() {
-                if app_client_identical {
-                    ValidateRect(st.hwnd_list, null());
-                    SendMessageW(st.hwnd_list, WM_SETREDRAW, 1, 0);
-                    SendMessageW(st.hwnd_list, WM_NCPAINT, 1, 0);
-                } else {
-                    SendMessageW(st.hwnd_list, WM_SETREDRAW, 1, 0);
-                    SendMessageW(st.hwnd_list, WM_NCPAINT, 1, 0);
-                    InvalidateRect(st.hwnd_list, null(), 0);
-                }
+                finish_list_redraw_suppress_paint(
+                    st.hwnd_list,
+                    &st.suppress_list_client_paint,
+                    &app_client_repaint,
+                );
             }
             if !st.hwnd_thumb.is_null() && is_thumb {
                 InvalidateRect(st.hwnd_thumb, null(), 0);
@@ -3242,6 +3511,7 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool) {
         mode: st.mode,
         opts,
         is_live_refresh,
+        force_live_update,
         mode_switch_only: false,
         reclaim_only: false,
         trim_ws: false,
@@ -3282,6 +3552,79 @@ fn app_changes_may_affect_supplement(
     })
 }
 
+fn count_matching_file_changes(
+    opts: &SearchOptions,
+    changes: &[ChangedItem],
+    stop_at_first: bool,
+) -> (i64, i64) {
+    if changes.is_empty() {
+        return (0, 0);
+    }
+    let mut added_or_mod = 0i64;
+    let mut removed = 0i64;
+    if opts.query.trim().is_empty() {
+        if stop_at_first {
+            return (1, 0);
+        }
+        for c in changes {
+            if c.is_remove {
+                removed += 1;
+            } else {
+                added_or_mod += 1;
+            }
+        }
+        return (added_or_mod, removed);
+    }
+    let matcher = CompiledPathMatcher::from_opts(opts);
+    let has_meta_filter = matcher.has_meta_filter();
+    for c in changes {
+        let matched = if c.is_remove {
+            // Removing a directory cascades to its descendants whose paths may match the active query.
+            c.is_dir
+                || has_meta_filter
+                || matcher.matches(&c.full_path, true, None, 0)
+                || matcher.matches(&c.full_path, false, None, 0)
+        } else {
+            matcher.matches(&c.full_path, c.is_dir, c.size, c.mtime_sec)
+        };
+        if matched {
+            if c.is_remove {
+                removed += 1;
+            } else {
+                added_or_mod += 1;
+            }
+            if stop_at_first {
+                return (added_or_mod, removed);
+            }
+        }
+    }
+    (added_or_mod, removed)
+}
+
+fn count_matching_live_changes(
+    st: &GuiState,
+    changes: &[ChangedItem],
+    overflow: bool,
+) -> (i64, i64) {
+    if st.filter_idx == FILTER_APP_IDX {
+        return if overflow || changes_affect_active_query(st, changes, overflow) {
+            (1, 0)
+        } else {
+            (0, 0)
+        };
+    }
+    if overflow {
+        let ov_snap = st.overlay.snapshot();
+        let d_add = ov_snap.live_added_count() as i64 - st.snap.last_ov_added as i64;
+        let d_del = ov_snap.deleted_count() as i64 - st.snap.last_ov_deleted as i64;
+        if d_add == 0 && d_del == 0 {
+            return (1, 0);
+        }
+        return (d_add.max(0), d_del.max(0));
+    }
+    count_matching_file_changes(&st.active_opts, changes, false)
+}
+
 fn changes_affect_active_query(
     st: &GuiState,
     changes: &[ChangedItem],
@@ -3300,35 +3643,19 @@ fn changes_affect_active_query(
     if overflow {
         return true;
     }
-    if changes.is_empty() {
-        return false;
-    }
-    let q_trimmed = st.active_opts.query.trim();
-    if q_trimmed.is_empty() {
-        return true;
-    }
-    let matcher = CompiledPathMatcher::from_opts(&st.active_opts);
-    let has_meta_filter = matcher.has_meta_filter();
-    changes.iter().any(|c| {
-        if c.is_remove {
-            // Removing a directory cascades to its descendants whose paths may match the active query.
-            c.is_dir
-                || has_meta_filter
-                || matcher.matches(&c.full_path, true, None, 0)
-                || matcher.matches(&c.full_path, false, None, 0)
-        } else {
-            matcher.matches(&c.full_path, c.is_dir, c.size, c.mtime_sec)
-        }
-    })
+    let (a, r) = count_matching_file_changes(&st.active_opts, changes, true);
+    a > 0 || r > 0
 }
 
 fn selected_rows(hwnd_list: HWND) -> Vec<usize> {
-    if unsafe { SendMessageW(hwnd_list, LVM_GETSELECTEDCOUNT, 0, 0) } <= 0 {
+    let expected = unsafe { SendMessageW(hwnd_list, LVM_GETSELECTEDCOUNT, 0, 0) };
+    if expected <= 0 {
         return Vec::new();
     }
-    let mut rows = Vec::new();
+    let limit = expected as usize;
+    let mut rows = Vec::with_capacity(limit.min(1024));
     let mut pos: isize = -1;
-    loop {
+    while rows.len() < limit {
         pos = unsafe { SendMessageW(hwnd_list, LVM_GETNEXTITEM, pos as usize, LVNI_SELECTED as LPARAM) };
         if pos < 0 {
             break;
@@ -3621,7 +3948,30 @@ fn execute_open_path(app: &Rc<GuiApp>, full_path: &str, mode: OpenMode) {
         )
     };
     match mode {
-        OpenMode::Open => open_item(hwnd_main, full_path),
+        OpenMode::Open => {
+            if !is_shell_apps_uri(full_path)
+                && !Path::new(full_path).is_dir()
+                && file_assoc::is_self_default_open_handler(Path::new(full_path))
+            {
+                let already_previewing = {
+                    let st = app.state.borrow();
+                    st.cfg.show_preview_panel
+                        && st
+                            .preview
+                            .as_ref()
+                            .is_some_and(|p| p.is_previewing_path(Path::new(full_path)))
+                };
+                if !already_previewing {
+                    set_preview_panel_visible(app, true);
+                    let mut st = app.state.borrow_mut();
+                    refresh_preview_now(&mut st, true);
+                } else {
+                    file_assoc::open_with_dialog(hwnd_main, full_path);
+                }
+                return;
+            }
+            open_item(hwnd_main, full_path);
+        }
         OpenMode::Explorer => open_in_explorer(hwnd_main, full_path),
         OpenMode::Properties => show_properties(hwnd_main, full_path),
         OpenMode::Terminal(is_dir) => {
@@ -4979,6 +5329,10 @@ fn sync_stale_overlay_snap_while_hidden(st: &mut GuiState, latest: Arc<DeltaSnap
     if !Arc::ptr_eq(&st.snap.overlay_snap, &latest)
         && st.snap.overlay_snap.mutation_seq() != latest.mutation_seq()
     {
+        if is_auto_live_frozen(st) {
+            st.sync_refresh_deferred = true;
+            return;
+        }
         st.snap.overlay_snap = latest;
         st.snap.prune_deleted_rows();
         st.snap.clear_cache();
@@ -5909,7 +6263,7 @@ fn apply_instant_visual_prune(
     }
     if changed || removed > 0 {
         st.snap.clear_cache();
-        trigger_live_refresh(st);
+        trigger_live_refresh_forced(st);
         update_status_bar(st);
     }
 }
@@ -7190,6 +7544,92 @@ fn clear_list_selection(hwnd_list: HWND) {
     }
 }
 
+unsafe fn clear_list_selection_targeted(
+    hwnd_list: HWND,
+    old_sel_rows: &[usize],
+    old_focused: Option<usize>,
+) {
+    if hwnd_list.is_null() {
+        return;
+    }
+    if old_sel_rows.len() <= 64 {
+        let clear = LVITEMW {
+            stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+            state: 0,
+            ..std::mem::zeroed()
+        };
+        for &r in old_sel_rows {
+            SendMessageW(hwnd_list, LVM_SETITEMSTATE, r, &clear as *const _ as LPARAM);
+        }
+        if let Some(f) = old_focused {
+            if !old_sel_rows.contains(&f) {
+                SendMessageW(hwnd_list, LVM_SETITEMSTATE, f, &clear as *const _ as LPARAM);
+            }
+        }
+        if SendMessageW(hwnd_list, LVM_GETSELECTEDCOUNT, 0, 0) > 0 {
+            clear_list_selection(hwnd_list);
+        }
+    } else {
+        clear_list_selection(hwnd_list);
+    }
+}
+
+unsafe fn invalidate_list_rows(hwnd_list: HWND, rows: &[usize]) {
+    if hwnd_list.is_null() {
+        return;
+    }
+    for &r in rows {
+        let mut rc: RECT = std::mem::zeroed();
+        rc.left = LVIR_BOUNDS as i32;
+        if SendMessageW(hwnd_list, LVM_GETITEMRECT, r, &mut rc as *mut _ as LPARAM) != 0 {
+            InvalidateRect(hwnd_list, &rc, 0);
+        }
+    }
+}
+
+unsafe fn invalidate_visible_selected_rows(hwnd_list: HWND) {
+    if hwnd_list.is_null() {
+        return;
+    }
+    if SendMessageW(hwnd_list, LVM_GETSELECTEDCOUNT, 0, 0) <= 0 {
+        return;
+    }
+    let top = SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    let page = SendMessageW(hwnd_list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+    let end = top.saturating_add(page).saturating_add(1);
+    let mut pos: isize = if top == 0 { -1 } else { (top - 1) as isize };
+    let mut visible_sel: Vec<usize> = Vec::new();
+    for _ in 0..page.saturating_add(2) {
+        pos = SendMessageW(hwnd_list, LVM_GETNEXTITEM, pos as usize, LVNI_SELECTED as LPARAM);
+        if pos < 0 || (pos as usize) > end {
+            break;
+        }
+        visible_sel.push(pos as usize);
+    }
+    invalidate_list_rows(hwnd_list, &visible_sel);
+}
+
+unsafe fn finish_list_redraw_suppress_paint(
+    hwnd_list: HWND,
+    suppress_flag: &Rc<Cell<bool>>,
+    repaint: &LiveClientRepaint,
+) {
+    {
+        let _paint_guard = SuppressListPaintGuard::enter(suppress_flag);
+        ValidateRect(hwnd_list, null());
+        SendMessageW(hwnd_list, WM_SETREDRAW, 1, 0);
+        ValidateRect(hwnd_list, null());
+    }
+    SendMessageW(hwnd_list, WM_NCPAINT, 1, 0);
+    match repaint {
+        LiveClientRepaint::None => {}
+        LiveClientRepaint::Rows(rows) => invalidate_list_rows(hwnd_list, rows),
+        LiveClientRepaint::Full => {
+            InvalidateRect(hwnd_list, null(), 0);
+        }
+    }
+}
+
 fn restore_app_selection_by_paths(st: &mut GuiState, targets: &[String]) -> bool {
     let mut matched: Vec<usize> = Vec::new();
     for (idx, hit) in st.app_hits.iter().enumerate() {
@@ -7629,6 +8069,63 @@ unsafe fn scroll_list_to_top_index_with_row_h(
     final_top
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LiveClientRepaint {
+    None,
+    Rows(Vec<usize>),
+    Full,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_live_client_repaint<T: PartialEq>(
+    is_thumb: bool,
+    show_n: usize,
+    old_count: usize,
+    was_clean_before: bool,
+    old_vis_fps: &[T],
+    new_vis_fps: &[T],
+    old_top: usize,
+    new_top: usize,
+    alt_row_color: bool,
+    old_zebra_xor: usize,
+    new_zebra_xor: usize,
+    old_sel_rows: &[usize],
+    new_sel_rows: &[usize],
+    old_focused: Option<usize>,
+    new_focused: Option<usize>,
+) -> LiveClientRepaint {
+    if is_thumb
+        || show_n == 0
+        || old_count == 0
+        || !was_clean_before
+        || old_vis_fps.len() != new_vis_fps.len()
+    {
+        return LiveClientRepaint::Full;
+    }
+    if alt_row_color && ((old_top ^ old_zebra_xor) & 1) != ((new_top ^ new_zebra_xor) & 1) {
+        return LiveClientRepaint::Full;
+    }
+    let mut dirty = Vec::new();
+    for i in 0..new_vis_fps.len() {
+        let old_r = old_top + i;
+        let new_r = new_top + i;
+        let item_changed = old_vis_fps[i] != new_vis_fps[i];
+        let sel_changed = old_sel_rows.contains(&old_r) != new_sel_rows.contains(&new_r);
+        let focus_changed = (old_focused == Some(old_r)) != (new_focused == Some(new_r));
+        if item_changed || sel_changed || focus_changed {
+            dirty.push(new_r);
+        }
+    }
+    if dirty.is_empty() {
+        LiveClientRepaint::None
+    } else if dirty.len() >= new_vis_fps.len() {
+        LiveClientRepaint::Full
+    } else {
+        LiveClientRepaint::Rows(dirty)
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn is_live_viewport_visually_identical<T: PartialEq>(
     is_thumb: bool,
@@ -7639,7 +8136,7 @@ fn is_live_viewport_visually_identical<T: PartialEq>(
     new_vis_fps: &[T],
     old_top: usize,
     new_top: usize,
-    page_rows: usize,
+    _page_rows: usize,
     old_sel_rows: &[usize],
     new_sel_rows: &[usize],
     old_focused: Option<usize>,
@@ -7648,33 +8145,23 @@ fn is_live_viewport_visually_identical<T: PartialEq>(
     old_zebra_xor: usize,
     new_zebra_xor: usize,
 ) -> bool {
-    if is_thumb || show_n == 0 || old_count == 0 || !was_clean_before {
-        return false;
-    }
-    if old_vis_fps != new_vis_fps {
-        return false;
-    }
-    if alt_row_color && ((old_top ^ old_zebra_xor) & 1) != ((new_top ^ new_zebra_xor) & 1) {
-        return false;
-    }
-    let vis_span = page_rows.saturating_add(1);
-    let rel_slice = |rows: &[usize], base: usize| -> Vec<usize> {
-        rows.iter()
-            .filter_map(|&r| {
-                let d = r.checked_sub(base)?;
-                (d < vis_span).then_some(d)
-            })
-            .collect()
-    };
-    if rel_slice(old_sel_rows, old_top) != rel_slice(new_sel_rows, new_top) {
-        return false;
-    }
-    let rel_focus = |f: Option<usize>, base: usize| -> Option<usize> {
-        let r = f?;
-        let d = r.checked_sub(base)?;
-        (d < vis_span).then_some(d)
-    };
-    rel_focus(old_focused, old_top) == rel_focus(new_focused, new_top)
+    compute_live_client_repaint(
+        is_thumb,
+        show_n,
+        old_count,
+        was_clean_before,
+        old_vis_fps,
+        new_vis_fps,
+        old_top,
+        new_top,
+        alt_row_color,
+        old_zebra_xor,
+        new_zebra_xor,
+        old_sel_rows,
+        new_sel_rows,
+        old_focused,
+        new_focused,
+    ) == LiveClientRepaint::None
 }
 
 #[derive(Clone, Debug)]
@@ -7688,12 +8175,14 @@ struct ListSyncPlan {
     page_rows: usize,
     row_h: i32,
     set_count_flags: Option<LPARAM>,
+    old_sel_rows: Vec<usize>,
+    old_focused: Option<usize>,
     clear_selection: bool,
     new_selection: Option<(Vec<usize>, Option<usize>)>,
     scroll_target_top: Option<usize>,
     must_visible_row: Option<usize>,
     select_aligned: Option<(usize, EnterScrollAlign)>,
-    client_pixels_identical: bool,
+    client_repaint: LiveClientRepaint,
     invalidate_thumb: bool,
 }
 
@@ -7705,18 +8194,22 @@ unsafe fn apply_list_sync_plan(app: &GuiApp, plan: &ListSyncPlan) {
             || plan.new_selection.is_some()
             || plan.scroll_target_top.is_some_and(|t| t != plan.old_top)
             || plan.select_aligned.is_some()
-            || !plan.client_pixels_identical;
+            || plan.client_repaint != LiveClientRepaint::None;
         if need_list_op {
             SendMessageW(plan.hwnd_list, WM_SETREDRAW, 0, 0);
             if let Some(flags) = plan.set_count_flags {
                 SendMessageW(plan.hwnd_list, LVM_SETITEMCOUNT, plan.show_n, flags);
             }
             if plan.clear_selection {
-                clear_list_selection(plan.hwnd_list);
+                clear_list_selection_targeted(plan.hwnd_list, &plan.old_sel_rows, plan.old_focused);
             }
             if let Some((ref matched, focus_opt)) = plan.new_selection {
                 if !plan.clear_selection {
-                    clear_list_selection(plan.hwnd_list);
+                    clear_list_selection_targeted(
+                        plan.hwnd_list,
+                        &plan.old_sel_rows,
+                        plan.old_focused,
+                    );
                 }
                 if !matched.is_empty() {
                     let focus = focus_opt
@@ -7765,18 +8258,18 @@ unsafe fn apply_list_sync_plan(app: &GuiApp, plan: &ListSyncPlan) {
                 scroll_list_row_with_align(plan.hwnd_list, plan.hwnd_main, row, plan.show_n, align);
             }
 
-            let skip_client_paint = plan.client_pixels_identical
-                && plan.select_aligned.is_none()
-                && plan.scroll_target_top.is_none_or(|t| scrolled_top == t);
-            if skip_client_paint {
-                ValidateRect(plan.hwnd_list, null());
-                SendMessageW(plan.hwnd_list, WM_SETREDRAW, 1, 0);
-                SendMessageW(plan.hwnd_list, WM_NCPAINT, 1, 0);
+            let effective_repaint = if plan.select_aligned.is_some()
+                || plan.scroll_target_top.is_some_and(|t| scrolled_top != t)
+            {
+                &LiveClientRepaint::Full
             } else {
-                SendMessageW(plan.hwnd_list, WM_SETREDRAW, 1, 0);
-                SendMessageW(plan.hwnd_list, WM_NCPAINT, 1, 0);
-                InvalidateRect(plan.hwnd_list, null(), 0);
-            }
+                &plan.client_repaint
+            };
+            finish_list_redraw_suppress_paint(
+                plan.hwnd_list,
+                &app.suppress_list_client_paint,
+                effective_repaint,
+            );
             if plan.select_aligned.is_some() {
                 SetFocus(plan.hwnd_list);
             }
@@ -7822,12 +8315,14 @@ fn compute_snap_live_sync(
             page_rows: metrics.page_rows,
             row_h: metrics.row_h,
             set_count_flags,
+            old_sel_rows: metrics.old_sel_rows.clone(),
+            old_focused: metrics.old_focused,
             clear_selection: true,
             new_selection: None,
             scroll_target_top: None,
             must_visible_row: None,
             select_aligned: None,
-            client_pixels_identical: false,
+            client_repaint: LiveClientRepaint::Full,
             invalidate_thumb: is_thumb,
         };
     }
@@ -7896,6 +8391,8 @@ fn compute_snap_live_sync(
         }
     }
 
+    let scroll_intent = st.pending_scroll_after_refresh.take();
+    let viewport_anchor = st.frozen_viewport_anchor.take();
     let pin_viewport = anchor.anchor_was_visible && new_anchor_row.is_some();
     if is_thumb {
         let mut rc: RECT = unsafe { std::mem::zeroed() };
@@ -7926,31 +8423,42 @@ fn compute_snap_live_sync(
             page_rows: metrics.page_rows,
             row_h: metrics.row_h,
             set_count_flags,
+            old_sel_rows: metrics.old_sel_rows.clone(),
+            old_focused: metrics.old_focused,
             clear_selection,
             new_selection,
             scroll_target_top: None,
             must_visible_row: None,
             select_aligned: None,
-            client_pixels_identical: false,
+            client_repaint: LiveClientRepaint::Full,
             invalidate_thumb: true,
         };
     }
 
     let max_top = show_n.saturating_sub(anchor.page_rows.max(1));
-    let target_top = if pin_viewport {
+    let base_top = if pin_viewport {
         compute_anchored_top_index(
             new_anchor_row.unwrap(),
             anchor.anchor_rel_offset,
             show_n,
             anchor.page_rows,
         )
+    } else if let Some(va) = viewport_anchor.as_ref().and_then(|v| {
+        find_preserved_item_row(&st.snap, &v.item, show_n).map(|r| (r, v.old_rel_offset))
+    }) {
+        compute_anchored_top_index(va.0, va.1, show_n, anchor.page_rows)
     } else {
         anchor.old_top.min(max_top)
     };
-    if pin_viewport && target_top != metrics.old_top {
+    let target_top = apply_pending_scroll_target(base_top, scroll_intent, max_top);
+    if scroll_intent.is_none() && pin_viewport && target_top != metrics.old_top {
         st.zebra_parity_xor = updated_zebra_parity_xor(old_zebra_xor, metrics.old_top, target_top);
+    } else if scroll_intent.is_some() {
+        st.zebra_parity_xor = 0;
     }
-    let must_vis = if pin_viewport {
+    let must_vis = if scroll_intent.is_some() {
+        None
+    } else if pin_viewport {
         new_anchor_row
     } else {
         ensure_explicit_row
@@ -7960,8 +8468,8 @@ fn compute_snap_live_sync(
     } else {
         Vec::new()
     };
-    let client_pixels_identical = is_live_stage
-        && is_live_viewport_visually_identical(
+    let client_repaint = if is_live_stage {
+        compute_live_client_repaint(
             false,
             show_n,
             metrics.old_count,
@@ -7970,15 +8478,17 @@ fn compute_snap_live_sync(
             &new_vis_fps,
             metrics.old_top,
             target_top,
-            metrics.page_rows,
+            st.cfg.alternate_row_color,
+            old_zebra_xor,
+            st.zebra_parity_xor,
             &metrics.old_sel_rows,
             &effective_sel_rows,
             metrics.old_focused,
             effective_focused,
-            st.cfg.alternate_row_color,
-            old_zebra_xor,
-            st.zebra_parity_xor,
-        );
+        )
+    } else {
+        LiveClientRepaint::Full
+    };
 
     ListSyncPlan {
         hwnd_list: st.hwnd_list,
@@ -7990,12 +8500,14 @@ fn compute_snap_live_sync(
         page_rows: metrics.page_rows,
         row_h: metrics.row_h,
         set_count_flags,
+        old_sel_rows: metrics.old_sel_rows.clone(),
+        old_focused: metrics.old_focused,
         clear_selection,
         new_selection,
         scroll_target_top: Some(target_top),
         must_visible_row: must_vis,
         select_aligned: None,
-        client_pixels_identical,
+        client_repaint,
         invalidate_thumb: false,
     }
 }
@@ -8011,9 +8523,9 @@ unsafe fn restore_app_selection_and_scroll(
     old_app_count: usize,
     was_clean_before: bool,
     old_zebra_xor: usize,
-) -> bool {
+) -> LiveClientRepaint {
     if show_n == 0 {
-        return false;
+        return LiveClientRepaint::Full;
     }
     let find_app = |hits: &[apps::AppHit], p: &str| -> Option<usize> {
         hits.iter()
@@ -8068,6 +8580,8 @@ unsafe fn restore_app_selection_and_scroll(
         new_focused = resolved_focus;
     }
 
+    let scroll_intent = st.pending_scroll_after_refresh.take();
+    let _ = st.frozen_viewport_anchor.take();
     let pin_viewport = anchor.anchor_was_visible && new_anchor_row.is_some();
     if anchor.is_thumb {
         let mut rc: RECT = std::mem::zeroed();
@@ -8078,15 +8592,15 @@ unsafe fn restore_app_selection_and_scroll(
         if pin_viewport {
             if let (Some(ar), Some(top_px)) = (new_anchor_row, anchor.thumb_anchor_top_px) {
                 st.thumb_grid.anchor_scroll_to_row(st.hwnd_thumb, ar, top_px, cw, ch, dpi);
-                return false;
+                return LiveClientRepaint::Full;
             }
         }
         st.thumb_grid.sync_scrollbar(st.hwnd_thumb, cw, ch, dpi);
-        return false;
+        return LiveClientRepaint::Full;
     }
 
     let max_top = show_n.saturating_sub(anchor.page_rows.max(1));
-    let target_top = if pin_viewport {
+    let base_top = if pin_viewport {
         compute_anchored_top_index(
             new_anchor_row.unwrap(),
             anchor.anchor_rel_offset,
@@ -8096,40 +8610,48 @@ unsafe fn restore_app_selection_and_scroll(
     } else {
         anchor.old_top.min(max_top)
     };
-    if pin_viewport && target_top != anchor.old_top {
+    let target_top = apply_pending_scroll_target(base_top, scroll_intent, max_top);
+    if scroll_intent.is_none() && pin_viewport && target_top != anchor.old_top {
         st.zebra_parity_xor = updated_zebra_parity_xor(old_zebra_xor, anchor.old_top, target_top);
+    } else if scroll_intent.is_some() {
+        st.zebra_parity_xor = 0;
     }
     let scrolled_top = scroll_list_to_top_index_with_row_h(
         st.hwnd_list,
         target_top,
-        if pin_viewport { new_anchor_row } else { None },
+        if scroll_intent.is_none() && pin_viewport {
+            new_anchor_row
+        } else {
+            None
+        },
         show_n,
         anchor.page_rows,
         row_h,
     );
+    if scrolled_top != target_top {
+        return LiveClientRepaint::Full;
+    }
     let end = target_top.saturating_add(anchor.page_rows + 1).min(show_n);
     let new_vis_slice: Vec<String> = (target_top..end)
         .map(|r| st.app_hits[r].entry.launch_full_path())
         .collect();
-    scrolled_top == target_top
-        && is_live_viewport_visually_identical(
-            false,
-            show_n,
-            old_app_count,
-            was_clean_before,
-            old_vis_slice,
-            &new_vis_slice,
-            anchor.old_top,
-            target_top,
-            anchor.page_rows,
-            &old_sel_rows,
-            &new_sel_rows,
-            anchor.old_focused_row,
-            new_focused,
-            st.cfg.alternate_row_color,
-            old_zebra_xor,
-            st.zebra_parity_xor,
-        )
+    compute_live_client_repaint(
+        false,
+        show_n,
+        old_app_count,
+        was_clean_before,
+        old_vis_slice,
+        &new_vis_slice,
+        anchor.old_top,
+        target_top,
+        st.cfg.alternate_row_color,
+        old_zebra_xor,
+        st.zebra_parity_xor,
+        &old_sel_rows,
+        &new_sel_rows,
+        anchor.old_focused_row,
+        new_focused,
+    )
 }
 
 unsafe fn scroll_list_row_with_align(
@@ -8617,10 +9139,7 @@ fn handle_command(app: &Rc<GuiApp>, cmd_id: usize) {
             {
                 let mut st = app.state.borrow_mut();
                 focus_search_select_all(&st);
-                if st.sync_refresh_deferred {
-                    st.sync_refresh_deferred = false;
-                    trigger_live_refresh(&mut st);
-                }
+                flush_deferred_sync_if_live(&mut st, true);
                 schedule_preview_debounce(&st, true);
             }
         }
@@ -10086,11 +10605,10 @@ unsafe fn handle_accelerator(app: &Rc<GuiApp>, msg: &MSG) -> bool {
                 .is_some_and(|p| GetFocus() == p.hwnd());
             if preview_focus {
                 if !alt
-                    && !shift
                     && st
                         .preview
                         .as_mut()
-                        .is_some_and(|p| p.is_video_active() && p.handle_video_key(vk, ctrl))
+                        .is_some_and(|p| p.is_video_active() && p.handle_video_key(vk, ctrl, shift))
                 {
                     return true;
                 }
@@ -10863,17 +11381,130 @@ unsafe extern "system" fn list_subclass_proc(
 ) -> LRESULT {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if msg == WM_NCDESTROY {
+            uia::disconnect_listview_uia_if_loaded(hwnd);
             RemoveWindowSubclass(hwnd, Some(list_subclass_proc), uid_subclass);
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
-        if matches!(msg, WM_PAINT | WM_PRINT | WM_PRINTCLIENT) {
+        if msg == uia::WM_GETOBJECT {
+            let obj_id = lparam as i32;
+            if obj_id == uia::UIA_ROOT_OBJECT_ID {
+                return uia::handle_listview_wm_getobject(hwnd, wparam, lparam);
+            }
+            if obj_id == uia::OBJID_CLIENT {
+                return 0;
+            }
+        }
+        if msg == WM_PAINT {
+            if let Some(app) = dialogs::clone_window_rc::<GuiApp>(GetParent(hwnd)) {
+                if app.suppress_list_client_paint.get() {
+                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                    BeginPaint(hwnd, &mut ps);
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
+                let _guard = ListPaintDepthGuard::enter(&app.list_paint_depth);
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+        }
+        if matches!(msg, WM_PRINT | WM_PRINTCLIENT) {
             if let Some(app) = dialogs::clone_window_rc::<GuiApp>(GetParent(hwnd)) {
                 let _guard = ListPaintDepthGuard::enter(&app.list_paint_depth);
                 return DefSubclassProc(hwnd, msg, wparam, lparam);
             }
         }
+        if msg == WM_ERASEBKGND {
+            if let Some(app) = dialogs::clone_window_rc::<GuiApp>(GetParent(hwnd)) {
+                if app.suppress_list_client_paint.get() || app.list_paint_depth.get() == 0 {
+                    return 1;
+                }
+            }
+        }
         if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
-            InvalidateRect(hwnd, null(), 0);
+            let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+            invalidate_visible_selected_rows(hwnd);
+            return r;
+        }
+        if msg == WM_MOUSEWHEEL {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16;
+            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            if !ctrl && delta != 0 {
+                if let Some(app) = dialogs::clone_window_rc::<GuiApp>(GetParent(hwnd)) {
+                    if let Ok(mut st) = app.state.try_borrow_mut() {
+                        if trigger_scroll_triggered_refresh(
+                            &mut st,
+                            PendingScrollAfterRefresh::DeltaLines(wheel_delta_to_scroll_lines(delta)),
+                        ) {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+        if msg == WM_VSCROLL {
+            let code = (wparam & 0xFFFF) as i32;
+            let page = SendMessageW(hwnd, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as i32;
+            let intent = match code {
+                SB_LINEUP => Some(PendingScrollAfterRefresh::DeltaLines(-1)),
+                SB_LINEDOWN => Some(PendingScrollAfterRefresh::DeltaLines(1)),
+                SB_PAGEUP => Some(PendingScrollAfterRefresh::DeltaLines(-page)),
+                SB_PAGEDOWN => Some(PendingScrollAfterRefresh::DeltaLines(page)),
+                SB_TOP => Some(PendingScrollAfterRefresh::AbsoluteTop(0)),
+                SB_BOTTOM => Some(PendingScrollAfterRefresh::Bottom),
+                SB_THUMBTRACK | SB_THUMBPOSITION => {
+                    let mut si: SCROLLINFO = std::mem::zeroed();
+                    si.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+                    si.fMask = SIF_TRACKPOS;
+                    if GetScrollInfo(hwnd, SB_VERT, &mut si) != 0 {
+                        Some(PendingScrollAfterRefresh::AbsoluteTop(si.nTrackPos.max(0) as usize))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(intent) = intent {
+                if let Some(app) = dialogs::clone_window_rc::<GuiApp>(GetParent(hwnd)) {
+                    if let Ok(mut st) = app.state.try_borrow_mut() {
+                        if trigger_scroll_triggered_refresh(&mut st, intent) {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+        if msg == WM_KEYDOWN {
+            let vk = wparam as u16;
+            let intent = match vk {
+                VK_HOME => Some(PendingScrollAfterRefresh::AbsoluteTop(0)),
+                VK_END => Some(PendingScrollAfterRefresh::Bottom),
+                VK_PRIOR => {
+                    let page = SendMessageW(hwnd, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as i32;
+                    Some(PendingScrollAfterRefresh::DeltaLines(-page))
+                }
+                VK_NEXT => {
+                    let page = SendMessageW(hwnd, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as i32;
+                    Some(PendingScrollAfterRefresh::DeltaLines(page))
+                }
+                VK_UP => {
+                    let top = SendMessageW(hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+                    let focused = focused_list_row(hwnd);
+                    if top == 0 && focused.is_none_or(|f| f == 0) {
+                        Some(PendingScrollAfterRefresh::DeltaLines(-1))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(intent) = intent {
+                if let Some(app) = dialogs::clone_window_rc::<GuiApp>(GetParent(hwnd)) {
+                    if let Ok(mut st) = app.state.try_borrow_mut() {
+                        if trigger_scroll_triggered_refresh(&mut st, intent) {
+                            return 0;
+                        }
+                    }
+                }
+            }
         }
         if msg == WM_NOTIFY {
             if let Some(app) = dialogs::clone_window_rc::<GuiApp>(GetParent(hwnd)) {
@@ -11205,6 +11836,12 @@ unsafe extern "system" fn thumb_grid_wnd_proc(
                         dpi,
                     );
                     InvalidateRect(hwnd, null(), 0);
+                    if !ctrl && delta != 0 && st.sync_refresh_deferred {
+                        st.sync_refresh_deferred = false;
+                        st.frozen_above_delta = 0;
+                        st.frozen_total_delta = 0;
+                        trigger_live_refresh_forced(&mut st);
+                    }
                     r
                 } else {
                     None
@@ -11227,6 +11864,12 @@ unsafe extern "system" fn thumb_grid_wnd_proc(
                         dpi,
                     );
                     InvalidateRect(hwnd, null(), 0);
+                    if st.sync_refresh_deferred {
+                        st.sync_refresh_deferred = false;
+                        st.frozen_above_delta = 0;
+                        st.frozen_total_delta = 0;
+                        trigger_live_refresh_forced(&mut st);
+                    }
                 }
                 0
             }
@@ -11248,6 +11891,14 @@ unsafe extern "system" fn thumb_grid_wnd_proc(
                         dpi,
                     );
                     InvalidateRect(hwnd, null(), 0);
+                    if matches!(vk, VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN)
+                        && st.sync_refresh_deferred
+                    {
+                        st.sync_refresh_deferred = false;
+                        st.frozen_above_delta = 0;
+                        st.frozen_total_delta = 0;
+                        trigger_live_refresh_forced(&mut st);
+                    }
                     r
                 } else {
                     None
@@ -11947,6 +12598,7 @@ unsafe fn wnd_proc_inner(
         let (hwnd_edit, ime_default_off) = {
             let mut st = app.state.borrow_mut();
             st.hwnd_main = hwnd;
+            ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
 
             let dpi = window_dpi(hwnd);
             st.font = create_ui_font_family_sized(dpi, st.cfg.ui_font_size, &st.cfg.ui_font_family);
@@ -12419,6 +13071,12 @@ unsafe fn wnd_proc_inner(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
 
+    // Defer shell calls until Explorer has finished broadcasting TaskbarCreated.
+    if msg >= 0xC000 && msg == tray::taskbar_created_message() {
+        SetTimer(hwnd, TIMER_TRAY_RESTORE, 500, None);
+        return 0;
+    }
+
     match msg {
         WM_ACTIVATE => {
             let focus_target = if let Ok(mut st) = app.state.try_borrow_mut() {
@@ -12433,6 +13091,8 @@ unsafe fn wnd_proc_inner(
                     let want_focus = if !st.smoke_test
                         && st.cfg.focus_search_on_activate
                         && !st.context_menu_open
+                        && st.pending_open_select_path.is_none()
+                        && !st.pending_open_focus_list
                         && ((wparam >> 16) & 0xFFFF) == 0
                         && !st.hwnd_edit.is_null()
                     {
@@ -12445,10 +13105,7 @@ unsafe fn wnd_proc_inner(
                     {
                         schedule_preview_debounce(&st, true);
                     }
-                    if st.sync_refresh_deferred {
-                        st.sync_refresh_deferred = false;
-                        trigger_live_refresh(&mut st);
-                    }
+                    flush_deferred_sync_if_live(&mut st, true);
                     if !st.smoke_test
                         && should_catchup_update_check(
                             st.cfg.auto_check_updates,
@@ -12661,6 +13318,8 @@ unsafe fn wnd_proc_inner(
                 st.manual_selection = false;
                 st.debounce_pending = true;
                 st.pending_select_on_done = false;
+                st.pending_open_select_path = None;
+                st.pending_open_focus_list = false;
                 let q_len = GetWindowTextLengthW(st.hwnd_edit);
                 if q_len > 0 && st.cfg.enable_search_history {
                     SetTimer(hwnd, TIMER_HIST_COMMIT, 2500, None);
@@ -12702,6 +13361,20 @@ unsafe fn wnd_proc_inner(
             0
         }
         WM_TIMER => {
+            if wparam == TIMER_TRAY_RESTORE {
+                // A nested message loop may still hold the state. Retry on the next tick.
+                if let Ok(mut st) = app.state.try_borrow_mut() {
+                    KillTimer(hwnd, TIMER_TRAY_RESTORE);
+                    if st.cfg.show_tray_icon {
+                        let st = &mut *st;
+                        if let Some(t) = st.tray.as_mut() {
+                            let tag = st.available_update.as_ref().map(|u| u.tag_name.as_str());
+                            t.restore_icon(&st.cfg.global_hotkey, tag);
+                        }
+                    }
+                }
+                return 0;
+            }
             if !app.in_deferred_repaint.get() {
                 app.paint_retry_count.set(0);
             }
@@ -12775,7 +13448,13 @@ unsafe fn wnd_proc_inner(
                 spawn_shell_warmup(AppConfig::ini_path());
             } else if wparam == TIMER_SYNC_REFRESH {
                 KillTimer(hwnd, TIMER_SYNC_REFRESH);
-                if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || st.context_menu_open {
+                if should_defer_auto_live_refresh(
+                    IsWindowVisible(hwnd) != 0,
+                    IsIconic(hwnd) != 0,
+                    st.context_menu_open,
+                    has_active_selection(&st),
+                    is_viewport_scrolled_from_top(&st),
+                ) {
                     st.sync_refresh_timer_armed = false;
                     st.sync_refresh_deferred = true;
                 } else if GetKeyState(VK_LBUTTON as i32) < 0
@@ -12866,8 +13545,29 @@ unsafe fn wnd_proc_inner(
                 }
                 return 0;
             }
-            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || st.context_menu_open {
+            let visible = IsWindowVisible(hwnd) != 0;
+            let minimized = IsIconic(hwnd) != 0;
+            let has_sel = has_active_selection(&st);
+            let scrolled_away = is_viewport_scrolled_from_top(&st);
+            if should_defer_auto_live_refresh(
+                visible,
+                minimized,
+                st.context_menu_open,
+                has_sel,
+                scrolled_away,
+            ) {
                 st.sync_refresh_deferred = true;
+                if visible && !minimized && !st.context_menu_open && (has_sel || scrolled_away) {
+                    let (added_or_mod, removed) =
+                        count_matching_live_changes(&st, &changes, overflow);
+                    let net = added_or_mod - removed;
+                    st.frozen_total_delta = st.frozen_total_delta.saturating_add(net);
+                    if st.sort == SortKey::Modified && !st.ascending {
+                        st.frozen_above_delta = st.frozen_above_delta.saturating_add(added_or_mod);
+                    }
+                    update_frozen_scrollbar_only(&st);
+                    update_status_bar(&mut st);
+                }
                 return 0;
             }
             if !st.sync_refresh_timer_armed {
@@ -12917,7 +13617,7 @@ unsafe fn wnd_proc_inner(
                     trim_process_memory(true);
                     request_bg_heap_reclaim(&st, true);
                 } else {
-                    trigger_live_refresh(&mut st);
+                    trigger_live_refresh_forced(&mut st);
                     update_status_bar(&mut st);
                 }
                 if !st.smoke_test && !outcome.silent {
@@ -12954,7 +13654,7 @@ unsafe fn wnd_proc_inner(
         }
         dialogs::WM_RUN_HISTORY_CHANGED => {
             let mut st = app.state.borrow_mut();
-            trigger_live_refresh(&mut st);
+            trigger_live_refresh_forced(&mut st);
             0
         }
         options_dlg::WM_OPTIONS_APPLIED => {
@@ -13001,6 +13701,22 @@ unsafe fn wnd_proc_inner(
                                 config::set_folder_context_menu(res.folder_context_menu, is_zh)
                             {
                                 gen_errs.push(format!("Folder context menu error {err_ctx}"));
+                            }
+                        }
+                        if res.file_assoc_changed {
+                            let is_zh = st.i18n.lang_code().starts_with("zh");
+                            if let Err(err_fa) =
+                                file_assoc::set_file_assoc_registered(res.file_assoc_registered, is_zh)
+                            {
+                                gen_errs.push(format!("File association error {err_fa}"));
+                            }
+                        }
+                        if res.media_ctx_changed {
+                            let is_zh = st.i18n.lang_code().starts_with("zh");
+                            if let Err(err_mc) =
+                                file_assoc::set_media_context_menu(res.media_context_menu, is_zh)
+                            {
+                                gen_errs.push(format!("Media context menu error {err_mc}"));
                             }
                         }
                         if res.start_menu_changed {
@@ -13363,6 +14079,10 @@ unsafe fn wnd_proc_inner(
                 options_dlg::OPT_ACT_OPEN_INI => handle_command(&app, CMD_TOOLS_EDIT_CONFIG),
                 options_dlg::OPT_ACT_OPEN_APP_ALIASES => handle_command(&app, CMD_TOOLS_EDIT_APP_ALIASES),
                 options_dlg::OPT_ACT_CHECK_UPDATE => handle_command(&app, CMD_HELP_CHECK_UPDATE),
+                options_dlg::OPT_ACT_OPEN_DEFAULT_APPS => {
+                    let hwnd_main = app.state.borrow().hwnd_main;
+                    file_assoc::open_windows_default_apps_settings(hwnd_main);
+                }
                 options_dlg::OPT_ACT_RESCAN_FOLDERS => {
                     let st = app.state.borrow_mut();
                     spawn_rescan_all_custom_folders(&st, true);
@@ -13742,7 +14462,7 @@ unsafe fn wnd_proc_inner(
                     }
                     st.snap.clear_cache();
                     st.preserved_sel_paths = vec![new_path];
-                    trigger_live_refresh(&mut st);
+                    trigger_live_refresh_forced(&mut st);
                     update_status_bar(&mut st);
                 } else if let Some(err) = outcome.error {
                     let msg = st.i18n.tf("dlg.rename.fail_msg", &[("err", &err)]);
@@ -13785,7 +14505,7 @@ unsafe fn wnd_proc_inner(
                     st.snap.overlay_snap = new_overlay;
                     let _ = st.snap.prune_deleted_rows();
                     st.snap.clear_cache();
-                    trigger_live_refresh(&mut st);
+                    trigger_live_refresh_forced(&mut st);
                     update_status_bar(&mut st);
                 }
                 if !done.failed.is_empty() {
@@ -13830,7 +14550,7 @@ unsafe fn wnd_proc_inner(
                     st.snap.overlay_snap = outcome.new_overlay;
                     let _ = st.snap.prune_deleted_rows();
                     st.snap.clear_cache();
-                    trigger_live_refresh(&mut st);
+                    trigger_live_refresh_forced(&mut st);
                     update_status_bar(&mut st);
                 }
                 if let Some(err) = outcome.error {
@@ -13872,7 +14592,17 @@ unsafe fn wnd_proc_inner(
             match wparam {
                 thumb_grid::THUMB_ACT_SEL_CHANGED => {
                     let mut st = app.state.borrow_mut();
-                    st.manual_selection = true;
+                    let has_sel = has_active_selection(&st);
+                    st.manual_selection = has_sel;
+                    if has_sel {
+                        if st.sync_refresh_timer_armed {
+                            let _ = KillTimer(hwnd, TIMER_SYNC_REFRESH);
+                            st.sync_refresh_timer_armed = false;
+                            st.sync_refresh_deferred = true;
+                        }
+                    } else {
+                        flush_deferred_sync_if_live(&mut st, false);
+                    }
                     update_status_bar(&mut st);
                     schedule_preview_debounce(&st, false);
                 }
@@ -13898,11 +14628,7 @@ unsafe fn wnd_proc_inner(
                     {
                         let mut st = app.state.borrow_mut();
                         st.context_menu_open = false;
-                        if st.sync_refresh_deferred {
-                            st.sync_refresh_deferred = false;
-                            st.sync_refresh_timer_armed = true;
-                            SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
-                        }
+                        flush_deferred_sync_if_live(&mut st, false);
                     }
                 }
                 thumb_grid::THUMB_ACT_ZOOM_CHANGED => {
@@ -13933,10 +14659,8 @@ unsafe fn wnd_proc_inner(
                             st.pending_shell_reconcile_paths = cands.clone();
                             spawn_reconcile_paths(&st, cands);
                             SetTimer(hwnd, TIMER_SHELL_RECONCILE, 250, None);
-                        } else if st.sync_refresh_deferred {
-                            st.sync_refresh_deferred = false;
-                            st.sync_refresh_timer_armed = true;
-                            SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
+                        } else {
+                            flush_deferred_sync_if_live(&mut st, false);
                         }
                     }
                 }
@@ -14130,7 +14854,11 @@ unsafe fn wnd_proc_inner(
                         }
                         st.snap.overlay_snap = st.overlay.snapshot();
                         st.snap.clear_cache();
-                        trigger_live_refresh(&mut st);
+                        if outcome.show_notice {
+                            trigger_live_refresh_forced(&mut st);
+                        } else {
+                            trigger_live_refresh(&mut st);
+                        }
                         update_status_bar(&mut st);
                         if outcome.show_notice {
                             let msg = st.i18n.tf(
@@ -14172,7 +14900,7 @@ unsafe fn wnd_proc_inner(
                 st.loaded_efu_paths = paths;
                 st.snap.overlay_snap = st.overlay.snapshot();
                 st.snap.clear_cache();
-                trigger_live_refresh(&mut st);
+                trigger_live_refresh_forced(&mut st);
                 update_status_bar(&mut st);
             }
             0
@@ -14415,6 +15143,30 @@ unsafe fn wnd_proc_inner(
             let _ = DestroyWindow(hwnd);
             0
         }
+        WM_COPYDATA => {
+            if lparam == 0 {
+                return 0;
+            }
+            let cds = &*(lparam as *const COPYDATASTRUCT);
+            if cds.dwData == COPYDATA_ACTIVATE {
+                activate_window(hwnd);
+                BringWindowToTop(hwnd);
+                1
+            } else if cds.dwData == COPYDATA_OPEN_FILE
+                && cds.cbData > 0
+                && cds.cbData <= 65_536
+                && !cds.lpData.is_null()
+            {
+                let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                let path_str = String::from_utf8_lossy(bytes).into_owned();
+                if !path_str.trim().is_empty() {
+                    open_external_file_in_lighthing(&app, Path::new(path_str.trim()));
+                }
+                1
+            } else {
+                0
+            }
+        }
         WM_HOTKEY => {
             match wparam as i32 {
                 HOTKEY_TOGGLE_ID => {
@@ -14424,11 +15176,10 @@ unsafe fn wnd_proc_inner(
                         let mut st = app.state.borrow_mut();
                         let switched_from_app = exit_app_filter_for_file_hotkey(&mut st);
                         focus_search_select_all(&st);
-                        if st.sync_refresh_deferred {
+                        if switched_from_app {
                             st.sync_refresh_deferred = false;
-                            if !switched_from_app {
-                                trigger_live_refresh(&mut st);
-                            }
+                        } else {
+                            flush_deferred_sync_if_live(&mut st, true);
                         }
                         schedule_preview_debounce(&st, true);
                     }
@@ -14439,11 +15190,10 @@ unsafe fn wnd_proc_inner(
                     let mut st = app.state.borrow_mut();
                     let switched_from_app = exit_app_filter_for_file_hotkey(&mut st);
                     focus_search_select_all(&st);
-                    if st.sync_refresh_deferred {
+                    if switched_from_app {
                         st.sync_refresh_deferred = false;
-                        if !switched_from_app {
-                            trigger_live_refresh(&mut st);
-                        }
+                    } else {
+                        flush_deferred_sync_if_live(&mut st, true);
                     }
                     schedule_preview_debounce(&st, true);
                 }
@@ -14498,10 +15248,7 @@ unsafe fn wnd_proc_inner(
                     activate_window(hwnd);
                     let mut st = app.state.borrow_mut();
                     focus_search_select_all(&st);
-                    if st.sync_refresh_deferred {
-                        st.sync_refresh_deferred = false;
-                        trigger_live_refresh(&mut st);
-                    }
+                    flush_deferred_sync_if_live(&mut st, true);
                     schedule_preview_debounce(&st, true);
                 }
             } else if ev == 0x0205 /* WM_RBUTTONUP */ {
@@ -14894,22 +15641,42 @@ unsafe fn wnd_proc_inner(
                         let can_write_text = (di.item.mask & LVIF_TEXT) != 0
                             && !di.item.pszText.is_null()
                             && di.item.cchTextMax > 0;
-                        let top = if col == 1 && can_write_text {
-                            let hwnd_list = app.chrome.get().hwnd_list;
-                            if hwnd_list.is_null() {
-                                0
-                            } else {
-                                SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize
-                            }
+                        let painting = app.list_paint_depth.get() > 0;
+                        let hwnd_list = app.chrome.get().hwnd_list;
+                        let top = if !hwnd_list.is_null() && (!painting || (col == 1 && can_write_text)) {
+                            SendMessageW(hwnd_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize
                         } else {
                             0
                         };
+                        if !painting && !hwnd_list.is_null() {
+                            let page = SendMessageW(hwnd_list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+                            if !is_row_near_viewport(row, top, page) {
+                                let sel_or_focus = SendMessageW(
+                                    hwnd_list,
+                                    LVM_GETITEMSTATE,
+                                    row,
+                                    (LVIS_SELECTED | LVIS_FOCUSED) as LPARAM,
+                                ) != 0;
+                                if !sel_or_focus {
+                                    if can_write_text {
+                                        *di.item.pszText = 0;
+                                    }
+                                    return 0;
+                                }
+                            }
+                        }
                         let Ok(mut st) = app.state.try_borrow_mut() else {
-                            if app.list_paint_depth.get() > 0 {
+                            if painting {
                                 schedule_paint_retry(hwnd, &app, DEFER_INVALIDATE_LIST);
                             }
                             return 0;
                         };
+                        if is_hidden_dispinfo_col(col, &st.cfg.col_visible) {
+                            if can_write_text {
+                                *di.item.pszText = 0;
+                            }
+                            return 0;
+                        }
                         if !app.in_deferred_repaint.get() {
                             app.paint_retry_count.set(0);
                         }
@@ -15132,10 +15899,11 @@ unsafe fn wnd_proc_inner(
                         if app.suppress_list_sync_notify.get() {
                             return 0;
                         }
-                        if let Ok(st) = app.state.try_borrow() {
+                        if let Ok(mut st) = app.state.try_borrow_mut() {
                             if st.cfg.show_quick_select_col {
                                 InvalidateRect(st.hwnd_list, null(), 0);
                             }
+                            flush_deferred_sync_if_live(&mut st, false);
                         } else {
                             schedule_paint_retry(hwnd, &app, DEFER_INVALIDATE_LIST);
                         }
@@ -15223,11 +15991,7 @@ unsafe fn wnd_proc_inner(
                             {
                                 let mut st = app.state.borrow_mut();
                                 st.context_menu_open = false;
-                                if st.sync_refresh_deferred {
-                                    st.sync_refresh_deferred = false;
-                                    st.sync_refresh_timer_armed = true;
-                                    SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
-                                }
+                                flush_deferred_sync_if_live(&mut st, false);
                             }
                         }
                     }
@@ -15236,7 +16000,17 @@ unsafe fn wnd_proc_inner(
                             return 0;
                         }
                         if let Ok(mut st) = app.state.try_borrow_mut() {
-                            st.manual_selection = true;
+                            let has_sel = has_active_selection(&st);
+                            st.manual_selection = has_sel;
+                            if has_sel {
+                                if st.sync_refresh_timer_armed {
+                                    let _ = KillTimer(hwnd, TIMER_SYNC_REFRESH);
+                                    st.sync_refresh_timer_armed = false;
+                                    st.sync_refresh_deferred = true;
+                                }
+                            } else {
+                                flush_deferred_sync_if_live(&mut st, false);
+                            }
                             update_status_bar(&mut st);
                             schedule_preview_debounce(&st, false);
                         }
@@ -15271,10 +16045,8 @@ unsafe fn wnd_proc_inner(
                                 st.pending_shell_reconcile_paths = cands.clone();
                                 spawn_reconcile_paths(&st, cands);
                                 SetTimer(hwnd, TIMER_SHELL_RECONCILE, 250, None);
-                            } else if st.sync_refresh_deferred {
-                                st.sync_refresh_deferred = false;
-                                st.sync_refresh_timer_armed = true;
-                                SetTimer(hwnd, TIMER_SYNC_REFRESH, 150, None);
+                            } else {
+                                flush_deferred_sync_if_live(&mut st, false);
                             }
                         }
                     }
@@ -15331,11 +16103,12 @@ unsafe fn wnd_proc_inner(
                     Ignore,
                     Handled,
                     Apply {
-                        plan: ListSyncPlan,
+                        plan: Box<ListSyncPlan>,
                         stage: LPARAM,
                         is_refining: bool,
                         show_n: usize,
                         want_preview: bool,
+                        immediate_preview: bool,
                     },
                 }
 
@@ -15360,7 +16133,28 @@ unsafe fn wnd_proc_inner(
                         QueryDoneOutcome::Handled
                     } else {
                         let metrics = metrics.unwrap();
-                        let stage = p.stage;
+                        let is_thumb_cur =
+                            st.cfg.view_mode == ViewMode::Thumbnails && !st.hwnd_thumb.is_null();
+                        let has_sel_now = if is_thumb_cur {
+                            !st.thumb_grid.selected_rows().is_empty()
+                        } else {
+                            !metrics.old_sel_rows.is_empty()
+                        };
+                        let scrolled_away_now = if is_thumb_cur {
+                            st.thumb_grid.scroll_y() > 0
+                        } else {
+                            metrics.old_top > 0
+                        };
+                        if should_drop_inflight_live_update(
+                            p.stage,
+                            p.force_live_update,
+                            has_sel_now,
+                            scrolled_away_now,
+                        ) {
+                            st.sync_refresh_deferred = true;
+                            QueryDoneOutcome::Ignore
+                        } else {
+                            let stage = p.stage;
                         let cap = if stage == STAGE_RESET && p.is_refining {
                             FAST_PREVIEW_CAP
                         } else {
@@ -15383,6 +16177,13 @@ unsafe fn wnd_proc_inner(
                         let old_zebra_xor = st.zebra_parity_xor;
                         if stage == STAGE_RESET {
                             st.zebra_parity_xor = 0;
+                            st.pending_scroll_after_refresh = None;
+                            st.frozen_viewport_anchor = None;
+                            st.frozen_above_delta = 0;
+                            st.frozen_total_delta = 0;
+                        } else if stage == STAGE_LIVE_UPDATE {
+                            st.frozen_above_delta = 0;
+                            st.frozen_total_delta = 0;
                         }
 
                         st.snap.overlay_snap = p.overlay_snap;
@@ -15417,11 +16218,12 @@ unsafe fn wnd_proc_inner(
                                 old_zebra_xor,
                             );
                             QueryDoneOutcome::Apply {
-                                plan,
+                                plan: Box::new(plan),
                                 stage,
                                 is_refining,
                                 show_n,
                                 want_preview: false,
+                                immediate_preview: false,
                             }
                         } else {
                             let is_thumb =
@@ -15465,12 +16267,14 @@ unsafe fn wnd_proc_inner(
                                             page_rows: metrics.page_rows,
                                             row_h: metrics.row_h,
                                             set_count_flags: Some(flags),
+                                            old_sel_rows: metrics.old_sel_rows.clone(),
+                                            old_focused: metrics.old_focused,
                                             clear_selection,
                                             new_selection: None,
                                             scroll_target_top: None,
                                             must_visible_row: None,
                                             select_aligned: None,
-                                            client_pixels_identical: false,
+                                            client_repaint: LiveClientRepaint::Full,
                                             invalidate_thumb: is_thumb,
                                         }
                                     }
@@ -15485,12 +16289,14 @@ unsafe fn wnd_proc_inner(
                                         page_rows: metrics.page_rows,
                                         row_h: metrics.row_h,
                                         set_count_flags: Some(flags),
+                                        old_sel_rows: metrics.old_sel_rows.clone(),
+                                        old_focused: metrics.old_focused,
                                         clear_selection,
                                         new_selection: None,
                                         scroll_target_top: None,
                                         must_visible_row: None,
                                         select_aligned: None,
-                                        client_pixels_identical: false,
+                                        client_repaint: LiveClientRepaint::Full,
                                         invalidate_thumb: is_thumb,
                                     }
                                 }
@@ -15505,18 +16311,103 @@ unsafe fn wnd_proc_inner(
                                     page_rows: metrics.page_rows,
                                     row_h: metrics.row_h,
                                     set_count_flags: Some(flags),
+                                    old_sel_rows: metrics.old_sel_rows.clone(),
+                                    old_focused: metrics.old_focused,
                                     clear_selection,
                                     new_selection: None,
                                     scroll_target_top: None,
                                     must_visible_row: None,
                                     select_aligned: None,
-                                    client_pixels_identical: false,
+                                    client_repaint: LiveClientRepaint::Full,
                                     invalidate_thumb: is_thumb,
                                 }
                             };
 
                             let mut want_preview = stage == STAGE_RESET && st.cfg.show_preview_panel;
-                            if st.pending_select_on_done
+                            let mut immediate_preview = false;
+                            if (st.pending_open_select_path.is_some() || st.pending_open_focus_list)
+                                && (stage == STAGE_RESET || stage == STAGE_EXPAND)
+                            {
+                                let target_opt = st.pending_open_select_path.clone();
+                                if let Some(ref target_path) = target_opt {
+                                    if let Some(r) = resolve_path_row_fast(&st.snap, target_path, show_n) {
+                                        st.pending_open_select_path = None;
+                                        st.pending_open_focus_list = false;
+                                        st.manual_selection = true;
+                                        immediate_preview = st.cfg.show_preview_panel;
+                                        want_preview = false;
+                                        if is_thumb && !st.hwnd_thumb.is_null() {
+                                            let hwnd_thumb = st.hwnd_thumb;
+                                            let mut rc: RECT = std::mem::zeroed();
+                                            GetClientRect(hwnd_thumb, &mut rc);
+                                            let dpi = window_dpi(st.hwnd_main);
+                                            st.thumb_grid.select_row_aligned(
+                                                hwnd_thumb,
+                                                r,
+                                                rc.right - rc.left,
+                                                rc.bottom - rc.top,
+                                                dpi,
+                                            );
+                                            plan.select_aligned = Some((r, EnterScrollAlign::Center));
+                                        } else {
+                                            plan.clear_selection = true;
+                                            plan.new_selection = None;
+                                            plan.select_aligned = Some((r, EnterScrollAlign::Center));
+                                        }
+                                    } else if !(stage == STAGE_RESET && is_refining) {
+                                        st.pending_open_select_path = None;
+                                        st.pending_open_focus_list = false;
+                                        if show_n > 0 {
+                                            st.manual_selection = true;
+                                            immediate_preview = st.cfg.show_preview_panel;
+                                            want_preview = false;
+                                            if is_thumb && !st.hwnd_thumb.is_null() {
+                                                let hwnd_thumb = st.hwnd_thumb;
+                                                let mut rc: RECT = std::mem::zeroed();
+                                                GetClientRect(hwnd_thumb, &mut rc);
+                                                let dpi = window_dpi(st.hwnd_main);
+                                                st.thumb_grid.select_row_aligned(
+                                                    hwnd_thumb,
+                                                    0,
+                                                    rc.right - rc.left,
+                                                    rc.bottom - rc.top,
+                                                    dpi,
+                                                );
+                                                plan.select_aligned = Some((0, EnterScrollAlign::Top));
+                                            } else {
+                                                plan.clear_selection = true;
+                                                plan.new_selection = None;
+                                                plan.select_aligned = Some((0, EnterScrollAlign::Top));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    st.pending_open_focus_list = false;
+                                    if show_n > 0 {
+                                        st.manual_selection = true;
+                                        immediate_preview = st.cfg.show_preview_panel;
+                                        want_preview = false;
+                                        if is_thumb && !st.hwnd_thumb.is_null() {
+                                            let hwnd_thumb = st.hwnd_thumb;
+                                            let mut rc: RECT = std::mem::zeroed();
+                                            GetClientRect(hwnd_thumb, &mut rc);
+                                            let dpi = window_dpi(st.hwnd_main);
+                                            st.thumb_grid.select_row_aligned(
+                                                hwnd_thumb,
+                                                0,
+                                                rc.right - rc.left,
+                                                rc.bottom - rc.top,
+                                                dpi,
+                                            );
+                                            plan.select_aligned = Some((0, EnterScrollAlign::Top));
+                                        } else {
+                                            plan.clear_selection = true;
+                                            plan.new_selection = None;
+                                            plan.select_aligned = Some((0, EnterScrollAlign::Top));
+                                        }
+                                    }
+                                }
+                            } else if st.pending_select_on_done
                                 && (stage == STAGE_RESET || stage == STAGE_EXPAND)
                             {
                                 let wait_expand = stage == STAGE_RESET
@@ -15553,12 +16444,14 @@ unsafe fn wnd_proc_inner(
                             }
 
                             QueryDoneOutcome::Apply {
-                                plan,
+                                plan: Box::new(plan),
                                 stage,
                                 is_refining,
                                 show_n,
                                 want_preview,
+                                immediate_preview,
                             }
+                        }
                         }
                     }
                 };
@@ -15571,12 +16464,15 @@ unsafe fn wnd_proc_inner(
                         is_refining,
                         show_n,
                         want_preview,
+                        immediate_preview,
                     } => {
                         apply_list_sync_plan(&app, &plan);
                         let smoke_destroy = {
                             let mut st = app.state.borrow_mut();
                             update_status_bar(&mut st);
-                            if want_preview {
+                            if immediate_preview {
+                                refresh_preview_now(&mut st, true);
+                            } else if want_preview {
                                 schedule_preview_debounce(&st, false);
                             }
                             let ui_ms = t_qd.elapsed().as_secs_f64() * 1000.0;
@@ -15739,6 +16635,7 @@ unsafe fn wnd_proc_inner(
                 let _ = KillTimer(hwnd, TIMER_FOLDER_RESCAN);
                 let _ = KillTimer(hwnd, TIMER_UPDATE_CHECK);
                 let _ = KillTimer(hwnd, TIMER_IDLE_RECLAIM);
+                let _ = KillTimer(hwnd, TIMER_TRAY_RESTORE);
                 if !st.smoke_test && st.cfg.enable_search_history {
                     commit_current_query_to_history(&mut st);
                     save_search_history(&st.search_history);
@@ -15864,6 +16761,217 @@ unsafe fn activate_window(hwnd: HWND) {
     SetForegroundWindow(hwnd);
 }
 
+unsafe fn send_copydata_to_existing(existing: HWND, kind: usize, payload: &[u8]) -> bool {
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(existing, &mut pid);
+    if pid != 0 {
+        let _ = AllowSetForegroundWindow(pid);
+    }
+    let cds = COPYDATASTRUCT {
+        dwData: kind,
+        cbData: payload.len() as u32,
+        lpData: if payload.is_empty() {
+            null_mut()
+        } else {
+            payload.as_ptr() as *mut std::ffi::c_void
+        },
+    };
+    let mut res: usize = 0;
+    let ok = SendMessageTimeoutW(
+        existing,
+        WM_COPYDATA,
+        0,
+        &cds as *const _ as LPARAM,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        3000,
+        &mut res,
+    );
+    ok != 0 && res == 1
+}
+
+fn ensure_external_dir_in_overlay(
+    parent_dir: &Path,
+    target_file: Option<&Path>,
+    engine: &Arc<RwLock<HybridEngine>>,
+    overlay: &Arc<SharedOverlay>,
+) {
+    let parent_str = parent_dir.to_string_lossy();
+    let dir_in_base = {
+        let eng = engine.read().unwrap();
+        eng.find_dir_id_by_path(&parent_str).is_some()
+    };
+    let ov_snap = overlay.snapshot();
+    let path_is_present = |p_str: &str| -> bool {
+        let norm = lighthing_core::overlay::normalize_win_path(p_str);
+        if norm.is_empty() {
+            return false;
+        }
+        if ov_snap.has_live_added() {
+            for idx in (0..ov_snap.added_len()).rev() {
+                if let Some(de) = ov_snap.added_get(idx) {
+                    if !de.deleted && de.full_path().eq_ignore_ascii_case(&norm) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let base_ids = {
+            let eng = engine.read().unwrap();
+            eng.find_all_entry_ids_by_path(&norm)
+        };
+        base_ids.into_iter().any(|gid| !ov_snap.is_deleted(gid as usize))
+    };
+
+    struct PendingOverlayUpsert {
+        path: String,
+        is_dir: bool,
+        size: Option<u64>,
+        mtime_sec: u32,
+        ext_id: u16,
+        base_ids: Vec<u32>,
+    }
+    let mut to_upsert: Vec<PendingOverlayUpsert> = Vec::new();
+    let collect_item = |p: &Path, out: &mut Vec<PendingOverlayUpsert>| {
+        let s = p.to_string_lossy().into_owned();
+        if path_is_present(&s) {
+            return;
+        }
+        let ext_p = shell::extended_win_path(&s);
+        let Ok(meta) = std::fs::symlink_metadata(&ext_p) else {
+            return;
+        };
+        let is_dir = meta.is_dir();
+        let size = (!is_dir).then_some(meta.len());
+        let mtime_sec = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+        let leaf = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (ext_id, base_ids) = {
+            let eng = engine.read().unwrap();
+            let eid = if is_dir { 0 } else { eng.find_ext_id(&leaf) };
+            let ids = eng.find_all_entry_ids_by_path(&s);
+            (eid, ids)
+        };
+        out.push(PendingOverlayUpsert {
+            path: s,
+            is_dir,
+            size,
+            mtime_sec,
+            ext_id,
+            base_ids,
+        });
+    };
+
+    if dir_in_base {
+        if let Some(tf) = target_file {
+            collect_item(tf, &mut to_upsert);
+        }
+    } else {
+        const MAX_DIR_INJECT: usize = 5_000;
+        let mut injected_target = false;
+        let target_norm = target_file
+            .map(|p| lighthing_core::overlay::normalize_win_path(&p.to_string_lossy()));
+        if let Ok(rd) = std::fs::read_dir(shell::extended_win_path(&parent_str)) {
+            for entry in rd.flatten().take(MAX_DIR_INJECT) {
+                let p = entry.path();
+                if let Some(ref tn) = target_norm {
+                    let pn = lighthing_core::overlay::normalize_win_path(&p.to_string_lossy());
+                    if pn.eq_ignore_ascii_case(tn) {
+                        injected_target = true;
+                    }
+                }
+                collect_item(&p, &mut to_upsert);
+            }
+        }
+        if !injected_target {
+            if let Some(tf) = target_file {
+                collect_item(tf, &mut to_upsert);
+            }
+        }
+    }
+
+    if !to_upsert.is_empty() {
+        overlay.mutate(|ov| {
+            for item in &to_upsert {
+                let _ = ov.apply_upsert_prepared(
+                    &item.path,
+                    item.is_dir,
+                    item.size,
+                    item.mtime_sec,
+                    item.ext_id,
+                    &item.base_ids,
+                );
+            }
+        });
+    }
+}
+
+fn open_external_file_in_lighthing(app: &Rc<GuiApp>, raw_path: &Path) {
+    let norm = file_assoc::normalize_external_path(raw_path);
+    if norm.as_os_str().is_empty() {
+        return;
+    }
+    let (parent_dir, target_file_opt, target_path_buf) = if norm.is_dir() {
+        (norm.clone(), None, None)
+    } else {
+        let Some(parent) = norm.parent() else {
+            return;
+        };
+        let fp = norm.to_string_lossy().into_owned();
+        (parent.to_path_buf(), Some(fp), Some(norm.clone()))
+    };
+    let query = file_assoc::build_parent_dir_query(&parent_dir);
+    let (engine, overlay, hwnd_main) = {
+        let st = app.state.borrow();
+        (Arc::clone(&st.engine), Arc::clone(&st.overlay), st.hwnd_main)
+    };
+    ensure_external_dir_in_overlay(&parent_dir, target_path_buf.as_deref(), &engine, &overlay);
+
+    {
+        let mut st = app.state.borrow_mut();
+        unsafe {
+            KillTimer(st.hwnd_main, TIMER_DEBOUNCE);
+        }
+        st.debounce_pending = false;
+        st.regex = false;
+        st.launched_from_app_hotkey = false;
+        st.app_hotkey_prev_filter = None;
+        st.filter_idx = 0;
+        st.cfg.filter_index = 0;
+        unsafe {
+            SendMessageW(st.hwnd_filter, CB_SETCURSEL, 0, 0);
+            if !st.hwnd_filter.is_null() {
+                InvalidateRect(st.hwnd_filter, null(), 1);
+            }
+            if !st.hwnd_chip.is_null() {
+                InvalidateRect(st.hwnd_chip, null(), 1);
+            }
+            let _guard = SuppressEnChangeGuard::enter(&st.suppress_en_change);
+            SetWindowTextW(st.hwnd_edit, wide(&query).as_ptr());
+        }
+        st.pending_open_select_path = target_file_opt;
+        st.pending_open_focus_list = true;
+        st.pending_select_on_done = false;
+        st.manual_selection = false;
+        st.sync_refresh_deferred = false;
+        update_window_title(&st);
+        sync_menu_checks(&st);
+        layout_children(&mut st);
+        trigger_query(&mut st);
+    }
+
+    set_preview_panel_visible(app, true);
+    unsafe {
+        activate_window(hwnd_main);
+        BringWindowToTop(hwnd_main);
+    }
+}
+
 fn main() {
     configure_mimalloc_for_desktop();
     register_heap_trim_hook(collect_mimalloc_heap);
@@ -15945,10 +17053,26 @@ fn main() {
     let mut elevated_attempt = false;
     let mut pinyin = cfg.pinyin_search;
     let mut import_history: Option<Option<PathBuf>> = None;
+    let mut open_file_target: Option<PathBuf> = None;
+    let mut reg_file_assoc: Option<bool> = None;
+    let mut reg_media_ctx: Option<bool> = None;
 
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--register-file-assoc" => reg_file_assoc = Some(true),
+            "--unregister-file-assoc" => reg_file_assoc = Some(false),
+            "--register-media-ctx" => reg_media_ctx = Some(true),
+            "--unregister-media-ctx" => reg_media_ctx = Some(false),
+            "--open-file" => {
+                i += 1;
+                if i < args.len() {
+                    open_file_target = Some(PathBuf::from(args[i].trim().trim_matches('"')));
+                }
+            }
+            arg if arg.starts_with("--open-file=") => {
+                open_file_target = Some(PathBuf::from(arg[12..].trim().trim_matches('"')));
+            }
             "--import-everything-history" => {
                 let next_p = if i + 1 < args.len() && !args[i + 1].starts_with("--") {
                     i += 1;
@@ -16018,9 +17142,19 @@ fn main() {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if open_file_target.is_none()
+                    && initial_query.is_empty()
+                    && file_assoc::looks_like_external_path_arg(&args[i])
+                {
+                    open_file_target = Some(PathBuf::from(args[i].trim().trim_matches('"')));
+                }
+            }
         }
         i += 1;
+    }
+    if open_file_target.is_some() {
+        start_hidden = false;
     }
     if cli_desc_set {
         ascending = false;
@@ -16028,6 +17162,34 @@ fn main() {
     if smoke_test && !cli_sort_set {
         sort = SortKey::Name;
         ascending = !cli_desc_set;
+    }
+
+    if reg_file_assoc.is_some() || reg_media_ctx.is_some() {
+        let is_zh = i18n.lang_code().starts_with("zh");
+        let mut reg_err: Option<String> = None;
+        if let Some(en) = reg_file_assoc {
+            if let Err(code) = file_assoc::set_file_assoc_registered(en, is_zh) {
+                reg_err = Some(format!("set_file_assoc_registered({en}) failed: error {code}"));
+            }
+        }
+        if reg_err.is_none() {
+            if let Some(en) = reg_media_ctx {
+                if let Err(code) = file_assoc::set_media_context_menu(en, is_zh) {
+                    reg_err = Some(format!("set_media_context_menu({en}) failed: error {code}"));
+                }
+            }
+        }
+        if ole_ok {
+            unsafe {
+                OleUninitialize();
+            }
+        }
+        if let Some(e) = reg_err {
+            attach_parent_console_if_needed();
+            eprintln!("{e}");
+            process::exit(1);
+        }
+        return;
     }
 
     if let Some(opt_csv) = import_history {
@@ -16058,6 +17220,30 @@ fn main() {
         attach_parent_console_if_needed();
     }
 
+    let cls_name = wide("LighthingWnd");
+    if !smoke_test && !new_window && !updated_relaunch && import_history.is_none() {
+        let existing = unsafe { FindWindowW(cls_name.as_ptr(), null()) };
+        if !existing.is_null() {
+            let handed_off = if let Some(ref target) = open_file_target {
+                let norm = file_assoc::normalize_external_path(target);
+                let s = norm.to_string_lossy();
+                unsafe { send_copydata_to_existing(existing, COPYDATA_OPEN_FILE, s.as_bytes()) }
+            } else if initial_query.is_empty() {
+                unsafe { send_copydata_to_existing(existing, COPYDATA_ACTIVATE, &[]) }
+            } else {
+                false
+            };
+            if handed_off {
+                if ole_ok {
+                    unsafe {
+                        OleUninitialize();
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     if !smoke_test
         && import_history.is_none()
         && cfg.run_as_administrator
@@ -16076,7 +17262,6 @@ fn main() {
         }
     }
 
-    let cls_name = wide("LighthingWnd");
     let mutex_handle = if !smoke_test && !new_window {
         unsafe {
             let max_tries = if updated_relaunch { 25 } else { 1 };
@@ -16091,7 +17276,16 @@ fn main() {
                     }
                     let existing = FindWindowW(cls_name.as_ptr(), null());
                     if !existing.is_null() {
-                        activate_window(existing);
+                        let handed_off = if let Some(ref target) = open_file_target {
+                            let norm = file_assoc::normalize_external_path(target);
+                            let s = norm.to_string_lossy();
+                            send_copydata_to_existing(existing, COPYDATA_OPEN_FILE, s.as_bytes())
+                        } else {
+                            false
+                        };
+                        if !handed_off {
+                            activate_window(existing);
+                        }
                     }
                     return;
                 }
@@ -16435,6 +17629,7 @@ fn main() {
                 post_payload(QueryResultPayload {
                     gen: req.gen,
                     stage: STAGE_MODE_ONLY,
+                    force_live_update: false,
                     result: VirtualSearchResult {
                         backing: VirtualBacking::HitIds(Vec::new()),
                         total_hits: 0,
@@ -16493,6 +17688,7 @@ fn main() {
                 post_payload(QueryResultPayload {
                     gen: req.gen,
                     stage: STAGE_LIVE_UPDATE,
+                    force_live_update: req.force_live_update,
                     result: res,
                     overlay_snap: ov_snap,
                     mode_label,
@@ -16572,6 +17768,7 @@ fn main() {
             post_payload(QueryResultPayload {
                 gen: req.gen,
                 stage: STAGE_RESET,
+                force_live_update: false,
                 result: res1,
                 overlay_snap: ov_snap1.clone(),
                 mode_label,
@@ -16608,6 +17805,7 @@ fn main() {
                 post_payload(QueryResultPayload {
                     gen: req.gen,
                     stage: STAGE_EXPAND,
+                    force_live_update: false,
                     result: res2,
                     overlay_snap: ov_snap1,
                     mode_label,
@@ -16752,6 +17950,7 @@ fn main() {
     let pending_defer_flags = Rc::new(Cell::new(0u32));
     let suppress_en_change = Rc::new(Cell::new(false));
     let suppress_list_sync_notify = Rc::new(Cell::new(false));
+    let suppress_list_client_paint = Rc::new(Cell::new(false));
     let app = Rc::new(GuiApp {
         state: RefCell::new(GuiState {
             hwnd_main: null_mut(),
@@ -16854,6 +18053,8 @@ fn main() {
             pinyin,
             debounce_pending: false,
             pending_select_on_done: false,
+            pending_open_select_path: None,
+            pending_open_focus_list: false,
             matcher: HighlightMatcher::default(),
             active_opts: SearchOptions::default(),
             best_run_hit: None,
@@ -16885,6 +18086,10 @@ fn main() {
             preserved_sel_paths: Vec::new(),
             sync_refresh_timer_armed: false,
             zebra_parity_xor: 0,
+            frozen_above_delta: 0,
+            frozen_total_delta: 0,
+            pending_scroll_after_refresh: None,
+            frozen_viewport_anchor: None,
             pending_shell_reconcile_paths: Vec::new(),
             smoke_test,
             tray: None,
@@ -16910,6 +18115,7 @@ fn main() {
             pending_defer_flags: Rc::clone(&pending_defer_flags),
             suppress_en_change: Rc::clone(&suppress_en_change),
             suppress_list_sync_notify: Rc::clone(&suppress_list_sync_notify),
+            suppress_list_client_paint: Rc::clone(&suppress_list_client_paint),
             thumb_grid: thumb_grid::ThumbGrid::new(null_mut(), init_thumb_size),
             cut_paths: hashbrown::HashSet::new(),
             undo_stack: Vec::new(),
@@ -16924,6 +18130,7 @@ fn main() {
         paint_retry_count: Cell::new(0),
         suppress_en_change,
         suppress_list_sync_notify,
+        suppress_list_client_paint,
     });
 
     unsafe {
@@ -17112,7 +18319,18 @@ fn main() {
             let st = app.state.borrow();
             sync_update_check_timer(&st, true, false);
         }
-        {
+        if let Some(ref open_p) = open_file_target {
+            open_external_file_in_lighthing(&app, open_p);
+            let mut st = app.state.borrow_mut();
+            let need_initial_scan = !smoke_test
+                && (bootstrapped_empty_index
+                    || (!had_explicit_index
+                        && total_entries == 0
+                        && st.cfg.file_lists.is_empty()));
+            if need_initial_scan {
+                start_initial_auto_scan(&mut st);
+            }
+        } else {
             let mut st = app.state.borrow_mut();
             if st.filter_idx == FILTER_APP_IDX {
                 spawn_app_catalog_scan(&st);
@@ -18184,6 +19402,507 @@ mod tests {
             assert_eq!(GetUpdateRect(lv, null_mut(), 0), 0);
 
             DestroyWindow(host);
+        }
+    }
+
+    #[test]
+    fn hidden_dispinfo_col_skips_hidden_subitems_only() {
+        let mut vis = [true; 10];
+        vis[6] = false; // Created
+        vis[8] = false; // Type
+        vis[9] = false; // Attrs
+        vis[0] = false; // Column 0 carries row icon & label and is never treated as hidden subitem.
+        assert!(!is_hidden_dispinfo_col(0, &vis));
+        assert!(!is_hidden_dispinfo_col(-1, &vis));
+        assert!(!is_hidden_dispinfo_col(1, &vis));
+        assert!(is_hidden_dispinfo_col(6, &vis));
+        assert!(is_hidden_dispinfo_col(8, &vis));
+        assert!(is_hidden_dispinfo_col(9, &vis));
+        assert!(!is_hidden_dispinfo_col(99, &vis));
+    }
+
+    #[test]
+    fn row_near_viewport_bounds_rejects_offscreen_crawlers() {
+        // top=100, page=30 -> allowed [96..=138]
+        assert!(!is_row_near_viewport(0, 100, 30));
+        assert!(!is_row_near_viewport(95, 100, 30));
+        assert!(is_row_near_viewport(96, 100, 30));
+        assert!(is_row_near_viewport(115, 100, 30));
+        assert!(is_row_near_viewport(138, 100, 30));
+        assert!(!is_row_near_viewport(139, 100, 30));
+        assert!(!is_row_near_viewport(249_999, 100, 30));
+        // top=0 saturates cleanly without underflow.
+        assert!(is_row_near_viewport(0, 0, 30));
+        assert!(!is_row_near_viewport(50, 0, 30));
+    }
+
+    #[test]
+    fn compute_live_client_repaint_distinguishes_none_partial_and_full() {
+        let fps: Vec<VisRowFp> = (0..35)
+            .map(|i| VisRowFp {
+                eid: 1000 + i,
+                delta_size: u64::MAX,
+                delta_mtime: 0,
+            })
+            .collect();
+        // Identical viewport with shifted selection offset -> None.
+        let xor1 = updated_zebra_parity_xor(0, 0, 10);
+        assert_eq!(
+            compute_live_client_repaint(
+                false,
+                5000,
+                4990,
+                true,
+                &fps,
+                &fps,
+                0,
+                10,
+                true,
+                0,
+                xor1,
+                &[15],
+                &[25],
+                Some(15),
+                Some(25),
+            ),
+            LiveClientRepaint::None
+        );
+
+        // Two rows below selected row 15 changed in-place -> only rows 17 & 19 dirty.
+        let mut partial = fps.clone();
+        partial[17].delta_mtime = 12345;
+        partial[19].delta_size = 512;
+        assert_eq!(
+            compute_live_client_repaint(
+                false,
+                5000,
+                5000,
+                true,
+                &fps,
+                &partial,
+                0,
+                0,
+                true,
+                0,
+                0,
+                &[15],
+                &[15],
+                Some(15),
+                Some(15),
+            ),
+            LiveClientRepaint::Rows(vec![17, 19])
+        );
+
+        // If all rows changed -> collapses to Full.
+        let all_diff: Vec<VisRowFp> = (0..35)
+            .map(|i| VisRowFp {
+                eid: 2000 + i,
+                delta_size: u64::MAX,
+                delta_mtime: 0,
+            })
+            .collect();
+        assert_eq!(
+            compute_live_client_repaint(
+                false,
+                5000,
+                5000,
+                true,
+                &fps,
+                &all_diff,
+                0,
+                0,
+                true,
+                0,
+                0,
+                &[15],
+                &[15],
+                Some(15),
+                Some(15),
+            ),
+            LiveClientRepaint::Full
+        );
+    }
+
+    #[test]
+    fn selected_rows_and_targeted_clear_on_250k_listview() {
+        unsafe {
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            InitCommonControlsEx(&icc);
+
+            let hinst = GetModuleHandleW(null());
+            let host = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                480,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!host.is_null());
+
+            let lv = CreateWindowExW(
+                0,
+                WC_LISTVIEWW,
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+                0,
+                0,
+                620,
+                440,
+                host,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!lv.is_null());
+            SendMessageW(lv, LVM_SETITEMCOUNT, 250_000, 0);
+
+            for (idx, r) in [12usize, 140_000usize].into_iter().enumerate() {
+                let it = LVITEMW {
+                    stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+                    state: if idx == 1 {
+                        LVIS_SELECTED | LVIS_FOCUSED
+                    } else {
+                        LVIS_SELECTED
+                    },
+                    ..std::mem::zeroed()
+                };
+                SendMessageW(lv, LVM_SETITEMSTATE, r, &it as *const _ as LPARAM);
+            }
+            assert_eq!(selected_rows(lv), vec![12, 140_000]);
+            assert_eq!(focused_list_row(lv), Some(140_000));
+
+            clear_list_selection_targeted(lv, &[12, 140_000], Some(140_000));
+            assert!(selected_rows(lv).is_empty());
+            assert_eq!(focused_list_row(lv), None);
+
+            DestroyWindow(host);
+        }
+    }
+
+    #[test]
+    fn listview_suppressed_setredraw_triggers_zero_client_paints() {
+        struct ProbeCtx {
+            suppress_paint: Rc<Cell<bool>>,
+            paint_calls: Cell<u32>,
+        }
+
+        unsafe extern "system" fn probe_subclass_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            uid_subclass: usize,
+            dw_ref_data: usize,
+        ) -> LRESULT {
+            if msg == WM_NCDESTROY {
+                RemoveWindowSubclass(hwnd, Some(probe_subclass_proc), uid_subclass);
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+            let ctx = &*(dw_ref_data as *const ProbeCtx);
+            if msg == WM_PAINT {
+                if ctx.suppress_paint.get() {
+                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                    BeginPaint(hwnd, &mut ps);
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
+                ctx.paint_calls.set(ctx.paint_calls.get() + 1);
+            } else if msg == WM_ERASEBKGND && ctx.suppress_paint.get() {
+                return 1;
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            InitCommonControlsEx(&icc);
+
+            let hinst = GetModuleHandleW(null());
+            let host = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("").as_ptr(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                -3000,
+                -3000,
+                640,
+                480,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!host.is_null());
+
+            let lv = CreateWindowExW(
+                0,
+                WC_LISTVIEWW,
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+                0,
+                0,
+                620,
+                440,
+                host,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!lv.is_null());
+            SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_DOUBLEBUFFER as LPARAM);
+
+            let mut wt = wide("Name");
+            let mut col: LVCOLUMNW = std::mem::zeroed();
+            col.mask = LVCF_TEXT | LVCF_WIDTH;
+            col.cx = 300;
+            col.pszText = wt.as_mut_ptr();
+            SendMessageW(lv, LVM_INSERTCOLUMNW, 0, &col as *const _ as LPARAM);
+
+            let ctx = Box::new(ProbeCtx {
+                suppress_paint: Rc::new(Cell::new(false)),
+                paint_calls: Cell::new(0),
+            });
+            let ctx_ptr = (&*ctx as *const ProbeCtx) as usize;
+            assert_ne!(
+                SetWindowSubclass(lv, Some(probe_subclass_proc), 9001, ctx_ptr),
+                0
+            );
+
+            SendMessageW(lv, LVM_SETITEMCOUNT, 250_000, 0);
+            ShowWindow(host, 4 /* SW_SHOWNOACTIVATE */);
+            UpdateWindow(lv);
+            ctx.paint_calls.set(0);
+
+            let page = SendMessageW(lv, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+            let row_h = measure_list_row_height(lv, host, 0, 250_000);
+
+            SendMessageW(lv, WM_SETREDRAW, 0, 0);
+            SendMessageW(
+                lv,
+                LVM_SETITEMCOUNT,
+                250_100,
+                (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as LPARAM,
+            );
+            let set_sel = LVITEMW {
+                stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+                state: LVIS_SELECTED | LVIS_FOCUSED,
+                ..std::mem::zeroed()
+            };
+            SendMessageW(lv, LVM_SETITEMSTATE, 115, &set_sel as *const _ as LPARAM);
+            let scrolled_top = scroll_list_to_top_index_with_row_h(
+                lv,
+                100,
+                Some(115),
+                250_100,
+                page,
+                row_h,
+            );
+            finish_list_redraw_suppress_paint(lv, &ctx.suppress_paint, &LiveClientRepaint::None);
+            UpdateWindow(lv);
+
+            assert_eq!(scrolled_top, 100);
+            assert_eq!(SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) as usize, 100);
+            assert_eq!(ctx.paint_calls.get(), 0);
+            assert_eq!(GetUpdateRect(lv, null_mut(), 0), 0);
+
+            DestroyWindow(host);
+            drop(ctx);
+        }
+    }
+
+    #[test]
+    fn auto_live_refresh_defers_while_any_item_selected() {
+        // Live auto-follow runs ONLY when visible, unminimized, no menu, no selection, and at top (top == 0).
+        assert!(!should_defer_auto_live_refresh(true, false, false, false, false));
+        // Selecting an item freezes auto-follow even at top == 0.
+        assert!(should_defer_auto_live_refresh(true, false, false, true, false));
+        // Scrolling away from top (top > 0) freezes auto-follow even with NO selection.
+        assert!(should_defer_auto_live_refresh(true, false, false, false, true));
+        assert!(should_defer_auto_live_refresh(true, false, false, true, true));
+        assert!(should_defer_auto_live_refresh(false, false, false, false, false));
+        assert!(should_defer_auto_live_refresh(true, true, false, false, false));
+        assert!(should_defer_auto_live_refresh(true, false, true, false, false));
+    }
+
+    #[test]
+    fn inflight_auto_live_update_dropped_while_selected_but_forced_mutations_apply() {
+        assert!(should_drop_inflight_live_update(STAGE_LIVE_UPDATE, false, true, false));
+        assert!(should_drop_inflight_live_update(STAGE_LIVE_UPDATE, false, false, true));
+        assert!(!should_drop_inflight_live_update(STAGE_LIVE_UPDATE, true, true, true));
+        assert!(!should_drop_inflight_live_update(STAGE_LIVE_UPDATE, false, false, false));
+        assert!(!should_drop_inflight_live_update(STAGE_RESET, false, true, true));
+        assert!(!should_drop_inflight_live_update(STAGE_EXPAND, false, true, true));
+    }
+
+    #[test]
+    fn pending_scroll_merge_and_target_math() {
+        assert_eq!(wheel_delta_to_scroll_lines(120), -3);
+        assert_eq!(wheel_delta_to_scroll_lines(-120), 3);
+        assert_eq!(wheel_delta_to_scroll_lines(30), -1);
+        assert_eq!(wheel_delta_to_scroll_lines(-30), 1);
+        assert_eq!(wheel_delta_to_scroll_lines(0), 0);
+
+        let m1 = merge_pending_scroll(
+            PendingScrollAfterRefresh::DeltaLines(-3),
+            PendingScrollAfterRefresh::DeltaLines(-3),
+        );
+        assert_eq!(m1, PendingScrollAfterRefresh::DeltaLines(-6));
+
+        let m2 = merge_pending_scroll(m1, PendingScrollAfterRefresh::AbsoluteTop(40));
+        assert_eq!(m2, PendingScrollAfterRefresh::AbsoluteTop(40));
+        assert_eq!(
+            merge_pending_scroll(m2, PendingScrollAfterRefresh::DeltaLines(5)),
+            PendingScrollAfterRefresh::AbsoluteTop(45)
+        );
+        assert_eq!(
+            merge_pending_scroll(
+                PendingScrollAfterRefresh::Bottom,
+                PendingScrollAfterRefresh::DeltaLines(-2)
+            ),
+            PendingScrollAfterRefresh::DeltaLines(-2)
+        );
+
+        assert_eq!(
+            apply_pending_scroll_target(100, Some(PendingScrollAfterRefresh::DeltaLines(-10)), 5000),
+            90
+        );
+        assert_eq!(
+            apply_pending_scroll_target(5, Some(PendingScrollAfterRefresh::DeltaLines(-20)), 5000),
+            0
+        );
+        assert_eq!(
+            apply_pending_scroll_target(100, Some(PendingScrollAfterRefresh::Bottom), 5000),
+            5000
+        );
+
+        // Frozen scrollbar expands nMax & shifts thumb position without moving list top index.
+        let (n_max, n_pos, n_page) = compute_frozen_scrollbar_metrics(1000, 50, 30, 120, 40);
+        assert_eq!(n_max, 1119);
+        assert_eq!(n_pos, 90);
+        assert_eq!(n_page, 30);
+    }
+
+    #[test]
+    fn frozen_scrollbar_setscrollinfo_updates_thumb_with_zero_client_paints() {
+        struct SbPaintCtx {
+            paint_calls: Cell<u32>,
+        }
+        unsafe extern "system" fn sb_subclass_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            uid_subclass: usize,
+            dw_ref_data: usize,
+        ) -> LRESULT {
+            if msg == WM_NCDESTROY {
+                RemoveWindowSubclass(hwnd, Some(sb_subclass_proc), uid_subclass);
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+            let ctx = &*(dw_ref_data as *const SbPaintCtx);
+            if msg == WM_PAINT {
+                ctx.paint_calls.set(ctx.paint_calls.get() + 1);
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            InitCommonControlsEx(&icc);
+
+            let hinst = GetModuleHandleW(null());
+            let host = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("").as_ptr(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                -3000,
+                -3000,
+                640,
+                480,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!host.is_null());
+
+            let lv = CreateWindowExW(
+                0,
+                WC_LISTVIEWW,
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+                0,
+                0,
+                620,
+                440,
+                host,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            assert!(!lv.is_null());
+
+            let mut wt = wide("Name");
+            let mut col: LVCOLUMNW = std::mem::zeroed();
+            col.mask = LVCF_TEXT | LVCF_WIDTH;
+            col.cx = 300;
+            col.pszText = wt.as_mut_ptr();
+            SendMessageW(lv, LVM_INSERTCOLUMNW, 0, &col as *const _ as LPARAM);
+
+            let ctx = Box::new(SbPaintCtx {
+                paint_calls: Cell::new(0),
+            });
+            let ctx_ptr = (&*ctx as *const SbPaintCtx) as usize;
+            assert_ne!(SetWindowSubclass(lv, Some(sb_subclass_proc), 9002, ctx_ptr), 0);
+
+            SendMessageW(lv, LVM_SETITEMCOUNT, 500, 0);
+            ShowWindow(host, 4 /* SW_SHOWNOACTIVATE */);
+            UpdateWindow(lv);
+            ctx.paint_calls.set(0);
+
+            let page = SendMessageW(lv, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+            let (n_max, n_pos, n_page) = compute_frozen_scrollbar_metrics(500, 0, page, 120, 40);
+            let si = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                nMin: 0,
+                nMax: n_max,
+                nPage: n_page,
+                nPos: n_pos,
+                nTrackPos: 0,
+            };
+            SetScrollInfo(lv, SB_VERT, &si, 1);
+            UpdateWindow(lv);
+
+            let mut got: SCROLLINFO = std::mem::zeroed();
+            got.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+            got.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+            assert_ne!(GetScrollInfo(lv, SB_VERT, &mut got), 0);
+            assert_eq!(got.nMax, n_max);
+            assert_eq!(got.nPos, n_pos);
+            assert_eq!(ctx.paint_calls.get(), 0);
+            assert_eq!(GetUpdateRect(lv, null_mut(), 0), 0);
+            assert_eq!(SendMessageW(lv, LVM_GETTOPINDEX, 0, 0), 0);
+
+            DestroyWindow(host);
+            drop(ctx);
         }
     }
 }

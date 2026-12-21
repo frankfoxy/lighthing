@@ -865,6 +865,18 @@ pub unsafe fn paint_image_minimap(
     dark: bool,
     dpi: u32,
 ) {
+    paint_image_minimap_ex(hdc, vp_rc, img, view, dark, dpi, false);
+}
+
+pub unsafe fn paint_image_minimap_ex(
+    hdc: HDC,
+    vp_rc: &RECT,
+    img: &DecodedImage,
+    view: &mut ImageViewState,
+    dark: bool,
+    dpi: u32,
+    top_right: bool,
+) {
     let vp_w = vp_rc.right - vp_rc.left;
     let vp_h = vp_rc.bottom - vp_rc.top;
     if !view.minimap_on
@@ -889,11 +901,22 @@ pub unsafe fn paint_image_minimap(
     let margin = scale(10, dpi);
     let card_w = mw + pad * 2;
     let card_h = mh + pad * 2;
+    let (card_top, card_bottom) = if top_right {
+        let top = (vp_rc.top + margin)
+            .min(vp_rc.bottom - 2 - card_h)
+            .max(vp_rc.top + 4);
+        let bottom = (top + card_h).min(vp_rc.bottom - 2);
+        (top, bottom)
+    } else {
+        let top = (vp_rc.bottom - margin - card_h).max(vp_rc.top + 4);
+        let bottom = (vp_rc.bottom - margin).min(vp_rc.bottom - 2);
+        (top, bottom)
+    };
     let card_rc = RECT {
         left: (vp_rc.right - margin - card_w).max(vp_rc.left + 4),
-        top: (vp_rc.bottom - margin - card_h).max(vp_rc.top + 4),
+        top: card_top,
         right: (vp_rc.right - margin).min(vp_rc.right - 2),
-        bottom: (vp_rc.bottom - margin).min(vp_rc.bottom - 2),
+        bottom: card_bottom,
     };
     let img_rc = RECT {
         left: card_rc.left + pad,
@@ -1794,6 +1817,48 @@ mod tests {
             unsafe {
                 DeleteDC(dc);
             }
+        }
+    }
+
+    #[test]
+    fn video_top_right_minimap_and_four_way_pan() {
+        let img = dummy_img(1920, 1080, 1920, 1080, false);
+        let vp = RECT { left: 0, top: 0, right: 640, bottom: 480 };
+        let mut view = ImageViewState::default();
+        view.set_zoom_anchored(1.0, None, &img, &vp);
+        assert!(view.is_pannable(&img, &vp));
+        let start_x = view.center_x;
+        let start_y = view.center_y;
+
+        view.pan_by_screen_delta(120.0, 0.0, &img, &vp);
+        assert!(view.center_x > start_x);
+        view.pan_by_screen_delta(-240.0, 0.0, &img, &vp);
+        assert!(view.center_x < start_x);
+        view.pan_by_screen_delta(0.0, 100.0, &img, &vp);
+        assert!(view.center_y > start_y);
+        view.pan_by_screen_delta(0.0, -200.0, &img, &vp);
+        assert!(view.center_y < start_y);
+
+        // Top-right minimap renders in the upper half and stays clear of bottom HUD area
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        if !dc.is_null() {
+            unsafe {
+                paint_image_minimap_ex(dc, &vp, &img, &mut view, true, 96, true);
+                DeleteDC(dc);
+            }
+            assert!(view.minimap_rc.right > view.minimap_rc.left);
+            assert!(view.minimap_rc.top < 40);
+            assert!(view.minimap_rc.bottom < vp.bottom / 2);
+            // Jumping to bottom-right of minimap moves center past image midpoint
+            view.pan_to_minimap_pt(
+                POINT {
+                    x: view.minimap_img_rc.right - 1,
+                    y: view.minimap_img_rc.bottom - 1,
+                },
+                &img,
+                &vp,
+            );
+            assert!(view.center_x > 960.0 && view.center_y > 540.0);
         }
     }
 }

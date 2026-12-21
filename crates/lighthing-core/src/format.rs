@@ -433,6 +433,57 @@ impl DirTable {
             });
         bits
     }
+
+    pub fn find_exact_dir_ids(&self, clean_target: &str, match_case: bool) -> Vec<u32> {
+        let mut clean = clean_target.trim();
+        if clean.len() >= 4 && clean.starts_with(r"\\?\") {
+            clean = &clean[4..];
+        }
+        while clean.len() > 3 && clean.ends_with('\\') {
+            clean = &clean[..clean.len() - 1];
+        }
+        if clean.len() == 3 && clean.as_bytes()[0].is_ascii_alphabetic() && clean.ends_with(":\\") {
+            clean = &clean[..2];
+        }
+        if clean.is_empty() || self.dir_parent.is_empty() {
+            return Vec::new();
+        }
+        let leaf = clean.rsplit('\\').next().unwrap_or(clean);
+        if leaf.is_empty() {
+            return Vec::new();
+        }
+        let is_ascii = clean.is_ascii();
+        let leaf_ascii = leaf.is_ascii();
+        let leaf_lower = (!match_case && !leaf_ascii).then(|| leaf.to_lowercase());
+        let clean_lower = (!match_case && !is_ascii).then(|| clean.to_lowercase());
+        let mut out = Vec::new();
+        let mut path_buf = String::with_capacity(260);
+        for d in 0..self.dir_parent.len() {
+            let dn = self.dir_name(d as u32);
+            let leaf_ok = if match_case {
+                dn == leaf
+            } else if leaf_ascii {
+                dn.len() == leaf.len() && dn.eq_ignore_ascii_case(leaf)
+            } else {
+                dn.to_lowercase() == *leaf_lower.as_deref().unwrap_or("")
+            };
+            if !leaf_ok {
+                continue;
+            }
+            self.reconstruct_dir_path(d as u32, &mut path_buf);
+            let eq = if match_case {
+                path_buf == clean
+            } else if is_ascii {
+                path_buf.eq_ignore_ascii_case(clean)
+            } else {
+                path_buf.to_lowercase() == *clean_lower.as_deref().unwrap_or("")
+            };
+            if eq {
+                out.push(d as u32);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone)]

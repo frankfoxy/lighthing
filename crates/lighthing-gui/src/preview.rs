@@ -77,8 +77,8 @@ const TIMER_IMG_FLASH: usize = 2;
 use crate::config::AppConfig;
 use crate::i18n::I18n;
 use crate::image_view::{
-    paint_image_footer_bar, paint_image_loupe, paint_image_minimap, paint_image_viewport,
-    ImageViewState, LoupeMode,
+    paint_image_footer_bar, paint_image_loupe, paint_image_minimap, paint_image_minimap_ex,
+    paint_image_viewport, ImageViewState, LoupeMode,
 };
 use crate::preview_host::{
     ClsidCircuitBreaker, ShellPreviewEvent, ShellPreviewManager, WM_SHELL_PREVIEW_EVENT,
@@ -243,7 +243,7 @@ pub fn classify_preview_kind(path: &Path, is_dir: bool) -> PreviewKind {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "ico" | "jfif" => {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "ico" | "jfif" => {
             PreviewKind::Image
         }
         "mp4" | "m4v" | "mov" | "wmv" | "avi" | "mkv" | "webm" | "m2ts" | "mts" | "mpg"
@@ -313,6 +313,14 @@ pub struct DecodedImage {
     pub has_alpha: bool,
     pub bgra: Vec<u8>,
     pub source_label: String,
+}
+
+fn visual_image(content: &PreviewContent) -> Option<&DecodedImage> {
+    match content {
+        PreviewContent::Image(im) => Some(im),
+        PreviewContent::Video(v) => Some(&v.frame.image),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1998,6 +2006,8 @@ struct PaneState {
     vid_scrubbing: bool,
     vid_last_scrub_send: Instant,
     vid_scrub_preview_hns: Option<i64>,
+    vid_pan_moved: bool,
+    vid_last_play_click: Option<Instant>,
     bb_dc: HDC,
     bb_bmp: HBITMAP,
     bb_old: HGDIOBJ,
@@ -2474,9 +2484,9 @@ unsafe fn paint_pane(st: &mut PaneState) {
         st.btn_wrap_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     }
 
-    let is_image = matches!(st.content, PreviewContent::Image(_));
+    let is_visual = matches!(st.content, PreviewContent::Image(_) | PreviewContent::Video(_));
     let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    if is_image && right_edge - pad >= scale(128, dpi) {
+    if is_visual && right_edge - pad >= scale(128, dpi) {
         st.btn_img_map_rect = alloc_btn(&mut right_edge, scale(if st.is_zh { 32 } else { 30 }, dpi));
         st.btn_img_fit_rect = alloc_btn(&mut right_edge, scale(if st.is_zh { 32 } else { 26 }, dpi));
         st.btn_img_1to1_rect = alloc_btn(&mut right_edge, scale(28, dpi));
@@ -2548,19 +2558,21 @@ unsafe fn paint_pane(st: &mut PaneState) {
         };
         fill_pill(&st.btn_wrap_rect, w_bg);
     }
-    if is_image {
+    if is_visual {
         let notice_h = if has_shell_notice_bar(st) {
             scale(24, dpi)
         } else {
             0
         };
+        let is_video_cur = matches!(st.content, PreviewContent::Video(_));
         let est_vp = RECT {
             left: scale(4, dpi),
             top: hdr_h + notice_h + scale(4, dpi),
             right: (w - scale(4, dpi)).max(scale(4, dpi) + 1),
-            bottom: (h - scale(28, dpi)).max(hdr_h + scale(5, dpi)),
+            bottom: (h - if is_video_cur { scale(4, dpi) } else { scale(28, dpi) })
+                .max(hdr_h + scale(5, dpi)),
         };
-        let (is_1to1, loupe_active) = if let PreviewContent::Image(im) = &st.content {
+        let (is_1to1, loupe_active) = if let Some(im) = visual_image(&st.content) {
             (
                 !st.img_view.fit_mode && (st.img_view.effective_zoom(im, &est_vp) - 1.0).abs() < 0.02,
                 st.img_view.is_loupe_active(im, &est_vp),
@@ -2632,15 +2644,17 @@ unsafe fn paint_pane(st: &mut PaneState) {
         let mut r_wp = st.btn_wrap_rect;
         DrawTextW(hdc, wp_str.as_ptr(), (wp_str.len() - 1) as i32, &mut r_wp, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
-    if is_image && st.btn_img_map_rect.right > st.btn_img_map_rect.left {
+    if is_visual && st.btn_img_map_rect.right > st.btn_img_map_rect.left {
         SelectObject(hdc, st.font_micro as _);
+        let is_video_cur = matches!(st.content, PreviewContent::Video(_));
         let est_vp = RECT {
             left: scale(4, dpi),
             top: hdr_h + scale(4, dpi),
             right: (w - scale(4, dpi)).max(scale(4, dpi) + 1),
-            bottom: (h - scale(28, dpi)).max(hdr_h + scale(5, dpi)),
+            bottom: (h - if is_video_cur { scale(4, dpi) } else { scale(28, dpi) })
+                .max(hdr_h + scale(5, dpi)),
         };
-        let (is_1to1, loupe_active) = if let PreviewContent::Image(im) = &st.content {
+        let (is_1to1, loupe_active) = if let Some(im) = visual_image(&st.content) {
             (
                 !st.img_view.fit_mode && (st.img_view.effective_zoom(im, &est_vp) - 1.0).abs() < 0.02,
                 st.img_view.is_loupe_active(im, &est_vp),
@@ -2706,13 +2720,23 @@ unsafe fn paint_pane(st: &mut PaneState) {
                     fmt_size_short(st.current_size, st.current_is_dir)
                 )
             }
-            PreviewContent::Video(v) => format!(
-                "Video · {}×{} · {} · {}",
-                v.meta.orig_width,
-                v.meta.orig_height,
-                fmt_fps_short(v.meta.fps()),
-                fmt_size_short(st.current_size, false)
-            ),
+            PreviewContent::Video(v) => {
+                let est_vp = RECT {
+                    left: scale(4, dpi),
+                    top: hdr_h + scale(4, dpi),
+                    right: (w - scale(4, dpi)).max(scale(4, dpi) + 1),
+                    bottom: (h - scale(4, dpi)).max(hdr_h + scale(5, dpi)),
+                };
+                let z_pct = (st.img_view.effective_zoom(&v.frame.image, &est_vp) * 100.0).round() as i32;
+                format!(
+                    "Video · {}×{} · {} · {}% · {}",
+                    v.meta.orig_width,
+                    v.meta.orig_height,
+                    fmt_fps_short(v.meta.fps()),
+                    z_pct,
+                    fmt_size_short(st.current_size, false)
+                )
+            }
             PreviewContent::Code { encoding, lang, .. } => format!(
                 "{} · {} · {}",
                 lang.label(),
@@ -2832,7 +2856,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
         st.vid_scrub_rc = zero_rc;
         st.vid_btn_rects = [zero_rc; 7];
     }
-    if !matches!(st.content, PreviewContent::Image(_)) {
+    if !matches!(st.content, PreviewContent::Image(_) | PreviewContent::Video(_)) {
         st.img_view.canvas_rc = zero_rc;
         st.img_view.minimap_rc = zero_rc;
         st.img_view.minimap_img_rc = zero_rc;
@@ -2914,7 +2938,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
             );
         }
         PreviewContent::Video(v) => {
-            // Maximize visual area: video occupies the entire body; controls appear translucently on hover/scrub
+            // Maximize visual area: video occupies the entire body; minimap sits top-right clear of bottom HUD
             let canvas_rc = RECT {
                 left: body.left + scale(4, dpi),
                 top: body.top + scale(4, dpi),
@@ -2922,9 +2946,11 @@ unsafe fn paint_pane(st: &mut PaneState) {
                 bottom: (body.bottom - scale(4, dpi)).max(body.top + 1),
             };
             st.vid_canvas_rc = canvas_rc;
-            paint_image_fitted(hdc, &canvas_rc, &v.frame.image, st.dark, dpi);
+            paint_image_viewport(hdc, &canvas_rc, &v.frame.image, &mut st.img_view, st.dark, dpi);
+            paint_image_minimap_ex(hdc, &canvas_rc, &v.frame.image, &mut st.img_view, st.dark, dpi, true);
 
-            if !(st.vid_mouse_inside || st.vid_scrubbing) {
+            let hud_visible = st.vid_mouse_inside || st.vid_scrubbing;
+            if !hud_visible {
                 st.vid_hud_rc = zero_rc;
                 st.vid_scrub_rc = zero_rc;
                 st.vid_btn_rects = [zero_rc; 7];
@@ -3053,6 +3079,25 @@ unsafe fn paint_pane(st: &mut PaneState) {
                 st.font_bold,
                 st.font_micro,
             );
+            }
+
+            if st.img_view.is_loupe_active(&v.frame.image, &canvas_rc) && !st.vid_scrubbing {
+                if let Some((ref smp, anchor_pt)) = st.img_view.active_sample(&v.frame.image, &canvas_rc) {
+                    if !pt_in_rect(&st.vid_hud_rc, anchor_pt) {
+                        paint_image_loupe(
+                            hdc,
+                            &canvas_rc,
+                            &v.frame.image,
+                            &st.img_view,
+                            smp,
+                            anchor_pt,
+                            st.dark,
+                            dpi,
+                            st.font_mono,
+                            st.font_micro,
+                        );
+                    }
+                }
             }
         }
         PreviewContent::Code {
@@ -3557,29 +3602,106 @@ unsafe fn trigger_video_btn(st: &mut PaneState, idx: usize) {
     }
 }
 
-unsafe fn handle_video_key_inner(st: &mut PaneState, vk: u16, ctrl: bool) -> bool {
+unsafe fn handle_video_key_inner(st: &mut PaneState, vk: u16, ctrl: bool, shift: bool) -> bool {
     if !matches!(st.content, PreviewContent::Video(_)) {
         return false;
     }
-    if ctrl && vk == b'C' as u16 {
+    let canvas_rc = st.img_view.canvas_rc;
+    if ctrl && shift && vk == b'C' as u16 {
+        let summary = if let PreviewContent::Video(v) = &st.content {
+            st.img_view
+                .active_sample(&v.frame.image, &canvas_rc)
+                .map(|(s, _)| s.clipboard_summary(v.frame.image.has_alpha))
+        } else {
+            None
+        };
+        if let Some(txt) = summary {
+            copy_text_to_clipboard(st.hwnd, &txt);
+            let msg = if st.is_zh { format!("✓ 已复制 {txt}") } else { format!("✓ Copied {txt}") };
+            flash_image_msg(st, msg);
+            return true;
+        }
+        return false;
+    }
+    if ctrl && !shift && vk == b'C' as u16 {
         return copy_video_frame_to_clipboard(st);
     }
+
+    // Arrow keys: when zoomed past viewport, pan 4 ways (or step loupe pixel if loupe ForceOn).
+    // When fitted, ← / → keep stepping video frames.
+    if matches!(vk, 0x25..=0x28) {
+        let (dx, dy) = match vk {
+            0x25 => (-1, 0),
+            0x27 => (1, 0),
+            0x26 => (0, -1),
+            0x28 => (0, 1),
+            _ => (0, 0),
+        };
+        let frame_opt = if let PreviewContent::Video(v) = &st.content {
+            Some(Arc::clone(&v.frame))
+        } else {
+            None
+        };
+        if let Some(frame) = frame_opt {
+            if st.img_view.loupe_mode == LoupeMode::ForceOn {
+                let step = if ctrl { 10 } else if shift { 5 } else { 1 };
+                if st.img_view.step_inspected_pixel(dx, dy, step, &frame.image, &canvas_rc) {
+                    InvalidateRect(st.hwnd, null(), 0);
+                    return true;
+                }
+            }
+            if st.img_view.is_pannable(&frame.image, &canvas_rc) {
+                let pan_step = if ctrl {
+                    160.0
+                } else if shift {
+                    100.0
+                } else {
+                    40.0
+                };
+                st.img_view.pan_by_screen_delta(
+                    (dx as f64) * pan_step,
+                    (dy as f64) * pan_step,
+                    &frame.image,
+                    &canvas_rc,
+                );
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+        }
+        if !ctrl {
+            if vk == 0x25 {
+                trigger_video_btn(st, 1);
+                return true;
+            }
+            if vk == 0x27 {
+                trigger_video_btn(st, 3);
+                return true;
+            }
+        }
+        return false;
+    }
+
     if ctrl {
         return false;
     }
+    let default_anchor = POINT {
+        x: (canvas_rc.left + canvas_rc.right) / 2,
+        y: (canvas_rc.top + canvas_rc.bottom) / 2,
+    };
+    let anchor = st.img_view.hover_pt.filter(|&pt| pt_in_rect(&canvas_rc, pt)).unwrap_or(default_anchor);
     match vk {
         0x20 => {
             // Space -> Play / Pause
             trigger_video_btn(st, 2);
             true
         }
-        0x25 | 0xBC => {
-            // Left arrow or ',' -> Prev Frame
+        0xBC => {
+            // ',' -> Prev Frame (always available even when zoomed)
             trigger_video_btn(st, 1);
             true
         }
-        0x27 | 0xBE => {
-            // Right arrow or '.' -> Next Frame
+        0xBE => {
+            // '.' -> Next Frame (always available even when zoomed)
             trigger_video_btn(st, 3);
             true
         }
@@ -3589,9 +3711,89 @@ unsafe fn handle_video_key_inner(st: &mut PaneState, vk: u16, ctrl: bool) -> boo
             true
         }
         0x4D => {
-            // M -> Mute / Unmute
-            trigger_video_btn(st, 5);
+            if shift {
+                // Shift+M -> Toggle bird's-eye minimap
+                st.img_view.minimap_on = !st.img_view.minimap_on;
+                InvalidateRect(st.hwnd, null(), 0);
+            } else {
+                // M -> Mute / Unmute
+                trigger_video_btn(st, 5);
+            }
             true
+        }
+        0xBB | 0x6B => {
+            if let PreviewContent::Video(v) = &st.content {
+                st.img_view.zoom_at_point(anchor, 120, &v.frame.image, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+            false
+        }
+        0xBD | 0x6D => {
+            if let PreviewContent::Video(v) = &st.content {
+                st.img_view.zoom_at_point(anchor, -120, &v.frame.image, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+            false
+        }
+        0x30 | 0x60 => {
+            if let PreviewContent::Video(v) = &st.content {
+                st.img_view.set_fit(&v.frame.image);
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+            false
+        }
+        0x31 | 0x61 => {
+            if let PreviewContent::Video(v) = &st.content {
+                let opt_anchor = st.img_view.hover_pt.filter(|&pt| pt_in_rect(&canvas_rc, pt));
+                st.img_view.set_1to1(opt_anchor, &v.frame.image, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+            false
+        }
+        0x4C => {
+            if let PreviewContent::Video(v) = &st.content {
+                st.img_view.toggle_loupe(&v.frame.image, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+            false
+        }
+        0x57 | 0x41 | 0x53 | 0x44 => {
+            // W / A / S / D -> pan zoomed video
+            if let PreviewContent::Video(v) = &st.content {
+                if st.img_view.is_pannable(&v.frame.image, &canvas_rc) {
+                    let step = if shift { 120.0 } else { 48.0 };
+                    let (dx, dy) = match vk {
+                        0x57 => (0.0, -step),
+                        0x53 => (0.0, step),
+                        0x41 => (-step, 0.0),
+                        _ => (step, 0.0),
+                    };
+                    st.img_view.pan_by_screen_delta(dx, dy, &v.frame.image, &canvas_rc);
+                    InvalidateRect(st.hwnd, null(), 0);
+                    return true;
+                }
+            }
+            false
+        }
+        0x1B => {
+            if let PreviewContent::Video(v) = &st.content {
+                if st.img_view.is_loupe_active(&v.frame.image, &canvas_rc) {
+                    st.img_view.loupe_mode = LoupeMode::ForceOff;
+                    st.img_view.inspected_px = None;
+                    InvalidateRect(st.hwnd, null(), 0);
+                    return true;
+                } else if !st.img_view.fit_mode {
+                    st.img_view.set_fit(&v.frame.image);
+                    InvalidateRect(st.hwnd, null(), 0);
+                    return true;
+                }
+            }
+            false
         }
         _ => false,
     }
@@ -3620,7 +3822,7 @@ unsafe fn copy_current_image_to_clipboard(st: &mut PaneState) -> bool {
 }
 
 unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT) {
-    let (hwnd, canvas_rc, sample, has_alpha, loupe_active, minimap_on, fit_mode, is_zh) = {
+    let (hwnd, canvas_rc, sample, has_alpha, loupe_active, minimap_on, fit_mode, is_zh, is_video) = {
         let Ok(st) = rc.try_borrow() else {
             return;
         };
@@ -3628,7 +3830,8 @@ unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT)
             return;
         }
         let canvas_rc = st.img_view.canvas_rc;
-        let PreviewContent::Image(im) = &st.content else {
+        let is_video = matches!(st.content, PreviewContent::Video(_));
+        let Some(im) = visual_image(&st.content) else {
             return;
         };
         let smp = if pt_in_rect(&canvas_rc, client_pt) && !pt_in_rect(&st.img_view.minimap_rc, client_pt) {
@@ -3645,6 +3848,7 @@ unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT)
             st.img_view.minimap_on,
             st.img_view.fit_mode,
             st.is_zh,
+            is_video,
         )
     };
 
@@ -3676,12 +3880,24 @@ unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT)
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
     }
 
-    let lbl_pic = if is_zh { "复制图片\tCtrl+C" } else { "Copy Image\tCtrl+C" };
+    let lbl_pic = if is_video {
+        if is_zh { "复制当前帧\tCtrl+C" } else { "Copy Current Frame\tCtrl+C" }
+    } else if is_zh {
+        "复制图片\tCtrl+C"
+    } else {
+        "Copy Image\tCtrl+C"
+    };
     AppendMenuW(hmenu, MF_STRING, IDM_IMG_COPY_PIC, wide(lbl_pic).as_ptr());
     AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
 
     let lbl_loupe = if is_zh { "像素放大镜 (RGB/XY)\tL" } else { "Pixel Magnifier Loupe\tL" };
-    let lbl_map = if is_zh { "右下角鸟瞰窗口\tM" } else { "Bird's-Eye Minimap\tM" };
+    let lbl_map = if is_video {
+        if is_zh { "右上角鸟瞰窗口\tShift+M" } else { "Bird's-Eye Minimap\tShift+M" }
+    } else if is_zh {
+        "右下角鸟瞰窗口\tM"
+    } else {
+        "Bird's-Eye Minimap\tM"
+    };
     AppendMenuW(
         hmenu,
         MF_STRING | if loupe_active { MF_CHECKED } else { 0 },
@@ -3744,10 +3960,14 @@ unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT)
             }
         }
         IDM_IMG_COPY_PIC => {
-            let _ = copy_current_image_to_clipboard(st);
+            if matches!(st.content, PreviewContent::Video(_)) {
+                let _ = copy_video_frame_to_clipboard(st);
+            } else {
+                let _ = copy_current_image_to_clipboard(st);
+            }
         }
         IDM_IMG_LOUPE => {
-            if let PreviewContent::Image(im) = &st.content {
+            if let Some(im) = visual_image(&st.content) {
                 st.img_view.toggle_loupe(im, &canvas_rc);
                 InvalidateRect(st.hwnd, null(), 0);
             }
@@ -3757,14 +3977,14 @@ unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT)
             InvalidateRect(st.hwnd, null(), 0);
         }
         IDM_IMG_1TO1 => {
-            if let PreviewContent::Image(im) = &st.content {
+            if let Some(im) = visual_image(&st.content) {
                 let anchor = if pt_in_rect(&canvas_rc, client_pt) { Some(client_pt) } else { None };
                 st.img_view.set_1to1(anchor, im, &canvas_rc);
                 InvalidateRect(st.hwnd, null(), 0);
             }
         }
         IDM_IMG_FIT => {
-            if let PreviewContent::Image(im) = &st.content {
+            if let Some(im) = visual_image(&st.content) {
                 st.img_view.set_fit(im);
                 InvalidateRect(st.hwnd, null(), 0);
             }
@@ -4093,7 +4313,7 @@ unsafe fn preview_pane_wnd_proc_inner(
             let canvas_rc = st.img_view.canvas_rc;
             if st.img_view.minimap_dragging {
                 hide_pane_tip(st);
-                if let PreviewContent::Image(im) = &st.content {
+                if let Some(im) = visual_image(&st.content) {
                     st.img_view.pan_to_minimap_pt(pt, im, &canvas_rc);
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -4102,7 +4322,12 @@ unsafe fn preview_pane_wnd_proc_inner(
             if st.img_view.panning {
                 hide_pane_tip(st);
                 SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL_ID as *const u16));
-                if let PreviewContent::Image(im) = &st.content {
+                if (pt.x - st.img_view.pan_start_pt.x).abs() >= 4
+                    || (pt.y - st.img_view.pan_start_pt.y).abs() >= 4
+                {
+                    st.vid_pan_moved = true;
+                }
+                if let Some(im) = visual_image(&st.content) {
                     st.img_view.update_pan(pt, im, &canvas_rc);
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -4153,13 +4378,20 @@ unsafe fn preview_pane_wnd_proc_inner(
             let hif = pt_in_rect(&st.btn_img_fit_rect, pt);
             let him = pt_in_rect(&st.btn_img_map_rect, pt);
 
-            let new_img_hover = if matches!(st.content, PreviewContent::Image(_))
-                && pt_in_rect(&canvas_rc, pt)
-            {
-                st.img_view.inspected_px = None;
-                Some(pt)
-            } else {
-                None
+            let new_img_hover = match &st.content {
+                PreviewContent::Image(_) if pt_in_rect(&canvas_rc, pt) => {
+                    st.img_view.inspected_px = None;
+                    Some(pt)
+                }
+                PreviewContent::Video(_)
+                    if pt_in_rect(&canvas_rc, pt)
+                        && !pt_in_rect(&st.vid_hud_rc, pt)
+                        && !pt_in_rect(&st.img_view.minimap_rc, pt) =>
+                {
+                    st.img_view.inspected_px = None;
+                    Some(pt)
+                }
+                _ => None,
             };
             let img_hover_changed = new_img_hover.map(|p| (p.x, p.y))
                 != st.img_view.hover_pt.map(|p| (p.x, p.y));
@@ -4183,7 +4415,7 @@ unsafe fn preview_pane_wnd_proc_inner(
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 let owned_tip: String;
                 let (tip_key, tip_rc, tip_txt): (usize, RECT, &str) = if hil {
-                    let loupe_on_now = if let PreviewContent::Image(im) = &st.content {
+                    let loupe_on_now = if let Some(im) = visual_image(&st.content) {
                         st.img_view.is_loupe_active(im, &canvas_rc)
                     } else {
                         false
@@ -4192,11 +4424,11 @@ unsafe fn preview_pane_wnd_proc_inner(
                         10_010usize,
                         st.btn_img_loupe_rect,
                         if loupe_on_now {
-                            if st.is_zh { "像素放大镜：开启（放大自动跟随鼠标，↑↓←→ 1px / Ctrl±10px，L 或中键切换）" } else { "Pixel Loupe: ON (auto on zoom; Arrows ±1px / Ctrl±10px; L / Middle-click to toggle)" }
+                            if st.is_zh { "像素放大镜：开启（L 或中键切换）" } else { "Pixel Loupe: ON (L / Middle-click to toggle)" }
                         } else if st.is_zh {
-                            "像素放大镜：关闭（放大自动开启，或按 L / 鼠标中键立即显示）"
+                            "像素放大镜：关闭（按 L / 鼠标中键立即显示）"
                         } else {
-                            "Pixel Loupe: OFF (auto on zoom, or press L / Middle-click)"
+                            "Pixel Loupe: OFF (press L / Middle-click)"
                         },
                     )
                 } else if hi1 {
@@ -4212,11 +4444,20 @@ unsafe fn preview_pane_wnd_proc_inner(
                         if st.is_zh { "适应窗口大小 (快捷键 0 / 双击)" } else { "Fit to Window (Key 0 / Double-click)" },
                     )
                 } else if him {
+                    let is_vid = matches!(st.content, PreviewContent::Video(_));
                     (
                         10_013usize,
                         st.btn_img_map_rect,
                         if st.img_view.minimap_on {
-                            if st.is_zh { "右下角鸟瞰窗口：开启（放大超出窗口时显示，按 M 切换）" } else { "Bird's-Eye Minimap: ON (visible when zoomed past viewport, Key M)" }
+                            if is_vid {
+                                if st.is_zh { "右上角鸟瞰窗口：开启（放大超出窗口时显示，按 Shift+M 切换）" } else { "Bird's-Eye Minimap: ON (top-right when zoomed, Shift+M)" }
+                            } else if st.is_zh {
+                                "右下角鸟瞰窗口：开启（放大超出窗口时显示，按 M 切换）"
+                            } else {
+                                "Bird's-Eye Minimap: ON (visible when zoomed past viewport, Key M)"
+                            }
+                        } else if is_vid {
+                            if st.is_zh { "右上角鸟瞰窗口：关闭 (按 Shift+M 开启)" } else { "Bird's-Eye Minimap: OFF (Press Shift+M)" }
                         } else if st.is_zh {
                             "右下角鸟瞰窗口：关闭 (按 M 开启)"
                         } else {
@@ -4349,8 +4590,23 @@ unsafe fn preview_pane_wnd_proc_inner(
                         false,
                     );
                 }
-            } else if pt_in_rect(&st.vid_canvas_rc, pt) {
-                SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+            } else if let PreviewContent::Video(v) = &st.content {
+                if pt_in_rect(&st.img_view.minimap_rc, pt) {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                } else if pt_in_rect(&st.vid_hud_rc, pt) {
+                    SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                } else if pt_in_rect(&st.vid_canvas_rc, pt) {
+                    let cur_id = if st.img_view.is_loupe_active(&v.frame.image, &canvas_rc) {
+                        IDC_CROSS_ID as *const u16
+                    } else if st.img_view.is_pannable(&v.frame.image, &canvas_rc) {
+                        IDC_SIZEALL_ID as *const u16
+                    } else {
+                        IDC_HAND
+                    };
+                    SetCursor(LoadCursorW(null_mut(), cur_id));
+                } else {
+                    SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                }
                 hide_pane_tip(st);
             } else if let PreviewContent::Image(im) = &st.content {
                 if pt_in_rect(&st.img_view.minimap_rc, pt) {
@@ -4481,6 +4737,7 @@ unsafe fn preview_pane_wnd_proc_inner(
             }
             st.img_view.panning = false;
             st.img_view.minimap_dragging = false;
+            st.vid_pan_moved = false;
             st.vid_scrubbing = false;
             st.sel_dragging = false;
             0
@@ -4559,8 +4816,32 @@ unsafe fn preview_pane_wnd_proc_inner(
                 if pt_in_rect(&st_ref.vid_hud_rc, pt) {
                     return 0;
                 }
+                let frame = Arc::clone(&v.frame);
+                if pt_in_rect(&minimap_rc, pt) {
+                    let st = &mut *st_ref;
+                    st.img_view.inspected_px = None;
+                    st.img_view.minimap_dragging = true;
+                    st.img_view.pan_to_minimap_pt(pt, &frame.image, &canvas_rc);
+                    drop(st_ref);
+                    SetCapture(hwnd);
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
                 if pt_in_rect(&st_ref.vid_canvas_rc, pt) {
+                    if st_ref.img_view.is_pannable(&frame.image, &canvas_rc) {
+                        let st = &mut *st_ref;
+                        st.img_view.inspected_px = None;
+                        st.img_view.begin_pan(pt, &frame.image, &canvas_rc);
+                        st.vid_pan_moved = false;
+                        drop(st_ref);
+                        SetCapture(hwnd);
+                        SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL_ID as *const u16));
+                        InvalidateRect(hwnd, null(), 0);
+                        return 0;
+                    }
                     trigger_video_btn(&mut st_ref, 2);
+                    st_ref.vid_last_play_click = Some(Instant::now());
                     return 0;
                 }
             }
@@ -4598,6 +4879,23 @@ unsafe fn preview_pane_wnd_proc_inner(
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
                 }
+            } else if let PreviewContent::Video(v) = &st.content {
+                if pt_in_rect(&canvas_rc, pt)
+                    && !pt_in_rect(&minimap_rc, pt)
+                    && !pt_in_rect(&st.vid_hud_rc, pt)
+                {
+                    let frame = Arc::clone(&v.frame);
+                    st.img_view.toggle_fit_or_1to1(Some(pt), &frame.image, &canvas_rc);
+                    if st
+                        .vid_last_play_click
+                        .take()
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(550))
+                    {
+                        trigger_video_btn(st, 2);
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
             }
             if let Some(((lno, col), _)) = hit_test_code_pos(st, pt, false) {
                 if let PreviewContent::Code { plain_lines, .. } = &st.content {
@@ -4624,8 +4922,12 @@ unsafe fn preview_pane_wnd_proc_inner(
                     x: (lparam as i16) as i32,
                     y: ((lparam >> 16) as i16) as i32,
                 };
+                let was_vid_click = matches!(st_ref.content, PreviewContent::Video(_))
+                    && st_ref.img_view.panning
+                    && !st_ref.vid_pan_moved;
                 st_ref.img_view.minimap_dragging = false;
                 st_ref.img_view.panning = false;
+                st_ref.vid_pan_moved = false;
                 drop(st_ref);
                 ReleaseCapture();
                 let Ok(mut st_ref) = rc.try_borrow_mut() else {
@@ -4634,7 +4936,14 @@ unsafe fn preview_pane_wnd_proc_inner(
                 if st_ref.destroyed {
                     return 0;
                 }
-                st_ref.img_view.hover_pt = if pt_in_rect(&st_ref.img_view.canvas_rc, pt) {
+                if was_vid_click {
+                    trigger_video_btn(&mut st_ref, 2);
+                    st_ref.vid_last_play_click = Some(Instant::now());
+                }
+                st_ref.img_view.hover_pt = if pt_in_rect(&st_ref.img_view.canvas_rc, pt)
+                    && !pt_in_rect(&st_ref.vid_hud_rc, pt)
+                    && !pt_in_rect(&st_ref.img_view.minimap_rc, pt)
+                {
                     Some(pt)
                 } else {
                     None
@@ -4717,18 +5026,18 @@ unsafe fn preview_pane_wnd_proc_inner(
                 }
             } else if pt_in_rect(&st.btn_img_loupe_rect, pt) {
                 let canvas_rc = st.img_view.canvas_rc;
-                if let PreviewContent::Image(im) = &st.content {
+                if let Some(im) = visual_image(&st.content) {
                     st.img_view.toggle_loupe(im, &canvas_rc);
                     InvalidateRect(hwnd, null(), 0);
                 }
             } else if pt_in_rect(&st.btn_img_1to1_rect, pt) {
                 let canvas_rc = st.img_view.canvas_rc;
-                if let PreviewContent::Image(im) = &st.content {
+                if let Some(im) = visual_image(&st.content) {
                     st.img_view.set_1to1(None, im, &canvas_rc);
                     InvalidateRect(hwnd, null(), 0);
                 }
             } else if pt_in_rect(&st.btn_img_fit_rect, pt) {
-                if let PreviewContent::Image(im) = &st.content {
+                if let Some(im) = visual_image(&st.content) {
                     st.img_view.set_fit(im);
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -4758,8 +5067,11 @@ unsafe fn preview_pane_wnd_proc_inner(
                 y: ((lparam >> 16) as i16) as i32,
             };
             let canvas_rc = st.img_view.canvas_rc;
-            if let PreviewContent::Image(im) = &st.content {
-                if pt_in_rect(&canvas_rc, pt) {
+            if let Some(im) = visual_image(&st.content) {
+                if pt_in_rect(&canvas_rc, pt)
+                    && !pt_in_rect(&st.vid_hud_rc, pt)
+                    && !pt_in_rect(&st.img_view.minimap_rc, pt)
+                {
                     st.img_view.inspected_px = None;
                     st.img_view.toggle_loupe(im, &canvas_rc);
                     st.img_view.hover_pt = Some(pt);
@@ -4778,7 +5090,7 @@ unsafe fn preview_pane_wnd_proc_inner(
                     return 0;
                 }
                 hide_pane_tip(&mut st);
-                matches!(st.content, PreviewContent::Image(_))
+                matches!(st.content, PreviewContent::Image(_) | PreviewContent::Video(_))
             };
             let pt = POINT {
                 x: (lparam as i16) as i32,
@@ -4803,7 +5115,7 @@ unsafe fn preview_pane_wnd_proc_inner(
             let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
             let shift = (GetKeyState(0x10) as u16 & 0x8000) != 0;
             let alt = (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
-            if !alt && handle_video_key_inner(st, vk as u16, ctrl) {
+            if !alt && handle_video_key_inner(st, vk as u16, ctrl, shift) {
                 return 0;
             }
             if !alt && handle_image_key_inner(st, vk as u16, ctrl, shift) {
@@ -4846,7 +5158,7 @@ unsafe fn preview_pane_wnd_proc_inner(
             hide_pane_tip(st);
             let delta = ((wparam >> 16) as i16) as i32;
             let canvas_rc = st.img_view.canvas_rc;
-            if let PreviewContent::Image(im) = &st.content {
+            if let Some(im) = visual_image(&st.content) {
                 let mut pt = POINT {
                     x: (lparam as i16) as i32,
                     y: ((lparam >> 16) as i16) as i32,
@@ -4862,7 +5174,14 @@ unsafe fn preview_pane_wnd_proc_inner(
                 };
                 st.img_view.inspected_px = None;
                 st.img_view.zoom_at_point(anchor, delta, im, &canvas_rc);
-                st.img_view.hover_pt = if pt_in_rect(&canvas_rc, pt) { Some(pt) } else { None };
+                st.img_view.hover_pt = if pt_in_rect(&canvas_rc, pt)
+                    && !pt_in_rect(&st.vid_hud_rc, pt)
+                    && !pt_in_rect(&st.img_view.minimap_rc, pt)
+                {
+                    Some(pt)
+                } else {
+                    None
+                };
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
@@ -5055,7 +5374,7 @@ unsafe fn dispatch_builtin_preview(st: &mut PaneState, gen: u64) {
         st.video_ctrl.open(
             gen,
             path,
-            max_dim.min(960),
+            max_dim.clamp(960, 1920),
             st.vid_muted,
             st.vid_speed,
         );
@@ -5340,6 +5659,8 @@ impl PreviewPane {
                 vid_scrubbing: false,
                 vid_last_scrub_send: Instant::now(),
                 vid_scrub_preview_hns: None,
+                vid_pan_moved: false,
+                vid_last_play_click: None,
                 bb_dc: null_mut(),
                 bb_bmp: null_mut(),
                 bb_old: null_mut(),
@@ -5803,7 +6124,7 @@ impl PreviewPane {
             .is_some_and(|st| matches!(st.content, PreviewContent::Video(_)))
     }
 
-    pub fn handle_video_key(&mut self, vk: u16, ctrl: bool) -> bool {
+    pub fn handle_video_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
         unsafe {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return false;
@@ -5811,7 +6132,7 @@ impl PreviewPane {
             if st.destroyed {
                 return false;
             }
-            handle_video_key_inner(&mut st, vk, ctrl)
+            handle_video_key_inner(&mut st, vk, ctrl, shift)
         }
     }
 
@@ -5821,6 +6142,22 @@ impl PreviewPane {
             .ok()
             .filter(|st| !st.destroyed)
             .is_some_and(|st| matches!(st.content, PreviewContent::Image(_)))
+    }
+
+    pub fn is_previewing_path(&self, path: &Path) -> bool {
+        let target = lighthing_core::overlay::normalize_win_path(&path.to_string_lossy());
+        if target.is_empty() {
+            return false;
+        }
+        self.state
+            .try_borrow()
+            .ok()
+            .filter(|st| !st.destroyed)
+            .and_then(|st| st.current_path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+            .is_some_and(|cur| {
+                let cur_norm = lighthing_core::overlay::normalize_win_path(&cur);
+                cur_norm.eq_ignore_ascii_case(&target)
+            })
     }
 
     pub fn handle_image_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
@@ -5856,6 +6193,10 @@ impl PreviewPane {
                     if gen != cur_gen || st.current_path.as_deref() != Some(path.as_path()) {
                         return;
                     }
+                    st.img_view.reset_for_new_image();
+                    st.img_view.loupe_mode = LoupeMode::ForceOff;
+                    st.vid_pan_moved = false;
+                    st.vid_last_play_click = None;
                     st.content = PreviewContent::Video(VideoViewState {
                         meta,
                         frame,
