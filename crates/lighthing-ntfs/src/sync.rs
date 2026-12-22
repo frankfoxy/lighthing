@@ -14,7 +14,8 @@ use lighthing_core::filter::CompiledExclude;
 use lighthing_core::overlay::{
     normalize_win_path, split_parent_and_name, SharedOverlay,
 };
-use lighthing_core::{trim_process_heap_thorough, HybridEngine, IndexWal};
+use lighthing_core::{trim_process_heap_thorough, DriveDirBaseSummary, HybridEngine, IndexWal};
+use rayon::prelude::*;
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetSystemTimes, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
@@ -30,11 +31,15 @@ use crate::usn::{
 use crate::volumes::is_ntfs_admin_available;
 use crate::walk::{
     list_dir_win32, query_dir_mtime_ctime_win32, walk_subtree_single_thread, WalkdirSource,
+    Win32DirItem,
 };
 use crate::watcher::{DirChangeWatcher, FsChangeEvent, FsChangeKind};
 
 const MAX_PENDING_PATHS: usize = 100_000;
-const RENAMED_DIR_CHILD_WALK_CAP: usize = 2_000;
+const DIR_CHILD_WALK_CAP: usize = 50_000;
+const OVERFLOW_SETTLE_SECS: u64 = 2;
+const OVERFLOW_RETRY_SECS: u64 = 15;
+const MFT_AUDIT_INTERVAL_SECS: u64 = 24 * 3600;
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[inline]
@@ -204,7 +209,7 @@ impl Default for SyncSnapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StructAction {
-    Upsert { is_renamed_new: bool, fresh_create: bool },
+    Upsert { walk_children: bool, fresh_create: bool },
     Remove,
 }
 
@@ -212,6 +217,26 @@ struct PendingModify {
     full_path: String,
     first_seen: Instant,
     last_seen: Instant,
+}
+
+struct PendingOverflowRoot {
+    root: PathBuf,
+    ready_at: Instant,
+    force_mft_diff: bool,
+}
+
+fn drive_letter_from_any_path(path: &Path) -> Option<char> {
+    if let Some(d) = extract_drive_root_letter(path) {
+        return Some(d);
+    }
+    let s = path.to_string_lossy();
+    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let b = clean.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some((b[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -237,6 +262,9 @@ struct SyncCoordinatorCore {
     struct_pending: HashMap<String, (String, StructAction)>,
     modify_pending: HashMap<String, PendingModify>,
     flushed_live_keys: HashSet<(u64, u64)>,
+    overflow_pending_roots: HashMap<String, PendingOverflowRoot>,
+    overflow_blocked_drives: HashSet<char>,
+    overflow_gen: HashMap<char, u64>,
     struct_rate_window: VecDeque<Instant>,
     modify_rate_window: VecDeque<Instant>,
     last_struct_flush: Instant,
@@ -252,7 +280,7 @@ struct SyncCoordinatorCore {
 struct FlushedOp {
     full_path: String,
     is_remove: bool,
-    is_renamed_new: bool,
+    walk_children: bool,
 }
 
 impl SyncCoordinatorCore {
@@ -272,6 +300,9 @@ impl SyncCoordinatorCore {
             struct_pending: HashMap::new(),
             modify_pending: HashMap::new(),
             flushed_live_keys: HashSet::new(),
+            overflow_pending_roots: HashMap::new(),
+            overflow_blocked_drives: HashSet::new(),
+            overflow_gen: HashMap::new(),
             struct_rate_window: VecDeque::with_capacity(512),
             modify_rate_window: VecDeque::with_capacity(512),
             last_struct_flush: now,
@@ -289,6 +320,116 @@ impl SyncCoordinatorCore {
         self.flushed_live_keys.shrink_to_fit();
         self.maybe_shrink_pending();
         self.maybe_shrink_rate_windows();
+    }
+
+    fn record_overflow_root(
+        &mut self,
+        root: PathBuf,
+        now: Instant,
+        force_mft_diff: bool,
+        immediate: bool,
+    ) {
+        let key = normalize_win_path(&root.to_string_lossy()).to_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let stored_root = match extract_drive_root_letter(&root) {
+            Some(d) => PathBuf::from(format!("{d}:\\")),
+            None => root,
+        };
+        let ready_at = if immediate {
+            now
+        } else {
+            now + Duration::from_secs(OVERFLOW_SETTLE_SECS)
+        };
+        if let Some(existing) = self.overflow_pending_roots.get_mut(&key) {
+            existing.ready_at = if immediate {
+                existing.ready_at.min(ready_at)
+            } else {
+                existing.ready_at.max(ready_at)
+            };
+            existing.force_mft_diff |= force_mft_diff;
+        } else {
+            self.overflow_pending_roots.insert(
+                key,
+                PendingOverflowRoot {
+                    root: stored_root.clone(),
+                    ready_at,
+                    force_mft_diff,
+                },
+            );
+        }
+        if let Some(drive) = drive_letter_from_any_path(&stored_root) {
+            self.overflow_blocked_drives.insert(drive);
+            let g = self.overflow_gen.entry(drive).or_insert(0);
+            *g = g.wrapping_add(1);
+        }
+    }
+
+    fn has_pending_overflow_for_drive(&self, drive: char) -> bool {
+        let up = drive.to_ascii_uppercase();
+        self.overflow_pending_roots
+            .values()
+            .any(|v| drive_letter_from_any_path(&v.root) == Some(up))
+    }
+
+    fn take_settled_overflow_roots(&mut self, now: Instant) -> Vec<(PathBuf, bool, Option<char>, u64)> {
+        let ready_keys: Vec<String> = self
+            .overflow_pending_roots
+            .iter()
+            .filter(|(_, v)| now >= v.ready_at)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::with_capacity(ready_keys.len());
+        for k in ready_keys {
+            if let Some(item) = self.overflow_pending_roots.remove(&k) {
+                let drv = drive_letter_from_any_path(&item.root);
+                let g = drv
+                    .and_then(|d| self.overflow_gen.get(&d).copied())
+                    .unwrap_or(0);
+                out.push((item.root, item.force_mft_diff, drv, g));
+            }
+        }
+        out
+    }
+
+    fn requeue_failed_overflow_root(
+        &mut self,
+        root: PathBuf,
+        force_mft_diff: bool,
+        now: Instant,
+    ) {
+        let key = normalize_win_path(&root.to_string_lossy()).to_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let ready_at = now + Duration::from_secs(OVERFLOW_RETRY_SECS);
+        if let Some(existing) = self.overflow_pending_roots.get_mut(&key) {
+            existing.force_mft_diff |= force_mft_diff;
+        } else {
+            self.overflow_pending_roots.insert(
+                key,
+                PendingOverflowRoot {
+                    root: root.clone(),
+                    ready_at,
+                    force_mft_diff,
+                },
+            );
+        }
+        if let Some(drive) = drive_letter_from_any_path(&root) {
+            self.overflow_blocked_drives.insert(drive);
+        }
+    }
+
+    fn clear_drive_block_if_current(&mut self, drive: char, dispatch_gen: u64) -> bool {
+        let up = drive.to_ascii_uppercase();
+        let cur_gen = self.overflow_gen.get(&up).copied().unwrap_or(0);
+        if cur_gen == dispatch_gen && !self.has_pending_overflow_for_drive(up) {
+            self.overflow_blocked_drives.remove(&up);
+            true
+        } else {
+            false
+        }
     }
 
     fn maybe_shrink_pending(&mut self) {
@@ -355,6 +496,7 @@ impl SyncCoordinatorCore {
         match ev.kind {
             FsChangeKind::Overflow => {
                 self.overflow_count += 1;
+                self.record_overflow_root(PathBuf::from(&clean), now, false, false);
             }
             FsChangeKind::Modified => {
                 self.modify_rate_window.push_back(now);
@@ -384,11 +526,10 @@ impl SyncCoordinatorCore {
             FsChangeKind::Added | FsChangeKind::RenamedNew => {
                 self.struct_rate_window.push_back(now);
                 self.modify_pending.remove(&key);
-                let is_ren = ev.kind == FsChangeKind::RenamedNew;
                 if let Some((_, prev)) = self.struct_pending.get_mut(&key) {
                     let was_fresh = matches!(prev, StructAction::Upsert { fresh_create: true, .. });
                     *prev = StructAction::Upsert {
-                        is_renamed_new: is_ren,
+                        walk_children: true,
                         fresh_create: was_fresh,
                     };
                     self.coalesced_saved += 1;
@@ -400,7 +541,7 @@ impl SyncCoordinatorCore {
                         (
                             clean,
                             StructAction::Upsert {
-                                is_renamed_new: is_ren,
+                                walk_children: true,
                                 fresh_create,
                             },
                         ),
@@ -495,9 +636,9 @@ impl SyncCoordinatorCore {
             return (phase, Vec::new());
         }
         let struct_interval = if throttled {
-            Duration::from_millis(2000)
+            Duration::from_millis(600)
         } else {
-            Duration::from_millis(250)
+            Duration::from_millis(80)
         };
 
         let mut flushed = Vec::new();
@@ -508,14 +649,14 @@ impl SyncCoordinatorCore {
             did_flush = true;
             for (key, (path, act)) in self.struct_pending.drain() {
                 match act {
-                    StructAction::Upsert { is_renamed_new, .. } => {
+                    StructAction::Upsert { walk_children, .. } => {
                         if self.flushed_live_keys.len() < 65_536 {
                             self.flushed_live_keys.insert(path_key_hash128(&key));
                         }
                         flushed.push(FlushedOp {
                             full_path: path,
                             is_remove: false,
-                            is_renamed_new,
+                            walk_children,
                         });
                     }
                     StructAction::Remove => {
@@ -523,7 +664,7 @@ impl SyncCoordinatorCore {
                         flushed.push(FlushedOp {
                             full_path: path,
                             is_remove: true,
-                            is_renamed_new: false,
+                            walk_children: false,
                         });
                     }
                 }
@@ -553,7 +694,7 @@ impl SyncCoordinatorCore {
                 flushed.push(FlushedOp {
                     full_path: pm.full_path,
                     is_remove: false,
-                    is_renamed_new: false,
+                    walk_children: false,
                 });
             }
         }
@@ -569,6 +710,7 @@ pub struct LiveSyncHandle {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     reset_live_keys_flag: Arc<AtomicBool>,
+    reconcile_after_swap_flag: Arc<AtomicBool>,
     busy_override: Arc<RwLock<Option<SyncPhase>>>,
     rebuild_scanned: Arc<AtomicU64>,
     snapshot: Arc<RwLock<SyncSnapshot>>,
@@ -662,11 +804,14 @@ impl LiveSyncHandle {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let paused_flag = Arc::new(AtomicBool::new(false));
         let reset_live_keys_flag = Arc::new(AtomicBool::new(false));
+        let reconcile_after_swap_flag = Arc::new(AtomicBool::new(false));
         let busy_override = Arc::new(RwLock::new(None));
         let rebuild_scanned = Arc::new(AtomicU64::new(0));
         let recent_changes = Arc::new(Mutex::new((Vec::new(), false)));
         let catchup_active = Arc::new(AtomicBool::new(usn_cursor_path.is_some()));
         let caught_up_drives = Arc::new(Mutex::new(HashSet::<char>::new()));
+        let overflow_blocked_drives = Arc::new(Mutex::new(HashSet::<char>::new()));
+        let overflow_gen_shared = Arc::new(Mutex::new(HashMap::<char, u64>::new()));
         let cursor_file_lock = Arc::new(Mutex::new(()));
         let catchup_summary = Arc::new(Mutex::new(CatchupSummary {
             running: usn_cursor_path.is_some(),
@@ -696,6 +841,7 @@ impl LiveSyncHandle {
             let stop_bg = Arc::clone(&stop_flag);
             let catchup_bg = Arc::clone(&catchup_active);
             let caught_drives_bg = Arc::clone(&caught_up_drives);
+            let ov_blocked_bg = Arc::clone(&overflow_blocked_drives);
             let cur_lock_bg = Arc::clone(&cursor_file_lock);
             let summary_bg = Arc::clone(&catchup_summary);
             let cseq_bg = Arc::clone(&catchup_seq);
@@ -718,6 +864,7 @@ impl LiveSyncHandle {
                         &stop_bg,
                         &catchup_bg,
                         &caught_drives_bg,
+                        &ov_blocked_bg,
                         &cur_lock_bg,
                         &summary_bg,
                         &cseq_bg,
@@ -736,29 +883,37 @@ impl LiveSyncHandle {
         let stop_bg = Arc::clone(&stop_flag);
         let pause_bg = Arc::clone(&paused_flag);
         let reset_keys_bg = Arc::clone(&reset_live_keys_flag);
+        let reconcile_swap_bg = Arc::clone(&reconcile_after_swap_flag);
         let busy_bg = Arc::clone(&busy_override);
         let scanned_bg = Arc::clone(&rebuild_scanned);
         let snap_bg = Arc::clone(&snapshot);
         let changes_bg = Arc::clone(&recent_changes);
         let catchup_bg = Arc::clone(&catchup_active);
         let caught_drives_bg = Arc::clone(&caught_up_drives);
+        let ov_blocked_bg = Arc::clone(&overflow_blocked_drives);
+        let ov_gen_bg = Arc::clone(&overflow_gen_shared);
         let cur_lock_bg = Arc::clone(&cursor_file_lock);
         let summary_bg = Arc::clone(&catchup_summary);
         let cseq_bg = Arc::clone(&catchup_seq);
+        let roots_coord = active_roots;
 
         let jh = thread::spawn(move || {
             run_coordinator_loop(
                 watcher_box(watcher),
                 rx,
+                roots_coord,
                 stop_bg,
                 pause_bg,
                 reset_keys_bg,
+                reconcile_swap_bg,
                 busy_bg,
                 scanned_bg,
                 snap_bg,
                 changes_bg,
                 catchup_bg,
                 caught_drives_bg,
+                ov_blocked_bg,
+                ov_gen_bg,
                 cur_lock_bg,
                 summary_bg,
                 cseq_bg,
@@ -778,6 +933,7 @@ impl LiveSyncHandle {
             stop_flag,
             paused_flag,
             reset_live_keys_flag,
+            reconcile_after_swap_flag,
             busy_override,
             rebuild_scanned,
             snapshot,
@@ -810,6 +966,16 @@ impl LiveSyncHandle {
     /// Signals the background sync coordinator to clear its live key cache and
     /// compact any high-water pending hash tables after a base index hot-swap.
     pub fn notify_base_swapped(&self) {
+        self.notify_base_swapped_ex(false);
+    }
+
+    /// Signals a base index hot-swap. When `reconcile_post_swap` is true, skips
+    /// advancing USN cursors over the pre-swap window and reconciles `active_roots`
+    /// from the saved pre-swap cursors in the background.
+    pub fn notify_base_swapped_ex(&self, reconcile_post_swap: bool) {
+        if reconcile_post_swap {
+            self.reconcile_after_swap_flag.store(true, Ordering::Release);
+        }
         self.reset_live_keys_flag.store(true, Ordering::Release);
     }
 
@@ -849,19 +1015,24 @@ fn watcher_box(w: DirChangeWatcher) -> DirChangeWatcher {
     w
 }
 
+#[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
 fn run_coordinator_loop(
     mut watcher: DirChangeWatcher,
     rx: Receiver<FsChangeEvent>,
+    active_roots: Vec<PathBuf>,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     reset_live_keys_flag: Arc<AtomicBool>,
+    reconcile_after_swap_flag: Arc<AtomicBool>,
     busy_override: Arc<RwLock<Option<SyncPhase>>>,
     rebuild_scanned: Arc<AtomicU64>,
     snapshot: Arc<RwLock<SyncSnapshot>>,
     recent_changes: Arc<Mutex<(Vec<ChangedItem>, bool)>>,
     catchup_active: Arc<AtomicBool>,
     caught_up_drives: Arc<Mutex<HashSet<char>>>,
+    shared_overflow_blocked: Arc<Mutex<HashSet<char>>>,
+    shared_overflow_gen: Arc<Mutex<HashMap<char, u64>>>,
     cursor_file_lock: Arc<Mutex<()>>,
     catchup_summary: Arc<Mutex<CatchupSummary>>,
     catchup_seq: Arc<AtomicU64>,
@@ -893,16 +1064,75 @@ fn run_coordinator_loop(
     let mut dirty_since_trim = false;
     let mut rayon_dirty = false;
     let mut last_heap_trim = start_now;
+    let recovery_in_flight = Arc::new(AtomicBool::new(false));
+    let recovery_results: Arc<Mutex<Vec<(PathBuf, bool, Option<char>, u64, bool)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let mut recovery_thread: Option<JoinHandle<()>> = None;
+
+    let sync_shared_overflow = |core_ref: &SyncCoordinatorCore| {
+        {
+            let mut blk = shared_overflow_blocked.lock().unwrap();
+            *blk = core_ref.overflow_blocked_drives.clone();
+        }
+        {
+            let mut gm = shared_overflow_gen.lock().unwrap();
+            for (&d, &g) in &core_ref.overflow_gen {
+                gm.insert(d, g);
+            }
+        }
+    };
 
     while !stop_flag.load(Ordering::Relaxed) {
+        if !recovery_in_flight.load(Ordering::Acquire) {
+            let done_batch: Vec<(PathBuf, bool, Option<char>, u64, bool)> = {
+                let mut g = recovery_results.lock().unwrap();
+                std::mem::take(&mut *g)
+            };
+            if !done_batch.is_empty() {
+                if let Some(j) = recovery_thread.take() {
+                    let _ = j.join();
+                }
+                let done_now = Instant::now();
+                for (root, force_mft, drv_opt, dispatch_gen, succeeded) in done_batch {
+                    if let Some(drv) = drv_opt {
+                        if succeeded {
+                            if core.clear_drive_block_if_current(drv, dispatch_gen) {
+                                caught_up_drives.lock().unwrap().insert(drv);
+                            }
+                        } else if core.overflow_gen.get(&drv).copied().unwrap_or(0) == dispatch_gen
+                        {
+                            core.requeue_failed_overflow_root(root, force_mft, done_now);
+                        }
+                    } else if !succeeded {
+                        core.requeue_failed_overflow_root(root, force_mft, done_now);
+                    }
+                }
+                sync_shared_overflow(&core);
+            }
+        }
+
         if reset_live_keys_flag.swap(false, Ordering::AcqRel) {
+            let do_reconcile = reconcile_after_swap_flag.swap(false, Ordering::AcqRel);
             core.reset_after_base_swap();
             lighthing_core::trim_process_heap();
             dirty_since_trim = false;
             rayon_dirty = false;
             last_heap_trim = Instant::now();
-            if let Some(ref cpath) = usn_cursor_path {
-                checkpoint_usn_cursors(cpath, &caught_up_drives, &cursor_file_lock, &engine);
+            if do_reconcile {
+                let now_r = Instant::now();
+                for root in &active_roots {
+                    core.record_overflow_root(root.clone(), now_r, false, true);
+                }
+                sync_shared_overflow(&core);
+                cursor_dirty = false;
+            } else if let Some(ref cpath) = usn_cursor_path {
+                checkpoint_usn_cursors(
+                    cpath,
+                    &caught_up_drives,
+                    &shared_overflow_blocked,
+                    &cursor_file_lock,
+                    &engine,
+                );
                 last_cursor_save = Instant::now();
                 cursor_dirty = false;
             }
@@ -910,9 +1140,13 @@ fn run_coordinator_loop(
         let had_events = match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(first) => {
                 let now = Instant::now();
+                let prev_ov = core.overflow_count;
                 core.ingest(first, now);
                 while let Ok(more) = rx.try_recv() {
                     core.ingest(more, now);
+                }
+                if core.overflow_count != prev_ov {
+                    sync_shared_overflow(&core);
                 }
                 true
             }
@@ -951,13 +1185,73 @@ fn run_coordinator_loop(
         let mut changed_items = Vec::new();
         if !ops.is_empty() {
             let use_bg_prio = calc_phase == SyncPhase::Throttled;
-            let (items, used_rayon) =
+            let (items, used_rayon, truncated_dirs) =
                 apply_flushed_ops(&ops, &engine, &overlay, &wal, &filter, use_bg_prio);
             changed_items = items;
             dirty_since_trim = true;
             rayon_dirty |= used_rayon;
             if !changed_items.is_empty() {
                 cursor_dirty = true;
+            }
+            if !truncated_dirs.is_empty() {
+                for tdir in truncated_dirs {
+                    core.record_overflow_root(tdir, now, true, false);
+                }
+                sync_shared_overflow(&core);
+            }
+        }
+
+        if !effective_pause
+            && !catchup_active.load(Ordering::Relaxed)
+            && !recovery_in_flight.load(Ordering::Acquire)
+            && core.struct_pending.is_empty()
+            && !core.overflow_pending_roots.is_empty()
+        {
+            let batch = core.take_settled_overflow_roots(now);
+            if !batch.is_empty() {
+                if let Some(j) = recovery_thread.take() {
+                    let _ = j.join();
+                }
+                recovery_in_flight.store(true, Ordering::Release);
+                let in_flight_bg = Arc::clone(&recovery_in_flight);
+                let results_bg = Arc::clone(&recovery_results);
+                let stop_bg = Arc::clone(&stop_flag);
+                let ov_gen_bg = Arc::clone(&shared_overflow_gen);
+                let cur_lock_bg = Arc::clone(&cursor_file_lock);
+                let cpath_bg = usn_cursor_path.clone();
+                let ignore_bg = ignore_dir.clone();
+                let eng_bg = Arc::clone(&engine);
+                let ov_bg = Arc::clone(&overlay);
+                let wal_bg = Arc::clone(&wal);
+                let filter_bg = filter.clone();
+                let gate_bg = priority_gate.clone();
+                let changes_bg = Arc::clone(&recent_changes);
+                let on_chg_bg = Arc::clone(&on_change);
+                recovery_thread = thread::Builder::new()
+                    .name("live-overflow-reconcile".to_string())
+                    .spawn(move || {
+                        run_overflow_reconcile(
+                            batch,
+                            cpath_bg.as_deref(),
+                            ignore_bg.as_deref(),
+                            &stop_bg,
+                            &ov_gen_bg,
+                            &cur_lock_bg,
+                            &eng_bg,
+                            &ov_bg,
+                            &wal_bg,
+                            &filter_bg,
+                            gate_bg.as_deref(),
+                            &changes_bg,
+                            &*on_chg_bg,
+                            &results_bg,
+                            &in_flight_bg,
+                        );
+                    })
+                    .ok();
+                if recovery_thread.is_none() {
+                    recovery_in_flight.store(false, Ordering::Release);
+                }
             }
         }
 
@@ -984,7 +1278,13 @@ fn run_coordinator_loop(
             && now.duration_since(last_cursor_save) >= Duration::from_secs(30)
         {
             if let Some(ref cpath) = usn_cursor_path {
-                checkpoint_usn_cursors(cpath, &caught_up_drives, &cursor_file_lock, &engine);
+                checkpoint_usn_cursors(
+                    cpath,
+                    &caught_up_drives,
+                    &shared_overflow_blocked,
+                    &cursor_file_lock,
+                    &engine,
+                );
             }
             last_cursor_save = now;
             cursor_dirty = false;
@@ -1042,8 +1342,17 @@ fn run_coordinator_loop(
     }
 
     watcher.stop();
+    if let Some(j) = recovery_thread.take() {
+        let _ = j.join();
+    }
     if let Some(ref cpath) = usn_cursor_path {
-        checkpoint_usn_cursors(cpath, &caught_up_drives, &cursor_file_lock, &engine);
+        checkpoint_usn_cursors(
+            cpath,
+            &caught_up_drives,
+            &shared_overflow_blocked,
+            &cursor_file_lock,
+            &engine,
+        );
     }
 }
 
@@ -1078,7 +1387,7 @@ fn apply_flushed_ops(
     wal: &Mutex<IndexWal>,
     filter: &CompiledExclude,
     bg_io_prio: bool,
-) -> (Vec<ChangedItem>, bool) {
+) -> (Vec<ChangedItem>, bool, Vec<PathBuf>) {
     struct BgPrioGuard(bool);
     impl Drop for BgPrioGuard {
         fn drop(&mut self) {
@@ -1091,7 +1400,93 @@ fn apply_flushed_ops(
     }
 
     // Phase 1 (ZERO locks held): run all blocking metadata & Walkdir disk I/O offline.
+    let prepare_one = |op: &FlushedOp| -> (Vec<PreparedOp>, Vec<PathBuf>) {
+        let mut local_ops = Vec::new();
+        let mut local_trunc = Vec::new();
+        if op.is_remove {
+            local_ops.push(PreparedOp::Remove {
+                full_path: op.full_path.clone(),
+            });
+            return (local_ops, local_trunc);
+        }
+        let path = Path::new(&op.full_path);
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let is_dir = meta.is_dir();
+                let (_, name) = split_parent_and_name(&op.full_path);
+                let hidden_sys = win_hidden_or_system(&meta);
+                if !filter.allows_entry(&op.full_path, &name, is_dir, hidden_sys) {
+                    return (local_ops, local_trunc);
+                }
+                let size = if is_dir { None } else { Some(meta.len()) };
+                let mtime_sec = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+                let op_norm = normalize_win_path(&op.full_path);
+                local_ops.push(PreparedOp::Upsert {
+                    full_path: op.full_path.clone(),
+                    is_dir,
+                    size,
+                    mtime_sec,
+                });
+                if is_dir && op.walk_children {
+                    // `WalkdirSource` canonicalizes 8.3 short names (e.g. `FRANKF~1` -> `frankfoxy`),
+                    // which would mismatch the watched prefix used by subsequent `Remove`/`Rename` events.
+                    let canon_prefix = if op_norm.contains('~') {
+                        fs::canonicalize(path)
+                            .ok()
+                            .map(|c| normalize_win_path(&c.to_string_lossy()))
+                            .filter(|cp| !cp.is_empty() && !cp.eq_ignore_ascii_case(&op_norm))
+                    } else {
+                        None
+                    };
+                    if let Ok(mut children) =
+                        WalkdirSource::new(path).enumerate_with_filter(filter, None, None)
+                    {
+                        if children.len() > DIR_CHILD_WALK_CAP {
+                            local_trunc.push(PathBuf::from(&op_norm));
+                        }
+                        for child in children.drain(..).take(DIR_CHILD_WALK_CAP) {
+                            let child_norm = normalize_win_path(&child.full_path);
+                            let rebased = if let Some(ref cp) = canon_prefix {
+                                if child_norm.eq_ignore_ascii_case(cp) {
+                                    op_norm.clone()
+                                } else if child_norm.len() > cp.len()
+                                    && child_norm.is_char_boundary(cp.len())
+                                    && child_norm[..cp.len()].eq_ignore_ascii_case(cp)
+                                    && child_norm.as_bytes()[cp.len()] == b'\\'
+                                {
+                                    format!("{op_norm}{}", &child_norm[cp.len()..])
+                                } else {
+                                    child.full_path
+                                }
+                            } else {
+                                child.full_path
+                            };
+                            local_ops.push(PreparedOp::Upsert {
+                                full_path: rebased,
+                                is_dir: child.is_dir,
+                                size: child.size,
+                                mtime_sec: child.mtime_sec,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                local_ops.push(PreparedOp::Remove {
+                    full_path: op.full_path.clone(),
+                });
+            }
+        }
+        (local_ops, local_trunc)
+    };
+
     let mut prepared = Vec::with_capacity(ops.len());
+    let mut seen_upserts: HashSet<String> = HashSet::new();
+    let mut truncated_dirs: Vec<PathBuf> = Vec::new();
     {
         if bg_io_prio {
             unsafe {
@@ -1099,59 +1494,39 @@ fn apply_flushed_ops(
             }
         }
         let _bg_guard = BgPrioGuard(bg_io_prio);
-        for op in ops {
-            if op.is_remove {
-                prepared.push(PreparedOp::Remove {
-                    full_path: op.full_path.clone(),
-                });
-                continue;
-            }
-            let path = Path::new(&op.full_path);
-            match fs::symlink_metadata(path) {
-                Ok(meta) => {
-                    let is_dir = meta.is_dir();
-                    let (_, name) = split_parent_and_name(&op.full_path);
-                    let hidden_sys = win_hidden_or_system(&meta);
-                    if !filter.allows_entry(&op.full_path, &name, is_dir, hidden_sys) {
-                        continue;
-                    }
-                    let size = if is_dir { None } else { Some(meta.len()) };
-                    let mtime_sec = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
-                    prepared.push(PreparedOp::Upsert {
-                        full_path: op.full_path.clone(),
+        let results: Vec<(Vec<PreparedOp>, Vec<PathBuf>)> = if ops.len() >= 16 {
+            ops.par_iter().map(prepare_one).collect()
+        } else {
+            ops.iter().map(prepare_one).collect()
+        };
+        for (local_ops, local_trunc) in results {
+            truncated_dirs.extend(local_trunc);
+            for pop in local_ops {
+                match pop {
+                    PreparedOp::Upsert {
+                        full_path,
                         is_dir,
                         size,
                         mtime_sec,
-                    });
-                    if is_dir && op.is_renamed_new {
-                        if let Ok(mut children) =
-                            WalkdirSource::new(path).enumerate_with_filter(filter, None, None)
-                        {
-                            for child in children.drain(..).take(RENAMED_DIR_CHILD_WALK_CAP) {
-                                prepared.push(PreparedOp::Upsert {
-                                    full_path: child.full_path,
-                                    is_dir: child.is_dir,
-                                    size: child.size,
-                                    mtime_sec: child.mtime_sec,
-                                });
-                            }
+                    } => {
+                        let key = normalize_win_path(&full_path).to_lowercase();
+                        if seen_upserts.insert(key) {
+                            prepared.push(PreparedOp::Upsert {
+                                full_path,
+                                is_dir,
+                                size,
+                                mtime_sec,
+                            });
                         }
                     }
-                }
-                Err(_) => {
-                    prepared.push(PreparedOp::Remove {
-                        full_path: op.full_path.clone(),
-                    });
+                    rem => prepared.push(rem),
                 }
             }
         }
     }
 
-    apply_prepared_ops_ex(prepared, engine, overlay, wal)
+    let (items, used_rayon) = apply_prepared_ops_ex(prepared, engine, overlay, wal);
+    (items, used_rayon, truncated_dirs)
 }
 
 fn apply_prepared_ops(
@@ -1650,29 +2025,39 @@ fn push_recent_changes(
     }
 }
 
-fn update_usn_cursor_for_drive(
+fn update_usn_cursor_and_audit_for_drive(
     cursor_path: &Path,
     lock: &Mutex<()>,
     engine: &RwLock<HybridEngine>,
     cursor: UsnVolumeCursor,
+    audited_unix_sec: Option<u64>,
 ) {
     let _g = lock.lock().unwrap();
     let sig = engine.read().unwrap().snapshot_signature();
     let mut store = UsnCursorStore::load(cursor_path).unwrap_or_default();
     store.base_sig = sig;
-    store.cursors.insert(cursor.drive.to_ascii_uppercase(), cursor);
+    let drv = cursor.drive.to_ascii_uppercase();
+    store.cursors.insert(drv, cursor);
+    if let Some(ts) = audited_unix_sec {
+        store.mark_audited(drv, ts);
+    }
     let _ = store.save_atomic(cursor_path);
 }
 
 fn checkpoint_usn_cursors(
     cursor_path: &Path,
     caught_up_drives: &Mutex<HashSet<char>>,
+    overflow_blocked_drives: &Mutex<HashSet<char>>,
     lock: &Mutex<()>,
     engine: &RwLock<HybridEngine>,
 ) {
     let drives: Vec<char> = {
         let g = caught_up_drives.lock().unwrap();
-        g.iter().copied().collect()
+        let blk = overflow_blocked_drives.lock().unwrap();
+        g.iter()
+            .copied()
+            .filter(|d| !blk.contains(&d.to_ascii_uppercase()))
+            .collect()
     };
     if drives.is_empty() {
         return;
@@ -1772,7 +2157,7 @@ fn reconcile_changed_dirs_ex(
     let mut all_changed = Vec::new();
     let mut walked_new_dirs: HashSet<String> = HashSet::new();
 
-    for raw_chunk in deduped.chunks(1024) {
+    for raw_chunk in deduped.chunks(4096) {
         if !wait_while_search_busy(stop, priority_gate) {
             break;
         }
@@ -1840,6 +2225,35 @@ fn reconcile_changed_dirs_ex(
             }
         }
 
+        // Prefetch directory listings in parallel (zero engine/overlay locks held).
+        let mut listings: Vec<Option<io::Result<Vec<Win32DirItem>>>> = if chunk.len() >= 8 {
+            chunk
+                .par_iter()
+                .map(|dir_clean| {
+                    if stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                        || is_covered_by_walked(&dir_clean.to_lowercase(), &walked_new_dirs)
+                    {
+                        return None;
+                    }
+                    let fs_path = fs_dir_path(dir_clean);
+                    Some(list_dir_win32(fs_path.as_ref()))
+                })
+                .collect()
+        } else {
+            chunk
+                .iter()
+                .map(|dir_clean| {
+                    if stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                        || is_covered_by_walked(&dir_clean.to_lowercase(), &walked_new_dirs)
+                    {
+                        return None;
+                    }
+                    let fs_path = fs_dir_path(dir_clean);
+                    Some(list_dir_win32(fs_path.as_ref()))
+                })
+                .collect()
+        };
+
         let mut prepared: Vec<KnownPreparedOp> = Vec::new();
         for (slot, dir_clean) in chunk.iter().enumerate() {
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -1849,8 +2263,11 @@ fn reconcile_changed_dirs_ex(
             if is_covered_by_walked(&dir_low, &walked_new_dirs) {
                 continue;
             }
+            let Some(list_res) = listings[slot].take() else {
+                continue;
+            };
             let fs_path = fs_dir_path(dir_clean);
-            let items = match list_dir_win32(fs_path.as_ref()) {
+            let items = match list_res {
                 Ok(list) => list,
                 Err(_) => {
                     if !Path::new(fs_path.as_ref()).exists() {
@@ -2165,12 +2582,313 @@ fn reconcile_root_since_timestamp(
     !stop.load(Ordering::Relaxed)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_mft_dir_diff_for_drive(
+    drive: char,
+    cutoff_unix_sec: u64,
+    equal_probe_limit: usize,
+    precomputed_summary: Option<DriveDirBaseSummary>,
+    ignore_lower: Option<&str>,
+    stop: &AtomicBool,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+    filter: &CompiledExclude,
+    priority_gate: Option<&SearchPriorityGate>,
+    on_batch: &dyn Fn(Vec<ChangedItem>),
+) -> Option<(usize, usize, UsnVolumeCursor)> {
+    let ov_snap = overlay.snapshot();
+    let base_summary = match precomputed_summary {
+        Some(s) => s,
+        None => {
+            let now_u32 = now_unix_sec().min(u32::MAX as u64) as u32;
+            let eng = engine.read().unwrap();
+            eng.collect_drive_dir_summary(drive, now_u32, |gid| ov_snap.is_deleted(gid))
+        }
+    };
+    let diff = diff_mft_dirs_against_base(
+        drive,
+        base_summary,
+        &ov_snap,
+        cutoff_unix_sec,
+        equal_probe_limit,
+        ignore_lower,
+        engine,
+        filter,
+        stop,
+    )
+    .ok()?;
+    let dirs_checked = diff.dirty_dirs.len() + diff.deleted_dirs.len();
+    let mut chg_cnt = 0usize;
+    if !diff.dirty_dirs.is_empty() && !stop.load(Ordering::Relaxed) {
+        chg_cnt += reconcile_changed_dirs_ex(
+            &diff.dirty_dirs,
+            ignore_lower,
+            engine,
+            overlay,
+            wal,
+            filter,
+            Some(stop),
+            priority_gate,
+            cutoff_unix_sec,
+            on_batch,
+        )
+        .len();
+    }
+    if !diff.deleted_dirs.is_empty() && !stop.load(Ordering::Relaxed) {
+        for chunk in diff.deleted_dirs.chunks(512) {
+            if !wait_while_search_busy(Some(stop), priority_gate) {
+                break;
+            }
+            let rem_ops: Vec<PreparedOp> = chunk
+                .iter()
+                .map(|p| PreparedOp::Remove {
+                    full_path: p.clone(),
+                })
+                .collect();
+            let chg = apply_prepared_ops(rem_ops, engine, overlay, wal);
+            chg_cnt += chg.len();
+            if !chg.is_empty() {
+                on_batch(chg);
+            }
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some((
+        dirs_checked,
+        chg_cnt,
+        UsnVolumeCursor {
+            drive: drive.to_ascii_uppercase(),
+            journal_id: diff.journal_state.journal_id,
+            next_usn: diff.journal_state.next_usn,
+            saved_unix_sec: now_unix_sec(),
+        },
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
+fn run_overflow_reconcile(
+    batch: Vec<(PathBuf, bool, Option<char>, u64)>,
+    cursor_path: Option<&Path>,
+    ignore_dir: Option<&Path>,
+    stop: &AtomicBool,
+    shared_overflow_gen: &Mutex<HashMap<char, u64>>,
+    cursor_file_lock: &Mutex<()>,
+    engine: &RwLock<HybridEngine>,
+    overlay: &SharedOverlay,
+    wal: &Mutex<IndexWal>,
+    filter: &CompiledExclude,
+    priority_gate: Option<&SearchPriorityGate>,
+    recent_changes: &Mutex<(Vec<ChangedItem>, bool)>,
+    on_change: &(dyn Fn() + Send + Sync),
+    results_out: &Mutex<Vec<(PathBuf, bool, Option<char>, u64, bool)>>,
+    in_flight: &AtomicBool,
+) {
+    struct RecGuard<'a>(&'a AtomicBool);
+    impl Drop for RecGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), 0);
+            }
+            trim_process_heap_thorough();
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    unsafe {
+        // Lower CPU scheduling priority only; keep full NVMe/SSD I/O priority (no IoPriorityVeryLow).
+        let _ = SetThreadPriority(GetCurrentThread(), -1);
+    }
+    let _guard = RecGuard(in_flight);
+    let ignore_lower = ignore_dir.map(|p| normalize_win_path(&p.to_string_lossy()).to_lowercase());
+    let admin_avail = is_ntfs_admin_available();
+    let on_batch = |items: Vec<ChangedItem>| {
+        if !items.is_empty() {
+            push_recent_changes(recent_changes, items);
+            on_change();
+        }
+    };
+    let saved_store = cursor_path.and_then(|cp| {
+        let _g = cursor_file_lock.lock().unwrap();
+        UsnCursorStore::load(cp)
+    });
+    let mut mft_diffed_drives: HashSet<char> = HashSet::new();
+    let mut outcomes: Vec<(PathBuf, bool, Option<char>, u64, bool)> = Vec::with_capacity(batch.len());
+
+    for (root, force_mft_diff, drv_opt, dispatch_gen) in batch {
+        if stop.load(Ordering::Relaxed) {
+            outcomes.push((root, force_mft_diff, drv_opt, dispatch_gen, false));
+            continue;
+        }
+        let gen_matches = |drv: char| -> bool {
+            shared_overflow_gen
+                .lock()
+                .unwrap()
+                .get(&drv.to_ascii_uppercase())
+                .copied()
+                .unwrap_or(0)
+                == dispatch_gen
+        };
+        let is_drive_root = extract_drive_root_letter(&root).is_some();
+        let Some(drive) = drv_opt else {
+            let cutoff = now_unix_sec().saturating_sub(3600);
+            let done = reconcile_root_since_timestamp(
+                &root,
+                cutoff,
+                ignore_lower.as_deref(),
+                engine,
+                overlay,
+                wal,
+                filter,
+                stop,
+                priority_gate,
+                &on_batch,
+            );
+            outcomes.push((root, force_mft_diff, None, dispatch_gen, done));
+            continue;
+        };
+
+        let saved_cursor = saved_store
+            .as_ref()
+            .and_then(|s| s.cursors.get(&drive).copied());
+        let cutoff = saved_cursor
+            .map_or_else(|| now_unix_sec().saturating_sub(3600), |c| c.saved_unix_sec.saturating_sub(300));
+
+        if mft_diffed_drives.contains(&drive) {
+            outcomes.push((root, force_mft_diff, Some(drive), dispatch_gen, gen_matches(drive)));
+            continue;
+        }
+
+        if !force_mft_diff {
+            if let Ok(UsnCatchupScan::Exact {
+                changed_dirs,
+                new_cursor,
+                ..
+            }) = scan_changed_dirs_unprivileged(
+                drive,
+                saved_cursor,
+                cutoff,
+                ignore_dir,
+                filter,
+                Some(stop),
+            ) {
+                if !changed_dirs.is_empty() {
+                    let _ = reconcile_changed_dirs_ex(
+                        &changed_dirs,
+                        ignore_lower.as_deref(),
+                        engine,
+                        overlay,
+                        wal,
+                        filter,
+                        Some(stop),
+                        priority_gate,
+                        cutoff,
+                        &on_batch,
+                    );
+                }
+                let ok = !stop.load(Ordering::Relaxed) && gen_matches(drive);
+                if ok {
+                    if let Some(cp) = cursor_path {
+                        update_usn_cursor_and_audit_for_drive(
+                            cp,
+                            cursor_file_lock,
+                            engine,
+                            new_cursor,
+                            None,
+                        );
+                    }
+                }
+                outcomes.push((root, force_mft_diff, Some(drive), dispatch_gen, ok));
+                continue;
+            }
+        }
+
+        if admin_avail {
+            let eq_limit = if force_mft_diff { 0 } else { 256 };
+            if let Some((_, _, new_cur)) = run_mft_dir_diff_for_drive(
+                drive,
+                cutoff,
+                eq_limit,
+                None,
+                ignore_lower.as_deref(),
+                stop,
+                engine,
+                overlay,
+                wal,
+                filter,
+                priority_gate,
+                &on_batch,
+            ) {
+                let ok = !stop.load(Ordering::Relaxed) && gen_matches(drive);
+                if ok {
+                    mft_diffed_drives.insert(drive);
+                    if let Some(cp) = cursor_path {
+                        update_usn_cursor_and_audit_for_drive(
+                            cp,
+                            cursor_file_lock,
+                            engine,
+                            new_cur,
+                            Some(now_unix_sec()),
+                        );
+                    }
+                }
+                outcomes.push((root, force_mft_diff, Some(drive), dispatch_gen, ok));
+                continue;
+            }
+        }
+
+        let walk_cutoff = if force_mft_diff && !is_drive_root {
+            0
+        } else {
+            cutoff
+        };
+        let done = reconcile_root_since_timestamp(
+            &root,
+            walk_cutoff,
+            ignore_lower.as_deref(),
+            engine,
+            overlay,
+            wal,
+            filter,
+            stop,
+            priority_gate,
+            &on_batch,
+        );
+        let ok = done && !stop.load(Ordering::Relaxed) && gen_matches(drive);
+        if ok && is_drive_root {
+            if let (Some(cp), Ok(info)) = (cursor_path, query_volume_usn_journal(drive)) {
+                update_usn_cursor_and_audit_for_drive(
+                    cp,
+                    cursor_file_lock,
+                    engine,
+                    UsnVolumeCursor {
+                        drive,
+                        journal_id: info.journal_id,
+                        next_usn: info.next_usn,
+                        saved_unix_sec: now_unix_sec(),
+                    },
+                    None,
+                );
+            }
+        }
+        outcomes.push((root, force_mft_diff, Some(drive), dispatch_gen, ok));
+    }
+
+    if !outcomes.is_empty() {
+        results_out.lock().unwrap().extend(outcomes);
+    }
+}
+
 struct DeferredCatchup {
     root: PathBuf,
     drive: Option<char>,
     saved_low_usn: Option<i64>,
     new_cursor: Option<UsnVolumeCursor>,
     cutoff_unix_sec: u64,
+    force_mft_diff: bool,
+    equal_probe_limit: usize,
 }
 
 fn record_drive_catchup(
@@ -2212,6 +2930,7 @@ fn run_startup_catchup(
     stop: &AtomicBool,
     catchup_active: &AtomicBool,
     caught_up_drives: &Mutex<HashSet<char>>,
+    overflow_blocked_drives: &Mutex<HashSet<char>>,
     cursor_file_lock: &Mutex<()>,
     catchup_summary: &Mutex<CatchupSummary>,
     catchup_seq: &AtomicU64,
@@ -2233,7 +2952,7 @@ fn run_startup_catchup(
     impl Drop for FinishGuard<'_> {
         fn drop(&mut self) {
             unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                let _ = SetThreadPriority(GetCurrentThread(), 0);
             }
             trim_process_heap_thorough();
             {
@@ -2248,7 +2967,8 @@ fn run_startup_catchup(
         }
     }
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        // Lower CPU scheduling priority only; keep full NVMe/SSD I/O priority (no IoPriorityVeryLow).
+        let _ = SetThreadPriority(GetCurrentThread(), -1);
     }
     let started = Instant::now();
     let _finish = FinishGuard {
@@ -2278,148 +2998,208 @@ fn run_startup_catchup(
     let admin_avail = is_ntfs_admin_available();
     let mut deferred: Vec<DeferredCatchup> = Vec::new();
 
-    // Pass 1: fast unprivileged USN scan across all volumes so recent edits appear in <1s.
+    // Pass 1: fast unprivileged USN scan across all volumes in parallel so recent edits appear fast.
+    let mut drive_roots: Vec<(PathBuf, char, Option<UsnVolumeCursor>)> = Vec::new();
+    let mut non_drive_roots: Vec<PathBuf> = Vec::new();
     for root in roots {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
         if let Some(drive) = extract_drive_root_letter(root) {
             let saved_cursor = saved_store
                 .as_ref()
                 .and_then(|s| s.cursors.get(&drive).copied());
-            match scan_changed_dirs_unprivileged(
-                drive,
-                saved_cursor,
-                index_mtime_unix_sec,
-                ignore_dir,
-                filter,
-                Some(stop),
-            ) {
-                Ok(UsnCatchupScan::Exact {
-                    changed_dirs,
-                    new_cursor,
-                    ..
-                }) => {
-                    let dirs_checked = changed_dirs.len();
-                    let chg_cnt = if !changed_dirs.is_empty() {
-                        reconcile_changed_dirs_ex(
-                            &changed_dirs,
-                            ignore_lower.as_deref(),
-                            engine,
-                            overlay,
-                            wal,
+            drive_roots.push((root.clone(), drive, saved_cursor));
+        } else {
+            non_drive_roots.push(root.clone());
+        }
+    }
+
+    let scan_results: Vec<(PathBuf, char, Option<UsnVolumeCursor>, io::Result<UsnCatchupScan>)> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = drive_roots
+                .into_iter()
+                .map(|(root, drive, saved_cursor)| {
+                    s.spawn(move || {
+                        unsafe {
+                            let _ = SetThreadPriority(GetCurrentThread(), -1);
+                        }
+                        let res = scan_changed_dirs_unprivileged(
+                            drive,
+                            saved_cursor,
+                            index_mtime_unix_sec,
+                            ignore_dir,
                             filter,
                             Some(stop),
-                            priority_gate,
-                            index_mtime_unix_sec.saturating_sub(300),
-                            &on_batch,
-                        )
-                        .len()
-                    } else {
-                        0
-                    };
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if saved_cursor.is_none() && admin_avail {
-                        record_drive_catchup(
-                            catchup_summary,
-                            catchup_seq,
-                            drive,
-                            "Exact USN",
-                            dirs_checked,
-                            chg_cnt,
-                            false,
                         );
-                        // First upgrade without v2 cursor: queue deep MFT dir-tree diff so older gaps
-                        // (even across prior index compactions) are verified once.
-                        deferred.push(DeferredCatchup {
-                            root: root.clone(),
-                            drive: Some(drive),
-                            saved_low_usn: None,
-                            new_cursor: Some(new_cursor),
-                            cutoff_unix_sec: index_mtime_unix_sec.saturating_sub(300),
-                        });
-                    } else {
-                        caught_up_drives.lock().unwrap().insert(drive);
-                        update_usn_cursor_for_drive(
-                            cursor_path,
-                            cursor_file_lock,
-                            engine,
-                            new_cursor,
-                        );
-                        record_drive_catchup(
-                            catchup_summary,
-                            catchup_seq,
-                            drive,
-                            "Exact USN",
-                            dirs_checked,
-                            chg_cnt,
-                            true,
-                        );
-                    }
+                        (root, drive, saved_cursor, res)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+
+    for (root, drive, saved_cursor, scan_res) in scan_results {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match scan_res {
+            Ok(UsnCatchupScan::Exact {
+                changed_dirs,
+                new_cursor,
+                ..
+            }) => {
+                let dirs_checked = changed_dirs.len();
+                let chg_cnt = if !changed_dirs.is_empty() {
+                    reconcile_changed_dirs_ex(
+                        &changed_dirs,
+                        ignore_lower.as_deref(),
+                        engine,
+                        overlay,
+                        wal,
+                        filter,
+                        Some(stop),
+                        priority_gate,
+                        index_mtime_unix_sec.saturating_sub(300),
+                        &on_batch,
+                    )
+                    .len()
+                } else {
+                    0
+                };
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
-                Ok(UsnCatchupScan::Wrapped {
-                    recent_changed_dirs,
-                    new_cursor,
-                    cutoff_unix_sec,
-                    saved_low_usn,
-                    ..
-                }) => {
-                    let dirs_checked = recent_changed_dirs.len();
-                    let chg_cnt = if !recent_changed_dirs.is_empty() {
-                        reconcile_changed_dirs_ex(
-                            &recent_changed_dirs,
-                            ignore_lower.as_deref(),
-                            engine,
-                            overlay,
-                            wal,
-                            filter,
-                            Some(stop),
-                            priority_gate,
-                            cutoff_unix_sec,
-                            &on_batch,
-                        )
-                        .len()
-                    } else {
-                        0
-                    };
+                let last_audit = saved_store
+                    .as_ref()
+                    .and_then(|s| s.audited_unix_sec.get(&drive).copied())
+                    .unwrap_or(0);
+                let now_sec = now_unix_sec();
+                let needs_mft_audit = admin_avail
+                    && (saved_cursor.is_none()
+                        || last_audit == 0
+                        || now_sec.saturating_sub(last_audit) >= MFT_AUDIT_INTERVAL_SECS);
+                let is_blocked = overflow_blocked_drives.lock().unwrap().contains(&drive);
+                if is_blocked {
                     record_drive_catchup(
                         catchup_summary,
                         catchup_seq,
                         drive,
-                        "USN Wrapped",
+                        "Overflow Deferred",
                         dirs_checked,
                         chg_cnt,
                         false,
                     );
+                } else if needs_mft_audit {
+                    record_drive_catchup(
+                        catchup_summary,
+                        catchup_seq,
+                        drive,
+                        "Exact USN",
+                        dirs_checked,
+                        chg_cnt,
+                        false,
+                    );
+                    // First upgrade without v2 cursor or overdue MFT audit: queue deep MFT
+                    // dir-tree diff so historical gaps across prior compactions self-heal.
+                    // Pass 1 already reconciled recent USN changes, so skip redundant equal_heap probes.
                     deferred.push(DeferredCatchup {
-                        root: root.clone(),
-                        drive: Some(drive),
-                        saved_low_usn,
-                        new_cursor: Some(new_cursor),
-                        cutoff_unix_sec,
-                    });
-                }
-                Err(_) => {
-                    deferred.push(DeferredCatchup {
-                        root: root.clone(),
+                        root,
                         drive: Some(drive),
                         saved_low_usn: None,
-                        new_cursor: None,
+                        new_cursor: Some(new_cursor),
                         cutoff_unix_sec: index_mtime_unix_sec.saturating_sub(300),
+                        force_mft_diff: true,
+                        equal_probe_limit: 0,
                     });
+                } else {
+                    caught_up_drives.lock().unwrap().insert(drive);
+                    update_usn_cursor_and_audit_for_drive(
+                        cursor_path,
+                        cursor_file_lock,
+                        engine,
+                        new_cursor,
+                        None,
+                    );
+                    record_drive_catchup(
+                        catchup_summary,
+                        catchup_seq,
+                        drive,
+                        "Exact USN",
+                        dirs_checked,
+                        chg_cnt,
+                        true,
+                    );
                 }
             }
-        } else {
-            deferred.push(DeferredCatchup {
-                root: root.clone(),
-                drive: None,
-                saved_low_usn: None,
-                new_cursor: None,
-                cutoff_unix_sec: index_mtime_unix_sec.saturating_sub(300),
-            });
+            Ok(UsnCatchupScan::Wrapped {
+                recent_changed_dirs,
+                new_cursor,
+                cutoff_unix_sec,
+                saved_low_usn,
+                ..
+            }) => {
+                let dirs_checked = recent_changed_dirs.len();
+                let chg_cnt = if !recent_changed_dirs.is_empty() {
+                    reconcile_changed_dirs_ex(
+                        &recent_changed_dirs,
+                        ignore_lower.as_deref(),
+                        engine,
+                        overlay,
+                        wal,
+                        filter,
+                        Some(stop),
+                        priority_gate,
+                        cutoff_unix_sec,
+                        &on_batch,
+                    )
+                    .len()
+                } else {
+                    0
+                };
+                record_drive_catchup(
+                    catchup_summary,
+                    catchup_seq,
+                    drive,
+                    "USN Wrapped",
+                    dirs_checked,
+                    chg_cnt,
+                    false,
+                );
+                deferred.push(DeferredCatchup {
+                    root,
+                    drive: Some(drive),
+                    saved_low_usn,
+                    new_cursor: Some(new_cursor),
+                    cutoff_unix_sec,
+                    force_mft_diff: false,
+                    equal_probe_limit: 512,
+                });
+            }
+            Err(_) => {
+                deferred.push(DeferredCatchup {
+                    root,
+                    drive: Some(drive),
+                    saved_low_usn: None,
+                    new_cursor: None,
+                    cutoff_unix_sec: index_mtime_unix_sec.saturating_sub(300),
+                    force_mft_diff: false,
+                    equal_probe_limit: 512,
+                });
+            }
         }
+    }
+
+    for root in non_drive_roots {
+        deferred.push(DeferredCatchup {
+            root,
+            drive: None,
+            saved_low_usn: None,
+            new_cursor: None,
+            cutoff_unix_sec: index_mtime_unix_sec.saturating_sub(300),
+            force_mft_diff: false,
+            equal_probe_limit: 0,
+        });
     }
 
     // Pass 2: deep catch-up — user/data volumes FIRST, SystemDrive (C:) LAST.
@@ -2434,197 +3214,228 @@ fn run_startup_catchup(
         None => 2u8,
     });
 
-    for item in deferred {
-        if stop.load(Ordering::Relaxed) {
-            return;
+    let mut precomputed_summaries: HashMap<char, DriveDirBaseSummary> = HashMap::new();
+    if admin_avail && !stop.load(Ordering::Relaxed) {
+        let mft_drives: Vec<char> = deferred
+            .iter()
+            .filter_map(|item| {
+                let d = item.drive?;
+                (item.force_mft_diff || item.saved_low_usn.is_none()).then_some(d)
+            })
+            .collect();
+        if !mft_drives.is_empty() {
+            let ov_snap = overlay.snapshot();
+            let now_u32 = now_unix_sec().min(u32::MAX as u64) as u32;
+            let eng = engine.read().unwrap();
+            precomputed_summaries =
+                eng.collect_drives_dir_summaries(&mft_drives, now_u32, |gid| ov_snap.is_deleted(gid));
         }
-        if let Some(drive) = item.drive {
-            if admin_avail {
-                if let (Some(low_usn), Some(cur)) = (item.saved_low_usn, item.new_cursor) {
-                    if let Ok(Some(dirs)) = scan_changed_dirs_mft_since_usn(
-                        drive,
-                        low_usn,
-                        cur.next_usn,
-                        ignore_dir,
-                        filter,
-                        Some(stop),
-                    ) {
-                        let dirs_checked = dirs.len();
-                        let chg_cnt = if !dirs.is_empty() {
-                            reconcile_changed_dirs_ex(
-                                &dirs,
-                                ignore_lower.as_deref(),
-                                engine,
-                                overlay,
-                                wal,
-                                filter,
-                                Some(stop),
-                                priority_gate,
-                                item.cutoff_unix_sec,
-                                &on_batch,
-                            )
-                            .len()
-                        } else {
-                            0
-                        };
-                        if !stop.load(Ordering::Relaxed) {
-                            caught_up_drives.lock().unwrap().insert(drive);
-                            update_usn_cursor_for_drive(
-                                cursor_path,
-                                cursor_file_lock,
-                                engine,
-                                cur,
-                            );
-                            record_drive_catchup(
-                                catchup_summary,
-                                catchup_seq,
-                                drive,
-                                "MFT LowUsn",
-                                dirs_checked,
-                                chg_cnt,
-                                true,
-                            );
-                        }
-                        trim_process_heap_thorough();
-                        continue;
-                    }
-                }
+    }
 
-                // Streaming MFT dir-tree diff (handles no-v2-cursor upgrades, journal wrap/reset, and >25k dirs).
-                let ov_snap = overlay.snapshot();
-                let now_u32 = now_unix_sec().min(u32::MAX as u64) as u32;
-                let base_summary = {
-                    let eng = engine.read().unwrap();
-                    eng.collect_drive_dir_summary(drive, now_u32, |gid| ov_snap.is_deleted(gid))
-                };
-                if let Ok(diff) = diff_mft_dirs_against_base(
-                    drive,
-                    base_summary,
-                    &ov_snap,
-                    item.cutoff_unix_sec,
-                    ignore_lower.as_deref(),
-                    engine,
-                    filter,
-                    stop,
-                ) {
-                    let dirs_checked = diff.dirty_dirs.len() + diff.deleted_dirs.len();
-                    let mut chg_cnt = 0usize;
-                    if !diff.dirty_dirs.is_empty() && !stop.load(Ordering::Relaxed) {
-                        chg_cnt += reconcile_changed_dirs_ex(
-                            &diff.dirty_dirs,
-                            ignore_lower.as_deref(),
+    let num_workers = deferred.len().min(3);
+    if num_workers == 0 {
+        return;
+    }
+    let work_queue = Mutex::new(VecDeque::from(deferred));
+    let summaries_pool = Mutex::new(precomputed_summaries);
+    let ignore_ref = ignore_lower.as_deref();
+
+    std::thread::scope(|s| {
+        for _ in 0..num_workers {
+            let wq = &work_queue;
+            let sp = &summaries_pool;
+            s.spawn(move || {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), -1);
+                }
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let item = {
+                        let mut g = wq.lock().unwrap();
+                        g.pop_front()
+                    };
+                    let Some(item) = item else {
+                        break;
+                    };
+                    if let Some(drive) = item.drive {
+                        let pre_sum = sp.lock().unwrap().remove(&drive.to_ascii_uppercase());
+                        if admin_avail {
+                            if !item.force_mft_diff {
+                                if let (Some(low_usn), Some(cur)) =
+                                    (item.saved_low_usn, item.new_cursor)
+                                {
+                                    if let Ok(Some(dirs)) = scan_changed_dirs_mft_since_usn(
+                                        drive,
+                                        low_usn,
+                                        cur.next_usn,
+                                        ignore_dir,
+                                        filter,
+                                        Some(stop),
+                                    ) {
+                                        let dirs_checked = dirs.len();
+                                        let chg_cnt = if !dirs.is_empty() {
+                                            reconcile_changed_dirs_ex(
+                                                &dirs,
+                                                ignore_ref,
+                                                engine,
+                                                overlay,
+                                                wal,
+                                                filter,
+                                                Some(stop),
+                                                priority_gate,
+                                                item.cutoff_unix_sec,
+                                                &on_batch,
+                                            )
+                                            .len()
+                                        } else {
+                                            0
+                                        };
+                                        if !stop.load(Ordering::Relaxed) {
+                                            let is_blocked = overflow_blocked_drives
+                                                .lock()
+                                                .unwrap()
+                                                .contains(&drive);
+                                            if !is_blocked {
+                                                caught_up_drives.lock().unwrap().insert(drive);
+                                                update_usn_cursor_and_audit_for_drive(
+                                                    cursor_path,
+                                                    cursor_file_lock,
+                                                    engine,
+                                                    cur,
+                                                    None,
+                                                );
+                                            }
+                                            record_drive_catchup(
+                                                catchup_summary,
+                                                catchup_seq,
+                                                drive,
+                                                "MFT LowUsn",
+                                                dirs_checked,
+                                                chg_cnt,
+                                                !is_blocked,
+                                            );
+                                        }
+                                        trim_process_heap_thorough();
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            // Streaming MFT dir-tree diff (handles no-v2-cursor upgrades, overdue audits, journal wrap/reset, and >25k dirs).
+                            if let Some((dirs_checked, chg_cnt, new_cur)) =
+                                run_mft_dir_diff_for_drive(
+                                    drive,
+                                    item.cutoff_unix_sec,
+                                    item.equal_probe_limit,
+                                    pre_sum,
+                                    ignore_ref,
+                                    stop,
+                                    engine,
+                                    overlay,
+                                    wal,
+                                    filter,
+                                    priority_gate,
+                                    &on_batch,
+                                )
+                            {
+                                if !stop.load(Ordering::Relaxed) {
+                                    let is_blocked =
+                                        overflow_blocked_drives.lock().unwrap().contains(&drive);
+                                    if !is_blocked {
+                                        caught_up_drives.lock().unwrap().insert(drive);
+                                        update_usn_cursor_and_audit_for_drive(
+                                            cursor_path,
+                                            cursor_file_lock,
+                                            engine,
+                                            new_cur,
+                                            Some(now_unix_sec()),
+                                        );
+                                    }
+                                    record_drive_catchup(
+                                        catchup_summary,
+                                        catchup_seq,
+                                        drive,
+                                        "MFT DirDiff",
+                                        dirs_checked,
+                                        chg_cnt,
+                                        !is_blocked,
+                                    );
+                                }
+                                trim_process_heap_thorough();
+                                continue;
+                            }
+                        }
+
+                        // Non-admin (or MFT fallback): fast Win32 FindFirstFileExW walk.
+                        let walk_changes = Arc::new(AtomicU64::new(0));
+                        let wc_ref = Arc::clone(&walk_changes);
+                        let on_walk_batch = |items: Vec<ChangedItem>| {
+                            if !items.is_empty() {
+                                wc_ref.fetch_add(items.len() as u64, Ordering::Relaxed);
+                                on_batch(items);
+                            }
+                        };
+                        let done = reconcile_root_since_timestamp(
+                            &item.root,
+                            item.cutoff_unix_sec,
+                            ignore_ref,
                             engine,
                             overlay,
                             wal,
                             filter,
-                            Some(stop),
+                            stop,
                             priority_gate,
-                            item.cutoff_unix_sec,
-                            &on_batch,
-                        )
-                        .len();
-                    }
-                    if !diff.deleted_dirs.is_empty() && !stop.load(Ordering::Relaxed) {
-                        for chunk in diff.deleted_dirs.chunks(512) {
-                            if !wait_while_search_busy(Some(stop), priority_gate) {
-                                break;
+                            &on_walk_batch,
+                        );
+                        if done && !stop.load(Ordering::Relaxed) {
+                            let is_blocked =
+                                overflow_blocked_drives.lock().unwrap().contains(&drive);
+                            let mut saved = false;
+                            if !is_blocked {
+                                caught_up_drives.lock().unwrap().insert(drive);
+                                if let Some(cur) = item.new_cursor {
+                                    update_usn_cursor_and_audit_for_drive(
+                                        cursor_path,
+                                        cursor_file_lock,
+                                        engine,
+                                        cur,
+                                        None,
+                                    );
+                                    saved = true;
+                                }
                             }
-                            let rem_ops: Vec<PreparedOp> = chunk
-                                .iter()
-                                .map(|p| PreparedOp::Remove {
-                                    full_path: p.clone(),
-                                })
-                                .collect();
-                            let chg = apply_prepared_ops(rem_ops, engine, overlay, wal);
-                            chg_cnt += chg.len();
-                            if !chg.is_empty() {
-                                on_batch(chg);
-                            }
-                        }
-                    }
-                    if !stop.load(Ordering::Relaxed) {
-                        caught_up_drives.lock().unwrap().insert(drive);
-                        update_usn_cursor_for_drive(
-                            cursor_path,
-                            cursor_file_lock,
-                            engine,
-                            UsnVolumeCursor {
+                            record_drive_catchup(
+                                catchup_summary,
+                                catchup_seq,
                                 drive,
-                                journal_id: diff.journal_state.journal_id,
-                                next_usn: diff.journal_state.next_usn,
-                                saved_unix_sec: now_unix_sec(),
-                            },
+                                "Win32 Walk",
+                                0,
+                                walk_changes.load(Ordering::Relaxed) as usize,
+                                saved,
+                            );
+                        }
+                        trim_process_heap_thorough();
+                    } else {
+                        let _ = reconcile_root_since_timestamp(
+                            &item.root,
+                            item.cutoff_unix_sec,
+                            ignore_ref,
+                            engine,
+                            overlay,
+                            wal,
+                            filter,
+                            stop,
+                            priority_gate,
+                            &on_batch,
                         );
-                        record_drive_catchup(
-                            catchup_summary,
-                            catchup_seq,
-                            drive,
-                            "MFT DirDiff",
-                            dirs_checked,
-                            chg_cnt,
-                            true,
-                        );
+                        trim_process_heap_thorough();
                     }
-                    trim_process_heap_thorough();
-                    continue;
                 }
-            }
-
-            // Non-admin (or MFT fallback): fast Win32 FindFirstFileExW walk.
-            let walk_changes = Arc::new(AtomicU64::new(0));
-            let wc_ref = Arc::clone(&walk_changes);
-            let on_walk_batch = |items: Vec<ChangedItem>| {
-                if !items.is_empty() {
-                    wc_ref.fetch_add(items.len() as u64, Ordering::Relaxed);
-                    on_batch(items);
-                }
-            };
-            let done = reconcile_root_since_timestamp(
-                &item.root,
-                item.cutoff_unix_sec,
-                ignore_lower.as_deref(),
-                engine,
-                overlay,
-                wal,
-                filter,
-                stop,
-                priority_gate,
-                &on_walk_batch,
-            );
-            if done && !stop.load(Ordering::Relaxed) {
-                caught_up_drives.lock().unwrap().insert(drive);
-                let mut saved = false;
-                if let Some(cur) = item.new_cursor {
-                    update_usn_cursor_for_drive(cursor_path, cursor_file_lock, engine, cur);
-                    saved = true;
-                }
-                record_drive_catchup(
-                    catchup_summary,
-                    catchup_seq,
-                    drive,
-                    "Win32 Walk",
-                    0,
-                    walk_changes.load(Ordering::Relaxed) as usize,
-                    saved,
-                );
-            }
-            trim_process_heap_thorough();
-        } else {
-            let _ = reconcile_root_since_timestamp(
-                &item.root,
-                item.cutoff_unix_sec,
-                ignore_lower.as_deref(),
-                engine,
-                overlay,
-                wal,
-                filter,
-                stop,
-                priority_gate,
-                &on_batch,
-            );
-            trim_process_heap_thorough();
+            });
         }
-    }
+    });
 }
 
 struct RescanResolved {
@@ -3404,5 +4215,136 @@ mod tests {
         core.maybe_shrink_rate_windows();
         assert!(core.struct_rate_window.capacity() <= 1024);
         assert!(core.modify_rate_window.capacity() <= 1024);
+    }
+
+    #[test]
+    fn added_directory_walks_and_dedups_moved_children() {
+        let dir = std::env::temp_dir().join(format!(
+            "lighthing_added_dir_walk_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let moved_dir = dir.join("UsbTreeView_x64");
+        fs::create_dir_all(&moved_dir).unwrap();
+        let moved_exe = moved_dir.join("UsbTreeView.exe");
+        fs::write(&moved_exe, b"MZ-test").unwrap();
+
+        let filter = CompiledExclude::from_config(&ExcludeConfig::default());
+        let start = Instant::now();
+        let mut core = SyncCoordinatorCore::new(
+            SyncThrottlePolicy::default(),
+            None,
+            filter.clone(),
+            start,
+        );
+        core.ingest(
+            FsChangeEvent {
+                full_path: moved_dir.to_string_lossy().into_owned(),
+                kind: FsChangeKind::Added,
+            },
+            start,
+        );
+        core.ingest(
+            FsChangeEvent {
+                full_path: moved_exe.to_string_lossy().into_owned(),
+                kind: FsChangeKind::Added,
+            },
+            start,
+        );
+        let (_, ops) = core.evaluate_phase_and_flush(start + Duration::from_secs(1), 0, false, false);
+        assert!(
+            ops.iter()
+                .any(|op| op.full_path.ends_with("UsbTreeView_x64") && op.walk_children),
+            "Added directory must set walk_children=true"
+        );
+
+        let idx_path = dir.join("index.lthg");
+        IndexBuilder::build_with_filter(Vec::new(), &idx_path, Some(&filter)).unwrap();
+        let eng = Arc::new(RwLock::new(
+            HybridEngine::open(&idx_path, StorageMode::SsdMmap).unwrap(),
+        ));
+        let sig = eng.read().unwrap().snapshot_signature();
+        let mut init_ov = DeltaOverlay::new(eng.read().unwrap().total_entries());
+        init_ov.set_base_signature(sig);
+        let wal_inst = IndexWal::open_and_replay(
+            &IndexWal::default_wal_path_for(&idx_path),
+            &eng.read().unwrap(),
+            &mut init_ov,
+            &filter,
+        )
+        .unwrap()
+        .0;
+        let ov = Arc::new(SharedOverlay::new(init_ov));
+        let wal = Arc::new(Mutex::new(wal_inst));
+
+        let (changed, _, _) = apply_flushed_ops(&ops, &eng, &ov, &wal, &filter, false);
+        assert_eq!(
+            changed
+                .iter()
+                .filter(|c| c.full_path.ends_with("UsbTreeView.exe"))
+                .count(),
+            1,
+            "moved child exe must be indexed exactly once: {changed:?}"
+        );
+        let snap = ov.snapshot();
+        let hits = eng.read().unwrap().search(
+            &lighthing_core::SearchOptions {
+                query: "UsbTreeView.exe".into(),
+                ..Default::default()
+            },
+            Some(&snap),
+        );
+        assert_eq!(hits.hits.len(), 1);
+
+        drop(wal);
+        drop(ov);
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overflow_event_queues_settled_root_and_blocks_cursor_checkpoint() {
+        let start = Instant::now();
+        let filter = CompiledExclude::from_config(&ExcludeConfig::default());
+        let mut core = SyncCoordinatorCore::new(
+            SyncThrottlePolicy::default(),
+            None,
+            filter,
+            start,
+        );
+        core.ingest(
+            FsChangeEvent {
+                full_path: r"D:\".to_string(),
+                kind: FsChangeKind::Overflow,
+            },
+            start,
+        );
+        assert_eq!(core.overflow_count, 1);
+        assert!(core.overflow_blocked_drives.contains(&'D'));
+        assert!(core
+            .take_settled_overflow_roots(start + Duration::from_millis(500))
+            .is_empty());
+        let settled = core.take_settled_overflow_roots(start + Duration::from_secs(OVERFLOW_SETTLE_SECS));
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].0, PathBuf::from(r"D:\"));
+        assert!(!settled[0].1);
+        assert_eq!(settled[0].2, Some('D'));
+        let gen1 = settled[0].3;
+
+        // A second overflow before completion bumps the generation and prevents unblocking.
+        core.ingest(
+            FsChangeEvent {
+                full_path: r"D:\".to_string(),
+                kind: FsChangeKind::Overflow,
+            },
+            start + Duration::from_secs(3),
+        );
+        assert!(!core.clear_drive_block_if_current('D', gen1));
+        assert!(core.overflow_blocked_drives.contains(&'D'));
+
+        let settled2 = core.take_settled_overflow_roots(start + Duration::from_secs(3 + OVERFLOW_SETTLE_SECS));
+        assert_eq!(settled2.len(), 1);
+        assert!(core.clear_drive_block_if_current('D', settled2[0].3));
+        assert!(!core.overflow_blocked_drives.contains(&'D'));
     }
 }

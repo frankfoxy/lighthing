@@ -544,6 +544,64 @@ impl Drop for Canvas {
     }
 }
 
+pub unsafe fn draw_rotate_icon(hdc: HDC, rc: &RECT, clockwise: bool, color: u32, dpi: u32) {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 2 || h <= 2 {
+        return;
+    }
+    let Some(mut cv) = Canvas::new_capturing(hdc, rc.left, rc.top, w, h) else {
+        return;
+    };
+    let sc = (dpi as f32 / 96.0).clamp(0.85, 2.5);
+    let wf = w as f32;
+    let cx = wf * 0.5;
+    let cy = h as f32 * 0.5;
+    let r = (w.min(h) as f32 * 0.28).max(3.5);
+    let sw = (1.55 * sc).max(1.35);
+
+    // Build clockwise ~288° circular arc (3:30 -> 6:00 -> 9:00 -> 12:00 -> 1:15)
+    let start_a = 0.12_f32 * std::f32::consts::PI;
+    let end_a = 1.72_f32 * std::f32::consts::PI;
+    const SEGS: usize = 24;
+    let mut arc_pts = Vec::with_capacity(SEGS + 1);
+    for i in 0..=SEGS {
+        let a = start_a + (end_a - start_a) * (i as f32 / SEGS as f32);
+        let x = cx + r * a.cos();
+        let y = cy + r * a.sin();
+        arc_pts.push((if clockwise { x } else { wf - x }, y));
+    }
+    cv.stroke_polyline_aa(&arc_pts, false, sw, color, 1.0);
+
+    // Tangent arrowhead at arc end pointing along sweep direction
+    let ex = cx + r * end_a.cos();
+    let ey = cy + r * end_a.sin();
+    let tx = -end_a.sin();
+    let ty = end_a.cos();
+    let nx = -ty;
+    let ny = tx;
+    let head_len = (4.6 * sc).max(3.6);
+    let head_hw = (3.1 * sc).max(2.4);
+    let mut tri = [
+        (ex + tx * head_len * 0.72, ey + ty * head_len * 0.72),
+        (
+            ex - tx * head_len * 0.42 + nx * head_hw,
+            ey - ty * head_len * 0.42 + ny * head_hw,
+        ),
+        (
+            ex - tx * head_len * 0.42 - nx * head_hw,
+            ey - ty * head_len * 0.42 - ny * head_hw,
+        ),
+    ];
+    if !clockwise {
+        for p in &mut tri {
+            p.0 = wf - p.0;
+        }
+    }
+    cv.fill_poly_aa(&tri, color, 1.0);
+    cv.blit_to(hdc, rc.left, rc.top);
+}
+
 pub fn filter_accent_color(idx: usize, dark: bool) -> u32 {
     if dark {
         match idx {

@@ -1991,10 +1991,6 @@ impl HybridEngine {
         self.resolve_dir_ids_batch_inner(clean_dir_candidates, true)
     }
 
-    fn resolve_dir_ids_batch_seq(&self, clean_dir_candidates: &[&str]) -> Vec<(u32, usize)> {
-        self.resolve_dir_ids_batch_inner(clean_dir_candidates, false)
-    }
-
     fn resolve_dir_ids_batch_inner(
         &self,
         clean_dir_candidates: &[&str],
@@ -2188,13 +2184,13 @@ impl HybridEngine {
     pub fn collect_direct_children_info_batch(
         &self,
         clean_dirs: &[&str],
-        is_deleted: impl Fn(usize) -> bool,
+        is_deleted: impl Fn(usize) -> bool + Sync,
     ) -> Vec<Vec<DirectChildInfo>> {
         let mut out = vec![Vec::new(); clean_dirs.len()];
         if clean_dirs.is_empty() {
             return out;
         }
-        let matches = self.resolve_dir_ids_batch_seq(clean_dirs);
+        let matches = self.resolve_dir_ids_batch(clean_dirs);
         if matches.is_empty() {
             return out;
         }
@@ -2213,14 +2209,46 @@ impl HybridEngine {
         let paf = self.paf_slice();
         let mtimes = self.mtime_sec_slice();
         let n = self.header.num_entries().min(paf.len()).min(mtimes.len());
-        let mut items: Vec<(u32, u32)> = Vec::new();
-        for (gid, &f) in paf[..n].iter().enumerate() {
-            let pid = f & PARENT_MASK;
-            let pi = pid as usize;
-            if pi < m && (did_bits[pi >> 3] & (1u8 << (pi & 7))) != 0 && !is_deleted(gid) {
-                items.push((gid as u32, pid));
+        let items: Vec<(u32, u32)> = if n >= 200_000 {
+            let chunk = 262_144usize;
+            let num_chunks = n.div_ceil(chunk);
+            let parts: Vec<Vec<(u32, u32)>> = (0..num_chunks)
+                .into_par_iter()
+                .map(|c| {
+                    let s = c * chunk;
+                    let e = (s + chunk).min(n);
+                    let mut local = Vec::new();
+                    for (off, &f) in paf[s..e].iter().enumerate() {
+                        let pid = f & PARENT_MASK;
+                        let pi = pid as usize;
+                        let gid = s + off;
+                        if pi < m
+                            && (did_bits[pi >> 3] & (1u8 << (pi & 7))) != 0
+                            && !is_deleted(gid)
+                        {
+                            local.push((gid as u32, pid));
+                        }
+                    }
+                    local
+                })
+                .collect();
+            let total_len: usize = parts.iter().map(Vec::len).sum();
+            let mut merged = Vec::with_capacity(total_len);
+            for mut p in parts {
+                merged.append(&mut p);
             }
-        }
+            merged
+        } else {
+            let mut local = Vec::new();
+            for (gid, &f) in paf[..n].iter().enumerate() {
+                let pid = f & PARENT_MASK;
+                let pi = pid as usize;
+                if pi < m && (did_bits[pi >> 3] & (1u8 << (pi & 7))) != 0 && !is_deleted(gid) {
+                    local.push((gid as u32, pid));
+                }
+            }
+            local
+        };
         if items.is_empty() {
             return out;
         }
@@ -2307,46 +2335,75 @@ impl HybridEngine {
         out
     }
 
-    /// Computes a compact per-directory base summary for a drive letter (`C`..`Z`):
-    /// maps 128-bit case-insensitive dir path hash -> `(dir_id, direct_child_count, max_child_mtime_sec)`.
-    pub fn collect_drive_dir_summary(
+    /// Computes compact per-directory base summaries for one or more drive letters (`C`..`Z`)
+    /// in a single sequential pass over `paf` and the directory table.
+    pub fn collect_drives_dir_summaries(
         &self,
-        drive: char,
+        drives: &[char],
         now_unix_sec: u32,
         is_deleted: impl Fn(usize) -> bool,
-    ) -> DriveDirBaseSummary {
+    ) -> HashMap<char, DriveDirBaseSummary> {
+        let base_sig = self.snapshot_signature();
+        let mut target_drives: Vec<char> = Vec::with_capacity(drives.len());
+        let mut slot_table = [u8::MAX; 26];
+        for &ch in drives {
+            let up = ch.to_ascii_uppercase();
+            if up.is_ascii_alphabetic() {
+                let idx = (up as u8 - b'A') as usize;
+                if slot_table[idx] == u8::MAX && target_drives.len() < 26 {
+                    slot_table[idx] = target_drives.len() as u8;
+                    target_drives.push(up);
+                }
+            }
+        }
+        let mut out: HashMap<char, DriveDirBaseSummary> =
+            HashMap::with_capacity(target_drives.len());
+        if target_drives.is_empty() {
+            return out;
+        }
         let (dp, dno, dnb) = self.dir_slices();
         let m = dp.len();
-        let base_sig = self.snapshot_signature();
         if m == 0 {
-            return DriveDirBaseSummary {
-                dirs: HashMap::new(),
-                base_sig,
-            };
+            for &drv in &target_drives {
+                out.insert(
+                    drv,
+                    DriveDirBaseSummary {
+                        dirs: HashMap::new(),
+                        base_sig,
+                    },
+                );
+            }
+            return out;
         }
 
-        let target_drv = [drive.to_ascii_uppercase() as u8, b':'];
-        let mut states = vec![0u8; m]; // 0=unvisited, 1=belongs, 2=other/invalid, 3=visiting
+        const UNVISITED: u8 = 254;
+        const VISITING: u8 = 253;
+        const OTHER: u8 = u8::MAX;
+        let num_targets = target_drives.len() as u8;
+        let mut drive_slot = vec![UNVISITED; m];
         let mut hashes = vec![(0u64, 0u64); m];
         let mut chain: Vec<u32> = Vec::with_capacity(64);
 
         for d in 0..m {
-            if states[d] == 1 || states[d] == 2 {
+            let st = drive_slot[d];
+            if st < num_targets || st == OTHER {
                 continue;
             }
             chain.clear();
             let mut cur = d as u32;
-            let (root_belongs, mut cur_hash) = loop {
+            let (matched_slot, mut cur_hash) = loop {
                 let ci = cur as usize;
                 if ci >= m {
-                    break (false, (0, 0));
+                    break (OTHER, (0, 0));
                 }
-                match states[ci] {
-                    1 => break (true, hashes[ci]),
-                    2 | 3 => break (false, (0, 0)),
-                    _ => {}
+                let cst = drive_slot[ci];
+                if cst < num_targets {
+                    break (cst, hashes[ci]);
                 }
-                states[ci] = 3;
+                if cst == OTHER || cst == VISITING {
+                    break (OTHER, (0, 0));
+                }
+                drive_slot[ci] = VISITING;
                 chain.push(cur);
                 let p = dp[ci];
                 if p == u32::MAX || p == cur {
@@ -2357,18 +2414,20 @@ impl HybridEngine {
                     } else {
                         b""
                     };
-                    if leaf.eq_ignore_ascii_case(&target_drv) {
-                        break (true, PATH_HASH128_INIT);
-                    } else {
-                        break (false, (0, 0));
+                    if leaf.len() == 2 && leaf[1] == b':' && leaf[0].is_ascii_alphabetic() {
+                        let slot = slot_table[(leaf[0].to_ascii_uppercase() - b'A') as usize];
+                        if slot < num_targets {
+                            break (slot, PATH_HASH128_INIT);
+                        }
                     }
+                    break (OTHER, (0, 0));
                 }
                 cur = p;
             };
 
-            if !root_belongs {
+            if matched_slot == OTHER {
                 for &node in &chain {
-                    states[node as usize] = 2;
+                    drive_slot[node as usize] = OTHER;
                 }
             } else {
                 for &node in chain.iter().rev() {
@@ -2382,7 +2441,7 @@ impl HybridEngine {
                     };
                     cur_hash = path_hash128_step(cur_hash, leaf_str);
                     hashes[ni] = cur_hash;
-                    states[ni] = 1;
+                    drive_slot[ni] = matched_slot;
                 }
             }
         }
@@ -2401,7 +2460,7 @@ impl HybridEngine {
         for gid in 0..n {
             let pid = paf[gid] & PARENT_MASK;
             let pi = pid as usize;
-            if pi < m && states[pi] == 1 && !is_deleted(gid) {
+            if pi < m && drive_slot[pi] < num_targets && !is_deleted(gid) {
                 counts[pi] = counts[pi].saturating_add(1);
                 let mt = mtimes[gid];
                 if mt <= valid_upper && mt > max_mtime[pi] {
@@ -2410,14 +2469,45 @@ impl HybridEngine {
             }
         }
 
-        let drive_dir_count = states.iter().filter(|&&s| s == 1).count();
-        let mut dirs = HashMap::with_capacity(drive_dir_count);
-        for d in 0..m {
-            if states[d] == 1 {
-                dirs.insert(hashes[d], (d as u32, counts[d], max_mtime[d]));
+        let mut per_drive_caps = vec![0usize; target_drives.len()];
+        for &sl in &drive_slot {
+            if sl < num_targets {
+                per_drive_caps[sl as usize] += 1;
             }
         }
-        DriveDirBaseSummary { dirs, base_sig }
+        type DirSummaryMap = HashMap<(u64, u64), (u32, u32, u32)>;
+        let mut maps: Vec<DirSummaryMap> = per_drive_caps
+            .into_iter()
+            .map(HashMap::with_capacity)
+            .collect();
+        for d in 0..m {
+            let sl = drive_slot[d];
+            if sl < num_targets {
+                maps[sl as usize].insert(hashes[d], (d as u32, counts[d], max_mtime[d]));
+            }
+        }
+        for (drv, dirs) in target_drives.into_iter().zip(maps) {
+            out.insert(drv, DriveDirBaseSummary { dirs, base_sig });
+        }
+        out
+    }
+
+    /// Computes a compact per-directory base summary for a drive letter (`C`..`Z`):
+    /// maps 128-bit case-insensitive dir path hash -> `(dir_id, direct_child_count, max_child_mtime_sec)`.
+    pub fn collect_drive_dir_summary(
+        &self,
+        drive: char,
+        now_unix_sec: u32,
+        is_deleted: impl Fn(usize) -> bool,
+    ) -> DriveDirBaseSummary {
+        let up = drive.to_ascii_uppercase();
+        let base_sig = self.snapshot_signature();
+        self.collect_drives_dir_summaries(&[up], now_unix_sec, is_deleted)
+            .remove(&up)
+            .unwrap_or(DriveDirBaseSummary {
+                dirs: HashMap::new(),
+                base_sig,
+            })
     }
 
     pub fn resolve_remove_base_ids(&self, clean_path: &str, hint_is_dir: bool) -> (Vec<u32>, bool) {
@@ -6261,6 +6351,40 @@ mod tests {
         let work_sum = summary.dirs.get(&crate::overlay::path_hash128_full(r"D:\work")).unwrap();
         assert_eq!(work_sum.1, 2);
         assert_eq!(work_sum.2, 5);
+
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_drives_dir_summaries_matches_single_drive() {
+        let dir = std::env::temp_dir().join(format!(
+            "lighthing_multi_drive_sum_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx = dir.join("index.lthg");
+        let entries = vec![
+            RawInputEntry { full_path: r"C:\".into(), is_dir: true, size: None, mtime_sec: 1 },
+            RawInputEntry { full_path: r"C:\Win".into(), is_dir: true, size: None, mtime_sec: 2 },
+            RawInputEntry { full_path: r"C:\Win\a.dll".into(), is_dir: false, size: Some(10), mtime_sec: 11 },
+            RawInputEntry { full_path: r"D:\".into(), is_dir: true, size: None, mtime_sec: 3 },
+            RawInputEntry { full_path: r"D:\Work".into(), is_dir: true, size: None, mtime_sec: 4 },
+            RawInputEntry { full_path: r"D:\Work\b.xlsx".into(), is_dir: false, size: Some(20), mtime_sec: 22 },
+            RawInputEntry { full_path: r"E:\Ignore\c.txt".into(), is_dir: false, size: Some(5), mtime_sec: 9 },
+        ];
+        IndexBuilder::build(entries, &idx).unwrap();
+        let eng = HybridEngine::open(&idx, StorageMode::SsdMmap).unwrap();
+
+        let multi = eng.collect_drives_dir_summaries(&['c', 'D', 'd'], 1000, |_| false);
+        assert_eq!(multi.len(), 2);
+        let sc = eng.collect_drive_dir_summary('C', 1000, |_| false);
+        let sd = eng.collect_drive_dir_summary('D', 1000, |_| false);
+        assert_eq!(multi.get(&'C').unwrap().base_sig, sc.base_sig);
+        assert_eq!(multi.get(&'C').unwrap().dirs, sc.dirs);
+        assert_eq!(multi.get(&'D').unwrap().base_sig, sd.base_sig);
+        assert_eq!(multi.get(&'D').unwrap().dirs, sd.dirs);
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);

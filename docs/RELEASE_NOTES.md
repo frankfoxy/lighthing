@@ -1,16 +1,23 @@
-# Lighthing v0.6.0 Release Notes
+# Lighthing v0.6.1 Release Notes
 
 ## 新特性 (New Features)
-- **Built-In Video Preview Interactive Zoom, 4-Way Pan & Top-Right Minimap**: Video preview now shares the full interactive viewport engine with images — cursor-anchored scroll-wheel zoom up to `64×`, 4-way left-drag & keyboard (`W/A/S/D` or arrow keys) panning when zoomed, persistent zoom/pan across continuous playback frames, top-right bird's-eye minimap (`Shift+M`, avoiding the bottom playback HUD), header `[Loupe] [1:1] [Fit] [Map]` quick pills with live zoom `%`, double-click `Fit ↔ 1:1` toggle (undoing accidental single-click play/pause), right-click menu, optional circular pixel Loupe, and `,` / `.` frame stepping.
-- **Explorer / Directory Opus "Open With", Default Apps & Right-Click Media Quick-Browse (`parent:`)**: Registers Lighthing in HKCU `"Open With"`, Windows Default Apps, and an optional `"Preview in Lighthing"` right-click context menu for 24 video & image formats (14 video + 10 image, configurable in `Options → General` and Inno Setup installer). Opening any media file from Explorer hands off to the running instance via cross-UIPI `WM_COPYDATA` (no UAC prompt), automatically filters to `parent:"<dir>"` direct children, selects the target file, and opens the built-in preview pane for rapid `↑`/`↓` folder browsing.
-- **Direct-Parent Directory Search Filter (`parent:`)**: Added `parent:<dir>` / `parent:"<dir with spaces>"` query modifier backed by zero-Zstd-decompression `DirTable::find_exact_dir_ids` lookups and on-demand delta overlay population for unindexed folders, plus embedded-quote tokenizer support for `path:"..."` / `parent:"..."`.
+- **Image & Video Preview Rotation (`0° / 90° / 180° / 270°`)**: Both built-in image and video previews now support quarter-turn rotation with seamless integration into zoom, 4-way pan, and the top-right minimap.
+- **Crisp Lanczos-2 / Box-Area Preview Downscaling & 4K Native Video Decode**: Upgraded preview resampling to Lanczos-2 / Box-Area filtering and raised native video decode fidelity to 4K so HUD overlays, fine text, and dense technical imagery remain razor-sharp when fit or zoomed.
 
 ## 修复 (Fixes)
-- **Eliminated Screen-Recorder / UIA Freezes (`Not Responding`)**: Implemented a minimal zero-child `IRawElementProviderSimple` (`LeafListProvider`, `uia.rs`) for `WM_GETOBJECT` along with off-screen `LVN_GETDISPINFOW` guards, preventing Windows UI Automation screen recorders and accessibility tools from enumerating 250k+ virtual ListView rows on the UI thread.
-- **Unified Zero-Flicker Live Viewport Pinning**: Live index refreshes now auto-follow only when the list is at the very top with no selection (`top == 0 && !selected`). Whenever scrolled down (`top > 0`) or any item is selected, live refreshes keep the viewport completely frozen (updating only the scrollbar via `SuppressListPaintGuard` / `LiveClientRepaint`) and repaint smoothly on manual scrolling.
-- **Tray Icon Auto-Recovery Across Explorer Restarts & DPI Changes**: Added `TaskbarCreated` message filtering (`ChangeWindowMessageFilterEx`) and bounded retry restoration (`TIMER_TRAY_RESTORE`) so the system tray icon automatically reappears after Explorer restarts.
-- **Self-Default-Handler Launch Loop Guard**: Prevents recursive relaunching when Lighthing is registered as the OS default handler for media files by falling back to the Windows `"Open With"` dialog when pressing Enter on a self-associated media file.
+- **Critical `USN_RECORD_V2` Struct-Padding Bug (`FileNameOffset == 60` vs `size_of == 64`)**: Fixed `name_off_rel >= std::mem::size_of::<USN_RECORD_V2>()` (`60 >= 64`, always false) across `mft.rs` (`enumerate_handle`, `diff_mft_dirs_against_base`) and `usn.rs` (`UsnJournalWatcher::poll_changes`) using `std::mem::offset_of!(USN_RECORD_V2, FileName)`. Restores full NTFS MFT scanning, MFT dir-tree diff self-healing, and live USN event parsing; bumps the audit marker key to `audit2.<D>` so existing installs automatically run one clean MFT audit and heal historical missing files on next startup.
+- **Eliminated 5 Systemic Incremental-Sync Drop Paths**:
+  - Raised `ReadDirectoryChangesW` watcher buffer from `256 KiB` to `1 MiB` (with `[256 KiB, 64 KiB]` fallback) and added an automatic `Overflow` recovery queue (`live-overflow-reconcile`) that blocks `checkpoint_usn_cursors` until recovered.
+  - Added atomic concurrent-write detection during index compaction (`finish_swap_after_compact` via `overlay.mutation_seq()`) and post-swap reconciliation (`notify_base_swapped_ex`) so writes arriving mid-compaction or mid-rebuild are never wiped.
+  - Raised `DIR_CHILD_WALK_CAP` (`2,000 → 50,000`) and queued truncated directories for full fallback reconciliation.
+  - Enabled recursive child indexing on cross-directory folder `Added` moves (with 8.3 short-path prefix rebasing and upsert deduplication).
+  - Added periodic 24-hour MFT dir-tree audits persisted via `audit2.<D>` in `index.lthg.usn`.
+- **Enter-to-Highest-`run_count` Jump Race Fix**: Pressing `Enter` right after typing now waits cleanly for in-flight refinement when the top `run_count` match is missing from preview results and handles cap truncation reliably.
 
 ## 增强 (Enhancements)
-- **Higher-Quality Video Preview Buffering & WebP Image Support**: Raised video decode dimension clamp to `2048px` and frame history budget to `32 MiB` for crisp zoomed inspection, and added `.webp` to native `PreviewKind::Image` decoding.
-- **Installer Shell Media Integration & Clean Uninstall**: Updated `lighthing.iss` with `ChangesAssociations=yes`, default-checked `Open With / Default Apps` & `Preview in Lighthing` tasks, and automatic `--unregister-file-assoc --unregister-media-ctx` cleanup on uninstall.
+- **Fast Parallel Incremental Sync & Startup Catchup**:
+  - Removed `THREAD_MODE_BACKGROUND_BEGIN` (`IoPriorityVeryLow`) disk I/O throttling in `run_startup_catchup` and `run_overflow_reconcile` in favor of CPU-only below-normal priority (`SetThreadPriority(-1)`).
+  - Enlarged `FSCTL_ENUM_USN_DATA` / USN journal buffers (`1 MiB` / `512 KiB` with `64 KiB` / `256 KiB` fallback).
+  - Added single-pass multi-drive base summaries (`collect_drives_dir_summaries`), 3-way parallel Pass-2 `MFT DirDiff`, parallel Pass-1 USN scans, parallel `OpenFileById` FRN resolution, parallel `list_dir_win32` / `paf` scans / `apply_flushed_ops` Phase 1, and parallel `shrink_candidates` / `unseen_dids` checks.
+  - Eliminated redundant 2,000-directory `equal_heap` probes after `Exact USN` catchup.
+  - Lowered live sync structural flush interval (`250ms → 80ms`, throttled `2000ms → 600ms`) and active GUI live-refresh delay (`250ms → 100ms`).

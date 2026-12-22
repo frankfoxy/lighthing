@@ -4,7 +4,7 @@
 
 **[English](README.md) | [简体中文](README_CN.md)**
 
-[![Release](https://img.shields.io/badge/release-v0.6.0-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
+[![Release](https://img.shields.io/badge/release-v0.6.1-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20(Pure%20Win32)-0078d4?style=flat-square)](#why-lighthing--vs-everything)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
@@ -12,7 +12,7 @@
 **Ultra-lightweight, open-source Windows file search engine & instant APP launcher built in Pure Rust + Native Win32.**  
 Combines Everything-style millisecond search, an **Instant Bilingual APP Quick-Launcher (`Alt+Space` / `Alt+A`)**, **Thumbnail Grid view**, **Batch Rename (`Shift+F2`)**, **EFU File List Editor**, Zstd-3 block trigram pruning, live zero-admin sync with USN offline catchup, native Chinese Pinyin search, built-in code/media preview, hold-key translucent Shortcut OSD, a Windows x64 installer, and GitHub auto-updates — using **< 10 MiB private RAM** (`Hybrid` cold footprint) on **14.96 million files**.
 
-<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.6.0 Dark UI with Chinese Pinyin Search" width="900" />
+<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.6.1 Dark UI with Chinese Pinyin Search" width="900" />
 
 </div>
 
@@ -22,7 +22,7 @@ Combines Everything-style millisecond search, an **Instant Bilingual APP Quick-L
 
 Lighthing keeps Everything's speed, query syntax, and familiar workflow — and removes its pain points around memory footprint, application launching, admin privileges, Pinyin search, batch file tooling, file previews, keyboard ergonomics, and closed-source extensibility:
 
-| Capability | **Lighthing v0.6.0** | **Everything 1.4 / 1.5** |
+| Capability | **Lighthing v0.6.1** | **Everything 1.4 / 1.5** |
 |---|---|---|
 | **Private RAM on 14.96M NTFS Entries** | **8.5 – 9.3 MiB** (`Hybrid` mmap cold) / **344.6 MiB** (`In-RAM`), multi-thread `mimalloc` idle trim | **1,116 – 1,248 MiB** (1.5 with folder size + fast sort) |
 | **Warm Query Speed (`kernel32` / `fpga` / `ext:pdf`)** | **1.41 ms / 2.13 ms / 2.61 ms** | 64.40 ms / 81.59 ms / 39.59 ms |
@@ -97,8 +97,8 @@ Measured in isolated processes on Windows x64 (Ryzen AI 9 HX 370, 64 GiB RAM, PC
 | AllTheThings v0.21.1 | 4,339.3 | 100.65 | 107.59 | 92.49 | — |
 
 Release binary & package footprint (`opt-level = 3`, thin LTO, stripped symbols):
-- `lighthing-v0.6.0-windows-x64-setup.exe`: **4.49 MiB** (Inno Setup 6 LZMA2 solid installer containing GUI + CLI + docs)
-- `lighthing-gui.exe`: **7.87 MiB** (pure Win32 API with embedded Pinyin dictionary, `mimalloc`, `zstd`, built-in & sandboxed previewers, and APP Launcher; zero Electron / WebView2 / runtime deps)
+- `lighthing-v0.6.1-windows-x64-setup.exe`: **4.55 MiB** (Inno Setup 6 LZMA2 solid installer containing GUI + CLI + docs)
+- `lighthing-gui.exe`: **8.12 MiB** (pure Win32 API with embedded Pinyin dictionary, `mimalloc`, `zstd`, built-in & sandboxed previewers, and APP Launcher; zero Electron / WebView2 / runtime deps)
 - `lighthing-cli.exe`: **3.56 MiB**
 - Unified `.lthg` v1 index (14.96M entries, Zstd-3 blocks + trigram/ext index): **337.05 MiB** (6.35× basename compression)
 
@@ -116,11 +116,11 @@ Lighthing automatically checks GitHub Releases (`frankfoxy/lighthing`) on startu
 ## Quick Start
 
 ### Option A: Windows Installer or Portable Release
-1. **Windows x64 Installer (Recommended)**: Download **`lighthing-v0.6.0-windows-x64-setup.exe`** from [GitHub Releases](https://github.com/frankfoxy/lighthing/releases).
+1. **Windows x64 Installer (Recommended)**: Download **`lighthing-v0.6.1-windows-x64-setup.exe`** from [GitHub Releases](https://github.com/frankfoxy/lighthing/releases).
    - **Zero-friction fast first launch**: Opens immediately after installation with no missing-index popup — triggers a single optional UAC elevation for seconds-fast NTFS MFT indexing (with live item-count & stage progress in both the status bar and ListView, or seamless multi-core work-stealing folder scan if UAC is declined) while the APP Quick-Launcher works immediately.
    - Defaults to per-user install (`%LOCALAPPDATA%\Programs\Lighthing`) with **zero UAC prompt** so built-in GitHub self-updates remain seamless, while allowing all-users `Program Files` selection in the setup dialog.
    - Offers optional Start Menu & Desktop shortcuts, Explorer folder context menu (`Search with Lighthing...`), **Open With / Default Apps** registration and `"Preview in Lighthing"` right-click menu for 24 video & image formats, logon autostart (`--minimized`), and `PATH` registration for `lighthing-cli`.
-2. **Portable / Standalone**: Grab **`lighthing-v0.6.0-windows-x64.zip`** (`lighthing-gui.exe` + `lighthing-cli.exe`) or standalone **`lighthing-gui.exe`**.
+2. **Portable / Standalone**: Grab **`lighthing-v0.6.1-windows-x64.zip`** (`lighthing-gui.exe` + `lighthing-cli.exe`) or standalone **`lighthing-gui.exe`**.
 
 ### Option B: Build from Source
 
@@ -129,7 +129,7 @@ Lighthing automatically checks GitHub Releases (`frankfoxy/lighthing`) on startu
 cargo build --workspace --release
 
 # Build the Windows Inno Setup installer into .\dist\
-.\packaging\windows\build-installer.ps1 -Version 0.6.0 -Tag v0.6.0
+.\packaging\windows\build-installer.ps1 -Version 0.6.1 -Tag v0.6.1
 
 # Index folders without Administrator privileges:
 .\target\release\lighthing-cli.exe index --dir D:\Projects --out "$env:LOCALAPPDATA\Lighthing\index.lthg"
@@ -167,12 +167,12 @@ If you are migrating from Everything:
 
 ---
 
-## What's New in `v0.6.0`
+## What's New in `v0.6.1`
 
-- **Interactive Video Preview Zoom, 4-Way Pan & Top-Right Minimap**: Video preview now shares the full image viewport engine — cursor-anchored wheel zoom up to `64×`, 4-way drag / `W/A/S/D` / arrow panning, persistent zoom/pan across playback frames, top-right bird's-eye minimap (`Shift+M`), `[Loupe] [1:1] [Fit] [Map]` pills, double-click `Fit ↔ 1:1`, `,`/`.` frame stepping, `2048px` decode clamp, `32 MiB` frame history budget, and `.webp` image preview support.
-- **Explorer "Open With", Default Apps & `parent:` Media Quick-Browse**: Registers Lighthing for 24 video & image formats (14 video + 10 image) in HKCU `"Open With"`, Windows Default Apps, and optional `"Preview in Lighthing"` right-click menu (configurable in `Options → General` & installer). Opening media files hands off via cross-UIPI `WM_COPYDATA` (no UAC), filters directly to `parent:"<dir>"` via zero-Zstd `DirTable::find_exact_dir_ids` + delta overlay, selects the target, and opens preview for instant `↑`/`↓` browsing. Includes self-default-handler launch loop protection.
-- **UIA Screen-Recorder Freeze Fix, Unified Viewport Pinning & Tray Recovery**: Adds a zero-child `IRawElementProviderSimple` (`uia.rs`) to stop UIA screen recorders from enumerating 250k+ rows, unifies live auto-follow (`top == 0 && !selected`) vs scrollbar-only frozen updates (`top > 0 || selected`), and auto-recovers the tray icon on `TaskbarCreated` Explorer restarts.
-- **v0.5.8 & Earlier Highlights Included**: Selection-anchored zero-flicker updates, scheduled auto-update checking with colored Windows 11 title bar accent, out-of-process OS Previewer Sandbox (`--preview-host`), first-run UAC NTFS MFT indexing, Instant Bilingual **APP Quick-Launcher** (`Alt+Space` / `Alt+A`), **Thumbnail Grid View**, **Batch Rename (`Shift+F2`)**, **Built-in EFU Editor**, and ~42% active GUI RAM reduction.
+- **Critical `USN_RECORD_V2` Fix & Self-Healing Incremental Sync**: Fixes the `FileNameOffset` (`60 >= 64`) padding bug that silently dropped MFT/USN records in `mft.rs` and `usn.rs`, bumps the audit marker to `audit2.<D>` for automatic one-time historical healing, raises the watcher buffer to `1 MiB` with `Overflow` recovery & cursor blocking, eliminates compaction/rebuild concurrent-write races (`mutation_seq`), raises `DIR_CHILD_WALK_CAP` (`2,000 → 50,000`), and walks moved folders recursively with 8.3 short-path rebasing.
+- **Fast Parallel Incremental Catchup & Lower Live Latency**: Removes `THREAD_MODE_BACKGROUND_BEGIN` (`IoPriorityVeryLow`) disk I/O throttling, enlarges MFT/USN buffers (`1 MiB` / `512 KiB`), adds single-pass multi-drive base summaries, 3-way parallel Pass-2 `MFT DirDiff`, parallel Pass-1 USN / `OpenFileById` / `list_dir_win32` / `paf` scans, skips redundant `equal_heap` probes after `Exact USN`, and lowers live flush (`80ms`) & GUI refresh (`100ms`) latencies.
+- **Preview Rotation, Crisp Resampling & `Enter`-to-Top-`run_count` Fix**: Adds `0°/90°/180°/270°` rotation to image and video previews, Lanczos-2 / Box-Area downscaling with 4K native video decode, and fixes the race when pressing `Enter` immediately after typing.
+- **v0.6.0 & Earlier Highlights Included**: Built-in video zoom/pan/minimap preview, Explorer `"Open With"` / Default Apps & `parent:` media quick-browse, UIA screen-recorder freeze fix, unified zero-flicker viewport pinning, scheduled auto-update checking with colored Windows 11 title bar accent, OS Previewer Sandbox (`--preview-host`), APP Quick-Launcher, Thumbnail Grid, Batch Rename, and EFU Editor.
 
 See full history in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) and architecture deep-dives in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

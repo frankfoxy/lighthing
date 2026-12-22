@@ -1816,6 +1816,76 @@ impl CompiledPathMatcher {
     pub fn has_meta_filter(&self) -> bool {
         expr_contains_size_or_date(&self.expr)
     }
+
+    /// Conservative path-only prefilter: returns `false` only when `full_path`
+    /// definitely cannot match regardless of entry metadata (`is_dir`, `size`, `mtime_sec`).
+    pub fn may_match_path_without_meta(&self, full_path: &str) -> bool {
+        let trimmed = full_path.trim_end_matches('\\');
+        let name = match trimmed.rfind('\\') {
+            Some(pos) => &trimmed[pos + 1..],
+            None => trimmed,
+        };
+        eval_expr_may_match_without_meta(&self.expr, name, trimmed, &self.opts)
+    }
+}
+
+fn eval_expr_may_match_without_meta(
+    expr: &Expr,
+    name: &str,
+    full_path: &str,
+    opts: &SearchOptions,
+) -> bool {
+    match expr {
+        Expr::All => true,
+        Expr::Never => false,
+        Expr::And(parts) => {
+            let norm_parts;
+            let eff_parts: &[Expr] = if opts.whole_mode() == WholeMatchMode::FullName {
+                if let Some(p) = coalesce_and_for_full_name(parts) {
+                    norm_parts = p;
+                    &norm_parts
+                } else {
+                    parts
+                }
+            } else {
+                parts
+            };
+            eff_parts
+                .iter()
+                .all(|p| eval_expr_may_match_without_meta(p, name, full_path, opts))
+        }
+        Expr::Or(parts) => parts
+            .iter()
+            .any(|p| eval_expr_may_match_without_meta(p, name, full_path, opts)),
+        Expr::Not(inner) => {
+            if expr_needs_meta(inner) {
+                true
+            } else {
+                !eval_expr_may_match_without_meta(inner, name, full_path, opts)
+            }
+        }
+        Expr::Ext(exts) => {
+            let Some(dot) = name.rfind('.') else {
+                return false;
+            };
+            if dot == 0 || dot + 1 >= name.len() {
+                return false;
+            }
+            let ext = name[dot + 1..].to_ascii_lowercase();
+            exts.iter().any(|e| e == &ext)
+        }
+        Expr::FileOnly | Expr::FolderOnly | Expr::SizeRange { .. } | Expr::ModifiedRange { .. } => {
+            true
+        }
+        Expr::ParentDir { .. }
+        | Expr::PathText { .. }
+        | Expr::Wildcard { .. }
+        | Expr::Regex { .. }
+        | Expr::Text { .. } => {
+            let mut no_meta = || None;
+            eval_expr_on_path_lazy(expr, name, full_path, &mut no_meta, opts)
+        }
+    }
 }
 
 fn expr_contains_size_or_date(expr: &Expr) -> bool {
@@ -2594,5 +2664,76 @@ mod tests {
 
         drop(eng);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn may_match_path_without_meta_is_conservative_and_filters_fast() {
+        let now = 1_797_900_000u32;
+        let base = SearchOptions {
+            now_unix_sec: Some(now),
+            pinyin: true,
+            ..Default::default()
+        };
+        let queries = [
+            "rustdesk",
+            "usb tree",
+            "file: rustdesk",
+            "ext:exe rustdesk",
+            "ext:pdf a7",
+            "size:>1mb rustdesk",
+            "dm:today rustdesk",
+            "!file: rustdesk",
+            "!(rustdesk file:) tree",
+            "rustdesk|tree",
+            "folder: apps",
+            r#"parent:"D:\Tools" *.exe"#,
+        ];
+        let samples = [
+            (r"F:\EDA\RustDesk\RustDesk.exe", false, Some(428_056u64), now - 60),
+            (r"F:\EDA\RustDesk\RustDesk.exe", false, Some(5_000_000u64), now - 60),
+            (r"D:\Tools\rustdesk", true, None, now - 86_400 * 10),
+            (r"D:\Tools\UsbTreeView.exe", false, Some(777_744u64), now - 100),
+            (r"D:\Docs\A7196_Datasheet_v1.7.pdf", false, Some(1_000_000u64), now - 500),
+            (r"D:\Apps\readme.txt", false, Some(10u64), now - 10),
+            (r"D:\Apps\sub", true, None, now - 10),
+            (r"D:\Tools\tool_tree.exe", false, Some(2_000_000u64), now - 10),
+            (r"D:\Tools\.exe", false, Some(10u64), now - 10),
+            (r"D:\Tools\noext", false, Some(10u64), now - 10),
+        ];
+
+        for q in queries {
+            let opts = SearchOptions {
+                query: q.into(),
+                ..base.clone()
+            };
+            let matcher = CompiledPathMatcher::from_opts(&opts);
+            for &(path, is_dir, size, mtime) in &samples {
+                let exact = matcher.matches(path, is_dir, size, mtime);
+                let pre = matcher.may_match_path_without_meta(path);
+                if exact {
+                    assert!(
+                        pre,
+                        "false negative for query={q:?} path={path:?} is_dir={is_dir} size={size:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify actual rejection power on obvious non-matches.
+        let m_exe = CompiledPathMatcher::from_opts(&SearchOptions {
+            query: "ext:exe rustdesk".into(),
+            ..base.clone()
+        });
+        assert!(!m_exe.may_match_path_without_meta(r"D:\Apps\readme.txt"));
+        assert!(!m_exe.may_match_path_without_meta(r"D:\Tools\UsbTreeView.exe"));
+        assert!(!m_exe.may_match_path_without_meta(r"D:\Tools\.exe"));
+        assert!(m_exe.may_match_path_without_meta(r"F:\EDA\RustDesk\RustDesk.exe"));
+
+        let m_meta = CompiledPathMatcher::from_opts(&SearchOptions {
+            query: "!file: rustdesk".into(),
+            ..base
+        });
+        assert!(m_meta.may_match_path_without_meta(r"D:\Tools\rustdesk"));
+        assert!(m_meta.may_match_path_without_meta(r"F:\EDA\RustDesk\RustDesk.exe"));
     }
 }

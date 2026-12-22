@@ -42,7 +42,7 @@ const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
 const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED: u32 = 0x20;
 
 const MAX_HISTORY_FRAMES: usize = 20;
-const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
 const GUID_NULL: GUID = GUID::from_u128(0);
 const IID_IMF2DBUFFER: GUID = GUID::from_u128(0x7dc9d5f9_9ed9_44ec_9bbf_0600bb589fbb);
@@ -450,7 +450,7 @@ impl VideoController {
         let cmd = VideoCmd::Open {
             gen,
             path,
-            max_dim: max_dim.clamp(320, 2048),
+            max_dim: max_dim.clamp(320, 3840),
             muted,
             speed,
         };
@@ -815,27 +815,91 @@ pub unsafe fn scale_and_rotate_bgra(
 
     let mut out = vec![0u8; dst_w * dst_h * 4];
     let pitch_isize = pitch as isize;
-    for dy in 0..dst_h {
-        let out_row = dy * dst_w * 4;
-        for dx in 0..dst_w {
-            let (ux, uy) = match rot {
-                90 => (dy, unrot_h - 1 - dx),
-                180 => (unrot_w - 1 - dx, unrot_h - 1 - dy),
-                270 => (unrot_w - 1 - dy, dx),
-                _ => (dx, dy),
-            };
-            let sx = ((ux * src_w as usize) / unrot_w.max(1)).min(src_w as usize - 1);
-            let sy = ((uy * src_h as usize) / unrot_h.max(1)).min(src_h as usize - 1);
-            let (b, g, r) = unsafe {
-                let row_ptr = scan0.offset(sy as isize * pitch_isize);
-                let px = row_ptr.add(sx * 4);
-                (*px, *px.add(1), *px.add(2))
-            };
-            let di = out_row + dx * 4;
-            out[di] = b;
-            out[di + 1] = g;
-            out[di + 2] = r;
-            out[di + 3] = 255;
+    let sw_usize = src_w as usize;
+    let sh_usize = src_h as usize;
+
+    if dst_w == orig_w as usize && dst_h == orig_h as usize {
+        // Lossless 1:1 native copy (zero integer division)
+        if rot == 0 {
+            for dy in 0..dst_h {
+                let out_row = dy * dst_w * 4;
+                let row_ptr = unsafe { scan0.offset(dy as isize * pitch_isize) };
+                for dx in 0..dst_w {
+                    let (b, g, r) = unsafe {
+                        let px = row_ptr.add(dx * 4);
+                        (*px, *px.add(1), *px.add(2))
+                    };
+                    let di = out_row + dx * 4;
+                    out[di] = b;
+                    out[di + 1] = g;
+                    out[di + 2] = r;
+                    out[di + 3] = 255;
+                }
+            }
+        } else {
+            for dy in 0..dst_h {
+                let out_row = dy * dst_w * 4;
+                for dx in 0..dst_w {
+                    let (sx, sy) = match rot {
+                        90 => (dy, sh_usize - 1 - dx),
+                        180 => (sw_usize - 1 - dx, sh_usize - 1 - dy),
+                        _ => (sw_usize - 1 - dy, dx),
+                    };
+                    let (b, g, r) = unsafe {
+                        let row_ptr = scan0.offset(sy as isize * pitch_isize);
+                        let px = row_ptr.add(sx * 4);
+                        (*px, *px.add(1), *px.add(2))
+                    };
+                    let di = out_row + dx * 4;
+                    out[di] = b;
+                    out[di + 1] = g;
+                    out[di + 2] = r;
+                    out[di + 3] = 255;
+                }
+            }
+        }
+    } else {
+        // Exact integer box/area averaging when downscaling >max_dim videos so thin strokes survive
+        for dy in 0..dst_h {
+            let out_row = dy * dst_w * 4;
+            for dx in 0..dst_w {
+                let (ux, uy) = match rot {
+                    90 => (dy, unrot_h - 1 - dx),
+                    180 => (unrot_w - 1 - dx, unrot_h - 1 - dy),
+                    270 => (unrot_w - 1 - dy, dx),
+                    _ => (dx, dy),
+                };
+                let sx0 = (ux * sw_usize) / unrot_w.max(1);
+                let sx1 = (((ux + 1) * sw_usize) / unrot_w.max(1))
+                    .max(sx0 + 1)
+                    .min(sw_usize);
+                let sy0 = (uy * sh_usize) / unrot_h.max(1);
+                let sy1 = (((uy + 1) * sh_usize) / unrot_h.max(1))
+                    .max(sy0 + 1)
+                    .min(sh_usize);
+                let mut sum_b = 0u64;
+                let mut sum_g = 0u64;
+                let mut sum_r = 0u64;
+                let mut cnt = 0u64;
+                for sy in sy0..sy1 {
+                    let row_ptr = unsafe { scan0.offset(sy as isize * pitch_isize) };
+                    for sx in sx0..sx1 {
+                        unsafe {
+                            let px = row_ptr.add(sx * 4);
+                            sum_b += *px as u64;
+                            sum_g += *px.add(1) as u64;
+                            sum_r += *px.add(2) as u64;
+                        }
+                        cnt += 1;
+                    }
+                }
+                let half = cnt / 2;
+                let di = out_row + dx * 4;
+                out[di] = ((sum_b + half) / cnt) as u8;
+                out[di + 1] = ((sum_g + half) / cnt) as u8;
+                out[di + 2] = ((sum_r + half) / cnt) as u8;
+                out[di + 3] = 255;
+            }
         }
     }
 
@@ -2034,6 +2098,46 @@ mod tests {
         let r270 = unsafe { scale_and_rotate_bgra(src.as_ptr(), 8, 2, 2, 100, 270) }.unwrap();
         // CW 270: (0,0) becomes old (1,0) Green
         assert_eq!(&r270.bgra[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn scale_and_rotate_bgra_native_and_area_downscale_preserves_thin_strokes() {
+        // 1) Exact 1:1 native copy preserves every pixel identically
+        let mut src_1x1 = [0u8; 4 * 2 * 4];
+        for i in 0..(4 * 2) {
+            src_1x1[i * 4] = (i * 19) as u8;
+            src_1x1[i * 4 + 1] = (i * 37) as u8;
+            src_1x1[i * 4 + 2] = (i * 53) as u8;
+            src_1x1[i * 4 + 3] = 0;
+        }
+        let native = unsafe { scale_and_rotate_bgra(src_1x1.as_ptr(), 16, 4, 2, 3840, 0) }.unwrap();
+        assert_eq!((native.width, native.height), (4, 2));
+        for i in 0..(4 * 2) {
+            assert_eq!(&native.bgra[i * 4..i * 4 + 3], &src_1x1[i * 4..i * 4 + 3]);
+            assert_eq!(native.bgra[i * 4 + 3], 255);
+        }
+
+        // 2) Downscaling 256x64 to max_dim=64 (4x shrink): a 1px bright white stroke at x=2 (middle of
+        //    first 4-col bucket) would be dropped by nearest-neighbor at sx=0, but area averaging keeps it > 0.
+        let (w, h) = (256usize, 64usize);
+        let mut src = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let idx = (y * w + 2) * 4;
+            src[idx] = 255;
+            src[idx + 1] = 255;
+            src[idx + 2] = 255;
+        }
+        let ds = unsafe { scale_and_rotate_bgra(src.as_ptr(), (w * 4) as i32, w as u32, h as u32, 64, 0) }.unwrap();
+        assert_eq!((ds.width, ds.height), (64, 16));
+        for y in 0..16 {
+            let di = (y * 64) * 4;
+            assert!(ds.bgra[di] >= 60, "expected averaged bright stroke at row {y}, got {}", ds.bgra[di]);
+            assert!(ds.bgra[di + 1] >= 60);
+            assert!(ds.bgra[di + 2] >= 60);
+            assert_eq!(ds.bgra[di + 3], 255);
+        }
+        // Adjacent unaffected bucket (x=1) remains black
+        assert_eq!(ds.bgra[4], 0);
     }
 
     #[test]

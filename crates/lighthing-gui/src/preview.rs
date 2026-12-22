@@ -1962,6 +1962,8 @@ struct PaneState {
     btn_flip_rect: RECT,
     btn_close_rect: RECT,
     btn_img_loupe_rect: RECT,
+    btn_img_rot_ccw_rect: RECT,
+    btn_img_rot_cw_rect: RECT,
     btn_img_1to1_rect: RECT,
     btn_img_fit_rect: RECT,
     btn_img_map_rect: RECT,
@@ -1971,6 +1973,8 @@ struct PaneState {
     hot_flip: bool,
     hot_close: bool,
     hot_img_loupe: bool,
+    hot_img_rot_ccw: bool,
+    hot_img_rot_cw: bool,
     hot_img_1to1: bool,
     hot_img_fit: bool,
     hot_img_map: bool,
@@ -2486,15 +2490,26 @@ unsafe fn paint_pane(st: &mut PaneState) {
 
     let is_visual = matches!(st.content, PreviewContent::Image(_) | PreviewContent::Video(_));
     let zero_rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    if is_visual && right_edge - pad >= scale(128, dpi) {
+    if is_visual && right_edge - pad >= scale(176, dpi) {
         st.btn_img_map_rect = alloc_btn(&mut right_edge, scale(if st.is_zh { 32 } else { 30 }, dpi));
         st.btn_img_fit_rect = alloc_btn(&mut right_edge, scale(if st.is_zh { 32 } else { 26 }, dpi));
         st.btn_img_1to1_rect = alloc_btn(&mut right_edge, scale(28, dpi));
+        st.btn_img_rot_cw_rect = alloc_btn(&mut right_edge, btn_sz);
+        st.btn_img_rot_ccw_rect = alloc_btn(&mut right_edge, btn_sz);
         st.btn_img_loupe_rect = alloc_btn(&mut right_edge, scale(if st.is_zh { 32 } else { 38 }, dpi));
+    } else if is_visual && right_edge - pad >= scale(104, dpi) {
+        st.btn_img_map_rect = zero_rc;
+        st.btn_img_fit_rect = alloc_btn(&mut right_edge, scale(if st.is_zh { 32 } else { 26 }, dpi));
+        st.btn_img_1to1_rect = zero_rc;
+        st.btn_img_rot_cw_rect = alloc_btn(&mut right_edge, btn_sz);
+        st.btn_img_rot_ccw_rect = alloc_btn(&mut right_edge, btn_sz);
+        st.btn_img_loupe_rect = zero_rc;
     } else {
         st.btn_img_map_rect = zero_rc;
         st.btn_img_fit_rect = zero_rc;
         st.btn_img_1to1_rect = zero_rc;
+        st.btn_img_rot_cw_rect = zero_rc;
+        st.btn_img_rot_ccw_rect = zero_rc;
         st.btn_img_loupe_rect = zero_rc;
     }
     let title_right = right_edge;
@@ -2586,9 +2601,18 @@ unsafe fn paint_pane(st: &mut PaneState) {
         let amber_hot = if st.dark { rgb(72, 54, 24) } else { rgb(248, 226, 184) };
         let amber_act = if st.dark { rgb(66, 42, 14) } else { rgb(254, 235, 198) };
 
+        let rot_active = st.img_view.rotation_quarters != 0;
         fill_pill(
             &st.btn_img_loupe_rect,
             if st.hot_img_loupe { amber_hot } else if loupe_active { amber_act } else { idle_bg },
+        );
+        fill_pill(
+            &st.btn_img_rot_ccw_rect,
+            if st.hot_img_rot_ccw { blue_hot } else if rot_active { blue_act } else { idle_bg },
+        );
+        fill_pill(
+            &st.btn_img_rot_cw_rect,
+            if st.hot_img_rot_cw { blue_hot } else if rot_active { blue_act } else { idle_bg },
         );
         fill_pill(
             &st.btn_img_1to1_rect,
@@ -2644,7 +2668,7 @@ unsafe fn paint_pane(st: &mut PaneState) {
         let mut r_wp = st.btn_wrap_rect;
         DrawTextW(hdc, wp_str.as_ptr(), (wp_str.len() - 1) as i32, &mut r_wp, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
-    if is_visual && st.btn_img_map_rect.right > st.btn_img_map_rect.left {
+    if is_visual && st.btn_img_fit_rect.right > st.btn_img_fit_rect.left {
         SelectObject(hdc, st.font_micro as _);
         let is_video_cur = matches!(st.content, PreviewContent::Video(_));
         let est_vp = RECT {
@@ -2664,6 +2688,16 @@ unsafe fn paint_pane(st: &mut PaneState) {
         };
         let active_blue = if st.dark { rgb(125, 211, 252) } else { rgb(29, 78, 216) };
         let active_amber = if st.dark { rgb(251, 191, 36) } else { rgb(180, 83, 9) };
+        let rot_active = st.img_view.rotation_quarters != 0;
+
+        if st.btn_img_rot_ccw_rect.right > st.btn_img_rot_ccw_rect.left {
+            let ccw_col = if rot_active || st.hot_img_rot_ccw { active_blue } else { fg_muted };
+            crate::ui_draw::draw_rotate_icon(hdc, &st.btn_img_rot_ccw_rect, false, ccw_col, dpi);
+        }
+        if st.btn_img_rot_cw_rect.right > st.btn_img_rot_cw_rect.left {
+            let cw_col = if rot_active || st.hot_img_rot_cw { active_blue } else { fg_muted };
+            crate::ui_draw::draw_rotate_icon(hdc, &st.btn_img_rot_cw_rect, true, cw_col, dpi);
+        }
 
         let img_btns: [(&RECT, &str, bool, u32); 4] = [
             (&st.btn_img_loupe_rect, if st.is_zh { "取色" } else { "Loupe" }, loupe_active || st.hot_img_loupe, active_amber),
@@ -2672,10 +2706,12 @@ unsafe fn paint_pane(st: &mut PaneState) {
             (&st.btn_img_map_rect, if st.is_zh { "鸟瞰" } else { "Map" }, st.img_view.minimap_on || st.hot_img_map, active_blue),
         ];
         for (rc_b, lbl, lit, lit_col) in img_btns {
-            SetTextColor(hdc, if lit { lit_col } else { fg_muted });
-            let wl = wide(lbl);
-            let mut rb = *rc_b;
-            DrawTextW(hdc, wl.as_ptr(), (wl.len() - 1) as i32, &mut rb, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if rc_b.right > rc_b.left {
+                SetTextColor(hdc, if lit { lit_col } else { fg_muted });
+                let wl = wide(lbl);
+                let mut rb = *rc_b;
+                DrawTextW(hdc, wl.as_ptr(), (wl.len() - 1) as i32, &mut rb, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
         }
     }
 
@@ -2711,14 +2747,27 @@ unsafe fn paint_pane(st: &mut PaneState) {
                     bottom: (h - scale(28, dpi)).max(hdr_h + scale(5, dpi)),
                 };
                 let z_pct = (st.img_view.effective_zoom(im, &est_vp) * 100.0).round() as i32;
-                format!(
-                    "{} · {}×{} · {}% · {}",
-                    im.source_label,
-                    im.orig_width,
-                    im.orig_height,
-                    z_pct,
-                    fmt_size_short(st.current_size, st.current_is_dir)
-                )
+                let rot_deg = st.img_view.rotation_degrees();
+                if rot_deg != 0 {
+                    format!(
+                        "{} · {}×{} · {}° · {}% · {}",
+                        im.source_label,
+                        im.orig_width,
+                        im.orig_height,
+                        rot_deg,
+                        z_pct,
+                        fmt_size_short(st.current_size, st.current_is_dir)
+                    )
+                } else {
+                    format!(
+                        "{} · {}×{} · {}% · {}",
+                        im.source_label,
+                        im.orig_width,
+                        im.orig_height,
+                        z_pct,
+                        fmt_size_short(st.current_size, st.current_is_dir)
+                    )
+                }
             }
             PreviewContent::Video(v) => {
                 let est_vp = RECT {
@@ -2728,14 +2777,27 @@ unsafe fn paint_pane(st: &mut PaneState) {
                     bottom: (h - scale(4, dpi)).max(hdr_h + scale(5, dpi)),
                 };
                 let z_pct = (st.img_view.effective_zoom(&v.frame.image, &est_vp) * 100.0).round() as i32;
-                format!(
-                    "Video · {}×{} · {} · {}% · {}",
-                    v.meta.orig_width,
-                    v.meta.orig_height,
-                    fmt_fps_short(v.meta.fps()),
-                    z_pct,
-                    fmt_size_short(st.current_size, false)
-                )
+                let rot_deg = st.img_view.rotation_degrees();
+                if rot_deg != 0 {
+                    format!(
+                        "Video · {}×{} · {} · {}° · {}% · {}",
+                        v.meta.orig_width,
+                        v.meta.orig_height,
+                        fmt_fps_short(v.meta.fps()),
+                        rot_deg,
+                        z_pct,
+                        fmt_size_short(st.current_size, false)
+                    )
+                } else {
+                    format!(
+                        "Video · {}×{} · {} · {}% · {}",
+                        v.meta.orig_width,
+                        v.meta.orig_height,
+                        fmt_fps_short(v.meta.fps()),
+                        z_pct,
+                        fmt_size_short(st.current_size, false)
+                    )
+                }
             }
             PreviewContent::Code { encoding, lang, .. } => format!(
                 "{} · {} · {}",
@@ -3531,15 +3593,21 @@ unsafe fn scrub_x_to_hns(rc: &RECT, x: i32, dur_hns: i64) -> i64 {
 }
 
 unsafe fn copy_video_frame_to_clipboard(st: &mut PaneState) -> bool {
+    let rot_q = st.img_view.rotation_quarters;
     let PreviewContent::Video(v) = &mut st.content else {
         return false;
     };
-    let ok = copy_bgra_image_to_clipboard(
-        st.hwnd,
-        v.frame.image.width,
-        v.frame.image.height,
-        &v.frame.image.bgra,
-    );
+    let ok = if (rot_q & 3) == 0 {
+        copy_bgra_image_to_clipboard(
+            st.hwnd,
+            v.frame.image.width,
+            v.frame.image.height,
+            &v.frame.image.bgra,
+        )
+    } else {
+        let (rw, rh, rbuf) = crate::image_view::rotate_bgra_copy(&v.frame.image, rot_q);
+        copy_bgra_image_to_clipboard(st.hwnd, rw, rh, &rbuf)
+    };
     if ok {
         v.copied_flash_until = Some(Instant::now() + Duration::from_millis(900));
         if !st.hwnd.is_null() {
@@ -3762,6 +3830,34 @@ unsafe fn handle_video_key_inner(st: &mut PaneState, vk: u16, ctrl: bool, shift:
             }
             false
         }
+        0x52 => {
+            if let PreviewContent::Video(v) = &st.content {
+                if shift {
+                    st.img_view.rotate_ccw(&v.frame.image, &canvas_rc);
+                } else {
+                    st.img_view.rotate_cw(&v.frame.image, &canvas_rc);
+                }
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+            false
+        }
+        0xDB => {
+            if let PreviewContent::Video(v) = &st.content {
+                st.img_view.rotate_ccw(&v.frame.image, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+            false
+        }
+        0xDD => {
+            if let PreviewContent::Video(v) = &st.content {
+                st.img_view.rotate_cw(&v.frame.image, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+                return true;
+            }
+            false
+        }
         0x57 | 0x41 | 0x53 | 0x44 => {
             // W / A / S / D -> pan zoomed video
             if let PreviewContent::Video(v) = &st.content {
@@ -3809,8 +3905,14 @@ unsafe fn flash_image_msg(st: &mut PaneState, msg: String) {
 }
 
 unsafe fn copy_current_image_to_clipboard(st: &mut PaneState) -> bool {
+    let rot_q = st.img_view.rotation_quarters;
     let ok = if let PreviewContent::Image(im) = &st.content {
-        copy_bgra_image_to_clipboard(st.hwnd, im.width, im.height, &im.bgra)
+        if (rot_q & 3) == 0 {
+            copy_bgra_image_to_clipboard(st.hwnd, im.width, im.height, &im.bgra)
+        } else {
+            let (rw, rh, rbuf) = crate::image_view::rotate_bgra_copy(im, rot_q);
+            copy_bgra_image_to_clipboard(st.hwnd, rw, rh, &rbuf)
+        }
     } else {
         false
     };
@@ -3822,7 +3924,7 @@ unsafe fn copy_current_image_to_clipboard(st: &mut PaneState) -> bool {
 }
 
 unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT) {
-    let (hwnd, canvas_rc, sample, has_alpha, loupe_active, minimap_on, fit_mode, is_zh, is_video) = {
+    let (hwnd, canvas_rc, sample, has_alpha, loupe_active, minimap_on, fit_mode, rot_q, is_zh, is_video) = {
         let Ok(st) = rc.try_borrow() else {
             return;
         };
@@ -3847,6 +3949,7 @@ unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT)
             st.img_view.is_loupe_active(im, &canvas_rc),
             st.img_view.minimap_on,
             st.img_view.fit_mode,
+            st.img_view.rotation_quarters & 3,
             st.is_zh,
             is_video,
         )
@@ -3863,6 +3966,10 @@ unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT)
     const IDM_IMG_MINIMAP: usize = 105;
     const IDM_IMG_1TO1: usize = 106;
     const IDM_IMG_FIT: usize = 107;
+    const IDM_IMG_ROT_CW: usize = 108;
+    const IDM_IMG_ROT_CCW: usize = 109;
+    const IDM_IMG_ROT_180: usize = 110;
+    const IDM_IMG_ROT_RESET: usize = 111;
 
     if let Some(s) = sample {
         let px_txt = if is_zh {
@@ -3920,6 +4027,20 @@ unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT)
         MF_STRING | if fit_mode { MF_CHECKED } else { 0 },
         IDM_IMG_FIT,
         wide(lbl_fit).as_ptr(),
+    );
+    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+    let lbl_cw = if is_zh { "顺时针旋转 90°\tR" } else { "Rotate 90° CW\tR" };
+    let lbl_ccw = if is_zh { "逆时针旋转 90°\tShift+R" } else { "Rotate 90° CCW\tShift+R" };
+    let lbl_180 = if is_zh { "旋转 180°" } else { "Rotate 180°" };
+    let lbl_rot_rst = if is_zh { "重置旋转 (0°)" } else { "Reset Rotation (0°)" };
+    AppendMenuW(hmenu, MF_STRING, IDM_IMG_ROT_CW, wide(lbl_cw).as_ptr());
+    AppendMenuW(hmenu, MF_STRING, IDM_IMG_ROT_CCW, wide(lbl_ccw).as_ptr());
+    AppendMenuW(hmenu, MF_STRING, IDM_IMG_ROT_180, wide(lbl_180).as_ptr());
+    AppendMenuW(
+        hmenu,
+        MF_STRING | if rot_q == 0 { MF_GRAYED } else { 0 },
+        IDM_IMG_ROT_RESET,
+        wide(lbl_rot_rst).as_ptr(),
     );
 
     let mut scr_pt = POINT { x: 0, y: 0 };
@@ -3986,6 +4107,30 @@ unsafe fn show_image_context_menu(rc: &Rc<RefCell<PaneState>>, client_pt: POINT)
         IDM_IMG_FIT => {
             if let Some(im) = visual_image(&st.content) {
                 st.img_view.set_fit(im);
+                InvalidateRect(st.hwnd, null(), 0);
+            }
+        }
+        IDM_IMG_ROT_CW => {
+            if let Some(im) = visual_image(&st.content) {
+                st.img_view.rotate_cw(im, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+            }
+        }
+        IDM_IMG_ROT_CCW => {
+            if let Some(im) = visual_image(&st.content) {
+                st.img_view.rotate_ccw(im, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+            }
+        }
+        IDM_IMG_ROT_180 => {
+            if let Some(im) = visual_image(&st.content) {
+                st.img_view.rotate_180(im, &canvas_rc);
+                InvalidateRect(st.hwnd, null(), 0);
+            }
+        }
+        IDM_IMG_ROT_RESET => {
+            if let Some(im) = visual_image(&st.content) {
+                st.img_view.reset_rotation(im, &canvas_rc);
                 InvalidateRect(st.hwnd, null(), 0);
             }
         }
@@ -4085,6 +4230,25 @@ unsafe fn handle_image_key_inner(st: &mut PaneState, vk: u16, ctrl: bool, shift:
         }
         0x4D => {
             st.img_view.minimap_on = !st.img_view.minimap_on;
+            InvalidateRect(st.hwnd, null(), 0);
+            true
+        }
+        0x52 => {
+            if shift {
+                st.img_view.rotate_ccw(im, &canvas_rc);
+            } else {
+                st.img_view.rotate_cw(im, &canvas_rc);
+            }
+            InvalidateRect(st.hwnd, null(), 0);
+            true
+        }
+        0xDB => {
+            st.img_view.rotate_ccw(im, &canvas_rc);
+            InvalidateRect(st.hwnd, null(), 0);
+            true
+        }
+        0xDD => {
+            st.img_view.rotate_cw(im, &canvas_rc);
             InvalidateRect(st.hwnd, null(), 0);
             true
         }
@@ -4374,6 +4538,8 @@ unsafe fn preview_pane_wnd_proc_inner(
             let hf = pt_in_rect(&st.btn_flip_rect, pt);
             let hc = pt_in_rect(&st.btn_close_rect, pt);
             let hil = pt_in_rect(&st.btn_img_loupe_rect, pt);
+            let hrot_ccw = pt_in_rect(&st.btn_img_rot_ccw_rect, pt);
+            let hrot_cw = pt_in_rect(&st.btn_img_rot_cw_rect, pt);
             let hi1 = pt_in_rect(&st.btn_img_1to1_rect, pt);
             let hif = pt_in_rect(&st.btn_img_fit_rect, pt);
             let him = pt_in_rect(&st.btn_img_map_rect, pt);
@@ -4411,7 +4577,7 @@ unsafe fn preview_pane_wnd_proc_inner(
                 }
             }
 
-            if hw || hh || hm || hf || hc || hil || hi1 || hif || him {
+            if hw || hh || hm || hf || hc || hil || hrot_ccw || hrot_cw || hi1 || hif || him {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                 let owned_tip: String;
                 let (tip_key, tip_rc, tip_txt): (usize, RECT, &str) = if hil {
@@ -4430,6 +4596,18 @@ unsafe fn preview_pane_wnd_proc_inner(
                         } else {
                             "Pixel Loupe: OFF (press L / Middle-click)"
                         },
+                    )
+                } else if hrot_ccw {
+                    (
+                        10_014usize,
+                        st.btn_img_rot_ccw_rect,
+                        if st.is_zh { "逆时针旋转 90° (快捷键 Shift+R / [)" } else { "Rotate 90° CCW (Shift+R / [)" },
+                    )
+                } else if hrot_cw {
+                    (
+                        10_015usize,
+                        st.btn_img_rot_cw_rect,
+                        if st.is_zh { "顺时针旋转 90° (快捷键 R / ])" } else { "Rotate 90° CW (R / ])" },
                     )
                 } else if hi1 {
                     (
@@ -4661,6 +4839,8 @@ unsafe fn preview_pane_wnd_proc_inner(
                 || hf != st.hot_flip
                 || hc != st.hot_close
                 || hil != st.hot_img_loupe
+                || hrot_ccw != st.hot_img_rot_ccw
+                || hrot_cw != st.hot_img_rot_cw
                 || hi1 != st.hot_img_1to1
                 || hif != st.hot_img_fit
                 || him != st.hot_img_map
@@ -4675,6 +4855,8 @@ unsafe fn preview_pane_wnd_proc_inner(
                 st.hot_flip = hf;
                 st.hot_close = hc;
                 st.hot_img_loupe = hil;
+                st.hot_img_rot_ccw = hrot_ccw;
+                st.hot_img_rot_cw = hrot_cw;
                 st.hot_img_1to1 = hi1;
                 st.hot_img_fit = hif;
                 st.hot_img_map = him;
@@ -4705,6 +4887,8 @@ unsafe fn preview_pane_wnd_proc_inner(
                 || st.hot_flip
                 || st.hot_close
                 || st.hot_img_loupe
+                || st.hot_img_rot_ccw
+                || st.hot_img_rot_cw
                 || st.hot_img_1to1
                 || st.hot_img_fit
                 || st.hot_img_map
@@ -4719,6 +4903,8 @@ unsafe fn preview_pane_wnd_proc_inner(
                 st.hot_flip = false;
                 st.hot_close = false;
                 st.hot_img_loupe = false;
+                st.hot_img_rot_ccw = false;
+                st.hot_img_rot_cw = false;
                 st.hot_img_1to1 = false;
                 st.hot_img_fit = false;
                 st.hot_img_map = false;
@@ -4764,6 +4950,8 @@ unsafe fn preview_pane_wnd_proc_inner(
                 || pt_in_rect(&st_ref.btn_flip_rect, pt)
                 || pt_in_rect(&st_ref.btn_close_rect, pt)
                 || pt_in_rect(&st_ref.btn_img_loupe_rect, pt)
+                || pt_in_rect(&st_ref.btn_img_rot_ccw_rect, pt)
+                || pt_in_rect(&st_ref.btn_img_rot_cw_rect, pt)
                 || pt_in_rect(&st_ref.btn_img_1to1_rect, pt)
                 || pt_in_rect(&st_ref.btn_img_fit_rect, pt)
                 || pt_in_rect(&st_ref.btn_img_map_rect, pt)
@@ -5028,6 +5216,18 @@ unsafe fn preview_pane_wnd_proc_inner(
                 let canvas_rc = st.img_view.canvas_rc;
                 if let Some(im) = visual_image(&st.content) {
                     st.img_view.toggle_loupe(im, &canvas_rc);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            } else if pt_in_rect(&st.btn_img_rot_ccw_rect, pt) {
+                let canvas_rc = st.img_view.canvas_rc;
+                if let Some(im) = visual_image(&st.content) {
+                    st.img_view.rotate_ccw(im, &canvas_rc);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            } else if pt_in_rect(&st.btn_img_rot_cw_rect, pt) {
+                let canvas_rc = st.img_view.canvas_rc;
+                if let Some(im) = visual_image(&st.content) {
+                    st.img_view.rotate_cw(im, &canvas_rc);
                     InvalidateRect(hwnd, null(), 0);
                 }
             } else if pt_in_rect(&st.btn_img_1to1_rect, pt) {
@@ -5374,7 +5574,7 @@ unsafe fn dispatch_builtin_preview(st: &mut PaneState, gen: u64) {
         st.video_ctrl.open(
             gen,
             path,
-            max_dim.clamp(960, 1920),
+            3840,
             st.vid_muted,
             st.vid_speed,
         );
@@ -5615,6 +5815,8 @@ impl PreviewPane {
                 btn_flip_rect: zero_rc,
                 btn_close_rect: zero_rc,
                 btn_img_loupe_rect: zero_rc,
+                btn_img_rot_ccw_rect: zero_rc,
+                btn_img_rot_cw_rect: zero_rc,
                 btn_img_1to1_rect: zero_rc,
                 btn_img_fit_rect: zero_rc,
                 btn_img_map_rect: zero_rc,
@@ -5624,6 +5826,8 @@ impl PreviewPane {
                 hot_flip: false,
                 hot_close: false,
                 hot_img_loupe: false,
+                hot_img_rot_ccw: false,
+                hot_img_rot_cw: false,
                 hot_img_1to1: false,
                 hot_img_fit: false,
                 hot_img_map: false,

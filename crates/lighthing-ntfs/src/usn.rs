@@ -9,6 +9,7 @@ use hashbrown::{HashMap, HashSet};
 use lighthing_core::filter::CompiledExclude;
 use lighthing_core::format::to_wide_null;
 use lighthing_core::overlay::normalize_win_path;
+use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_HANDLE_EOF, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -39,6 +40,21 @@ const CATCHUP_REASON_MASK: u32 = 0x0000_0001 // USN_REASON_DATA_OVERWRITE
     | USN_REASON_RENAME_NEW_NAME
     | 0x8000_0000; // USN_REASON_CLOSE
 const MAX_UNPRIVILEGED_DIR_FRNS: usize = 25_000;
+const USN_V2_FILENAME_OFFSET: usize = std::mem::offset_of!(USN_RECORD_V2, FileName);
+const USN_READ_BUF_BYTES: usize = 512 * 1024;
+const USN_FALLBACK_BUF_BYTES: usize = 64 * 1024;
+const USN_UNPRIV_FALLBACK_BUF_BYTES: usize = 256 * 1024;
+const ERR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERR_INVALID_PARAMETER: u32 = 87;
+const ERR_NO_SYSTEM_RESOURCES: u32 = 1450;
+
+#[inline]
+fn is_buf_size_error(err: u32) -> bool {
+    matches!(
+        err,
+        ERR_INVALID_PARAMETER | ERR_NOT_ENOUGH_MEMORY | ERR_NO_SYSTEM_RESOURCES
+    )
+}
 
 #[inline]
 pub fn now_unix_sec() -> u64 {
@@ -77,6 +93,7 @@ pub struct UsnVolumeCursor {
 pub struct UsnCursorStore {
     pub base_sig: u64,
     pub cursors: HashMap<char, UsnVolumeCursor>,
+    pub audited_unix_sec: HashMap<char, u64>,
 }
 
 impl UsnCursorStore {
@@ -107,6 +124,30 @@ impl UsnCursorStore {
             }
             if let Some(rest) = line.strip_prefix("sig=") {
                 store.base_sig = rest.trim().parse::<u64>().unwrap_or(0);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("audit2.") {
+                if let Some((drv_part, ts_part)) = rest.split_once('=') {
+                    if let Some(drive) = drv_part
+                        .trim()
+                        .chars()
+                        .next()
+                        .map(|c| c.to_ascii_uppercase())
+                    {
+                        if drive.is_ascii_alphabetic() {
+                            if let Ok(ts) = ts_part.trim().parse::<u64>() {
+                                if ts > 0 {
+                                    store.audited_unix_sec.insert(drive, ts);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if line.starts_with("audit.") {
+                // Ignore legacy audit.* lines written prior to the USN_RECORD_V2 offset fix
+                // so affected installs automatically run one clean MFT DirDiff audit.
                 continue;
             }
             let Some((drv_part, vals)) = line.split_once('=') else {
@@ -162,6 +203,15 @@ impl UsnCursorStore {
                 ));
             }
         }
+        let mut audit_keys: Vec<char> = self.audited_unix_sec.keys().copied().collect();
+        audit_keys.sort_unstable();
+        for d in audit_keys {
+            if let Some(&ts) = self.audited_unix_sec.get(&d) {
+                if ts > 0 {
+                    out.push_str(&format!("audit2.{}={}\n", d.to_ascii_uppercase(), ts));
+                }
+            }
+        }
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp = PathBuf::from(tmp_os);
@@ -170,10 +220,28 @@ impl UsnCursorStore {
         fs::rename(&tmp, path)
     }
 
+    pub fn mark_audited(&mut self, drive: char, unix_sec: u64) {
+        let d = drive.to_ascii_uppercase();
+        if d.is_ascii_alphabetic() && unix_sec > 0 {
+            self.audited_unix_sec.insert(d, unix_sec);
+        }
+    }
+
+    pub fn mark_all_cursors_audited(&mut self, unix_sec: u64) {
+        if unix_sec == 0 {
+            return;
+        }
+        let drives: Vec<char> = self.cursors.keys().copied().collect();
+        for d in drives {
+            self.audited_unix_sec.insert(d.to_ascii_uppercase(), unix_sec);
+        }
+    }
+
     pub fn capture_current_for_roots(roots: &[PathBuf], base_sig: u64) -> Self {
         let mut store = Self {
             base_sig,
             cursors: HashMap::new(),
+            audited_unix_sec: HashMap::new(),
         };
         let now_sec = now_unix_sec();
         for root in roots {
@@ -363,7 +431,7 @@ pub fn scan_changed_dirs_unprivileged(
         0
     };
     let mut cur_usn = start_usn;
-    let mut buf = vec![0u64; (256 * 1024) / 8];
+    let mut buf = vec![0u64; USN_READ_BUF_BYTES / 8];
     let mut records_read = 0u64;
     let mut first_record_unix_sec: Option<u64> = None;
     let mut dir_frns: HashSet<i64> = HashSet::with_capacity(512);
@@ -397,7 +465,12 @@ pub fn scan_changed_dirs_unprivileged(
             )
         };
         if ok == 0 {
-            return Err(io::Error::from_raw_os_error(unsafe { GetLastError() as i32 }));
+            let err = unsafe { GetLastError() };
+            if buf.len() * 8 > USN_UNPRIV_FALLBACK_BUF_BYTES && is_buf_size_error(err) {
+                buf = vec![0u64; USN_UNPRIV_FALLBACK_BUF_BYTES / 8];
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(err as i32));
         }
         let got = got as usize;
         if got <= 8 {
@@ -503,7 +576,7 @@ pub fn scan_changed_dirs_mft_since_usn(
         LowUsn: low_usn,
         HighUsn: high_usn,
     };
-    let mut buf = vec![0u64; (64 * 1024) / 8];
+    let mut buf = vec![0u64; USN_READ_BUF_BYTES / 8];
     let mut dir_frns: HashSet<i64> = HashSet::with_capacity(512);
     let rec_min = std::mem::size_of::<USN_RECORD_V2>();
 
@@ -528,6 +601,10 @@ pub fn scan_changed_dirs_mft_since_usn(
             let err = unsafe { GetLastError() };
             if err == ERROR_HANDLE_EOF {
                 break;
+            }
+            if buf.len() * 8 > USN_FALLBACK_BUF_BYTES && is_buf_size_error(err) {
+                buf = vec![0u64; USN_FALLBACK_BUF_BYTES / 8];
+                continue;
             }
             return Err(io::Error::from_raw_os_error(err as i32));
         }
@@ -614,14 +691,12 @@ fn resolve_dir_frns_to_paths(
     }
     let _rg = RootGuard(root_handle);
 
-    let mut path_buf = vec![0u16; 1024];
-    let mut seen: HashSet<String> = HashSet::with_capacity(frns.len());
-    let mut out = Vec::with_capacity(frns.len());
+    #[derive(Clone, Copy)]
+    struct SyncHandle(HANDLE);
+    unsafe impl Send for SyncHandle {}
+    unsafe impl Sync for SyncHandle {}
 
-    for &file_id in frns {
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            break;
-        }
+    let resolve_one = |root_h: HANDLE, file_id: i64, path_buf: &mut [u16]| -> Option<String> {
         let mut fid = FILE_ID_DESCRIPTOR {
             dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: FileIdType,
@@ -630,7 +705,7 @@ fn resolve_dir_frns_to_paths(
         fid.Anonymous.FileId = file_id;
         let fh = unsafe {
             OpenFileById(
-                root_handle,
+                root_h,
                 &fid,
                 FILE_READ_ATTRIBUTES_ACCESS,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -639,7 +714,7 @@ fn resolve_dir_frns_to_paths(
             )
         };
         if fh == INVALID_HANDLE_VALUE {
-            continue;
+            return None;
         }
         let len = unsafe {
             GetFinalPathNameByHandleW(fh, path_buf.as_mut_ptr(), path_buf.len() as u32, 0)
@@ -648,24 +723,67 @@ fn resolve_dir_frns_to_paths(
             CloseHandle(fh);
         }
         if len == 0 || len >= path_buf.len() {
-            continue;
+            return None;
         }
         let raw = String::from_utf16_lossy(&path_buf[..len]);
         let clean = normalize_win_path(&raw);
         if clean.is_empty() {
-            continue;
+            return None;
         }
         if let Some(ign) = ignore_lower {
             if is_under_prefix_ci(&clean, ign) {
-                continue;
+                return None;
             }
         }
         if filter.is_under_excluded_folder(&clean) {
-            continue;
+            return None;
         }
-        let key = clean.to_lowercase();
-        if seen.insert(key) {
-            out.push(clean);
+        Some(clean)
+    };
+
+    let mut seen: HashSet<String> = HashSet::with_capacity(frns.len());
+    let mut out = Vec::with_capacity(frns.len());
+
+    if frns.len() >= 32 {
+        let root_sync = SyncHandle(root_handle);
+        let frn_list: Vec<i64> = frns.iter().copied().collect();
+        let chunks: Vec<Vec<String>> = frn_list
+            .par_chunks(64)
+            .map(|chunk| {
+                let rh = root_sync;
+                let mut path_buf = vec![0u16; 1024];
+                let mut local = Vec::with_capacity(chunk.len());
+                for &file_id in chunk {
+                    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    if let Some(clean) = resolve_one(rh.0, file_id, &mut path_buf) {
+                        local.push(clean);
+                    }
+                }
+                local
+            })
+            .collect();
+        for chunk in chunks {
+            for clean in chunk {
+                let key = clean.to_lowercase();
+                if seen.insert(key) {
+                    out.push(clean);
+                }
+            }
+        }
+    } else {
+        let mut path_buf = vec![0u16; 1024];
+        for &file_id in frns {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
+            }
+            if let Some(clean) = resolve_one(root_handle, file_id, &mut path_buf) {
+                let key = clean.to_lowercase();
+                if seen.insert(key) {
+                    out.push(clean);
+                }
+            }
         }
     }
     out
@@ -750,19 +868,31 @@ impl UsnJournalWatcher {
             BytesToWaitFor: 0,
             UsnJournalID: self.state.journal_id,
         };
-        let mut buf = vec![0u64; (64 * 1024) / 8];
-        let mut got: u32 = 0;
-        let ok = unsafe {
-            DeviceIoControl(
-                self.handle,
-                FSCTL_READ_USN_JOURNAL,
-                &mut req as *mut _ as *mut _,
-                std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
-                buf.as_mut_ptr() as *mut _,
-                (buf.len() * 8) as u32,
-                &mut got,
-                null_mut(),
-            )
+        let mut buf = vec![0u64; USN_READ_BUF_BYTES / 8];
+        let mut got: u32;
+        let ok = loop {
+            got = 0;
+            let r = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    FSCTL_READ_USN_JOURNAL,
+                    &mut req as *mut _ as *mut _,
+                    std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                    buf.as_mut_ptr() as *mut _,
+                    (buf.len() * 8) as u32,
+                    &mut got,
+                    null_mut(),
+                )
+            };
+            if r == 0 && buf.len() * 8 > USN_FALLBACK_BUF_BYTES {
+                let err = unsafe { GetLastError() };
+                if is_buf_size_error(err) {
+                    buf = vec![0u64; USN_FALLBACK_BUF_BYTES / 8];
+                    continue;
+                }
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            break r;
         };
         if ok == 0 {
             return Err(io::Error::from_raw_os_error(unsafe { GetLastError() as i32 }));
@@ -789,7 +919,7 @@ impl UsnJournalWatcher {
             if rec.MajorVersion == 2 {
                 let name_off_rel = rec.FileNameOffset as usize;
                 let name_bytes = (rec.FileNameLength as usize) & !1;
-                if name_off_rel >= rec_min
+                if name_off_rel >= USN_V2_FILENAME_OFFSET
                     && name_off_rel
                         .checked_add(name_bytes)
                         .is_some_and(|e| e <= rec_len)
@@ -853,6 +983,7 @@ mod tests {
         let mut store = UsnCursorStore {
             base_sig: 0xDEAD_BEEF_1234_5678,
             cursors: HashMap::new(),
+            audited_unix_sec: HashMap::new(),
         };
         store.cursors.insert(
             'c',
@@ -884,6 +1015,46 @@ mod tests {
         let v1_path = dir.join("legacy_v1.usn");
         fs::write(&v1_path, "v1\nsig=123\nC=1,2,3\n").unwrap();
         assert!(UsnCursorStore::load(&v1_path).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usn_cursor_store_audit_timestamps_roundtrip_and_backward_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "lighthing_usn_audit_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let legacy_v2 = dir.join("legacy_v2.usn");
+        fs::write(
+            &legacy_v2,
+            "v2\nsig=999\nC=11,22,33\nD=44,55,66\naudit.D=1797959878\n",
+        )
+        .unwrap();
+        let mut loaded = UsnCursorStore::load(&legacy_v2).unwrap();
+        assert_eq!(loaded.base_sig, 999);
+        assert_eq!(loaded.cursors.len(), 2);
+        assert!(
+            loaded.audited_unix_sec.is_empty(),
+            "legacy audit.* lines must be ignored so post-fix MFT audit reruns"
+        );
+
+        loaded.mark_audited('d', 1_790_000_111);
+        loaded.mark_all_cursors_audited(1_790_000_222);
+        loaded.mark_audited('C', 1_790_000_333);
+        let roundtrip_path = dir.join("audit_v2.usn");
+        loaded.save_atomic(&roundtrip_path).unwrap();
+        let txt = fs::read_to_string(&roundtrip_path).unwrap();
+        assert!(txt.contains("audit2.C=1790000333\n"));
+        assert!(txt.contains("audit2.D=1790000222\n"));
+
+        let reloaded = UsnCursorStore::load(&roundtrip_path).unwrap();
+        assert_eq!(reloaded.audited_unix_sec.get(&'C'), Some(&1_790_000_333));
+        assert_eq!(reloaded.audited_unix_sec.get(&'D'), Some(&1_790_000_222));
+        assert_eq!(reloaded.cursors, loaded.cursors);
 
         let _ = fs::remove_dir_all(&dir);
     }

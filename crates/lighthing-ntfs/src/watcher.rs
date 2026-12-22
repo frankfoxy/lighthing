@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 const FILE_LIST_DIRECTORY: u32 = 0x0001;
-const WATCH_BUF_BYTES: usize = 256 * 1024;
+const WATCH_BUF_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsChangeKind {
@@ -210,27 +210,36 @@ fn watch_loop(
         };
         if ok == 0 {
             let mut err = unsafe { GetLastError() };
-            if err == ERROR_INVALID_PARAMETER && buf.len() * 4 > 64 * 1024 {
-                buf = vec![0u32; (64 * 1024) / 4];
-                unsafe {
-                    ResetEvent(io_ev);
-                }
-                ov = unsafe { std::mem::zeroed() };
-                ov.hEvent = io_ev;
-                ok = unsafe {
-                    ReadDirectoryChangesW(
-                        dir_h,
-                        buf.as_mut_ptr() as *mut _,
-                        (buf.len() * 4) as u32,
-                        1,
-                        filter_flags,
-                        null_mut(),
-                        &mut ov,
-                        None,
-                    )
-                };
-                if ok == 0 {
+            if err == ERROR_INVALID_PARAMETER {
+                for fallback_bytes in [256 * 1024usize, 64 * 1024usize] {
+                    if buf.len() * 4 <= fallback_bytes {
+                        continue;
+                    }
+                    buf = vec![0u32; fallback_bytes / 4];
+                    unsafe {
+                        ResetEvent(io_ev);
+                    }
+                    ov = unsafe { std::mem::zeroed() };
+                    ov.hEvent = io_ev;
+                    ok = unsafe {
+                        ReadDirectoryChangesW(
+                            dir_h,
+                            buf.as_mut_ptr() as *mut _,
+                            (buf.len() * 4) as u32,
+                            1,
+                            filter_flags,
+                            null_mut(),
+                            &mut ov,
+                            None,
+                        )
+                    };
+                    if ok != 0 {
+                        break;
+                    }
                     err = unsafe { GetLastError() };
+                    if err != ERROR_INVALID_PARAMETER {
+                        break;
+                    }
                 }
             }
             if ok == 0 && err != 997 /* ERROR_IO_PENDING */ {

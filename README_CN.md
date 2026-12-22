@@ -4,7 +4,7 @@
 
 **[English](README.md) | [简体中文](README_CN.md)**
 
-[![Release](https://img.shields.io/badge/release-v0.6.0-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
+[![Release](https://img.shields.io/badge/release-v0.6.1-10b981?style=flat-square)](https://github.com/frankfoxy/lighthing/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20(Pure%20Win32)-0078d4?style=flat-square)](#为什么选择-lighthing对比-everything)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
@@ -12,7 +12,7 @@
 **使用 Rust + 原生 Win32 API 从零构建的超轻量、超低内存 Windows 实时文件搜索引擎与极速 APP 启动器。**  
 保留 Everything 般的毫秒级交互与语法，新增 **中英双语 APP 快速启动器（`Alt+Space` / `Alt+A`）**、**缩略图网格视图**、**批量重命名（`Shift+F2`）**、**内置 `.efu` 文件列表编辑器**、**Windows 安装包**、NTFS USN 离线追平、Zstd-3 块级 Trigram 剪枝、**免管理员实时同步**、**原生中文拼音首字母搜索**、内置代码/媒体预览、长按透明快捷键浮层（OSD）与 GitHub 自动更新——在 **1,496 万** 本地 NTFS 条目下，Hybrid 模式冷启动私有内存仅 **8.5–9.3 MiB**。
 
-<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.6.0 中文拼音首字母高亮检索" width="900" />
+<img src="docs/images/main-pinyin-search.png" alt="Lighthing v0.6.1 中文拼音首字母高亮检索" width="900" />
 
 </div>
 
@@ -22,7 +22,7 @@
 
 Lighthing 在兼容 Everything 查询语法、配置项与使用习惯的基础上，专门解决了大索引内存占用、应用快速启动、权限门槛、中文检索、文件工具链与高阶键盘效率痛点：
 
-| 对比维度 | **Lighthing v0.6.0** | **Everything 1.4 / 1.5** |
+| 对比维度 | **Lighthing v0.6.1** | **Everything 1.4 / 1.5** |
 |---|---|---|
 | **1,496 万条目的私有内存占用** | **`Hybrid` 默认 mmap 模式仅 8.5 – 9.3 MiB** / `In-RAM` 模式 **344.6 MiB**，多线程 `mimalloc` 空闲回收 | **1,116 – 1,248 MiB**（开启文件夹大小 + 快速排序时） |
 | **热查询延迟 (`kernel32` / `fpga` / `ext:pdf`)** | **1.41 ms / 2.13 ms / 2.61 ms** | 64.40 ms / 81.59 ms / 39.59 ms |
@@ -98,8 +98,8 @@ Lighthing 在兼容 Everything 查询语法、配置项与使用习惯的基础�
 | AllTheThings v0.21.1 | 4,339.3 | 100.65 | 107.59 | 92.49 | — |
 
 Release 产物体积（`opt-level = 3`，Thin LTO，去符号）：
-- `lighthing-v0.6.0-windows-x64-setup.exe`：**4.49 MiB**（Inno Setup 6 固实压缩安装包，打包 GUI + CLI + 协议与说明文档）
-- `lighthing-gui.exe`：**7.87 MiB**（纯 Win32 原生界面，内嵌拼音词表、`mimalloc`、`zstd`、内置与沙盒隔离预览器及 APP 启动器，无 Electron / WebView2 依赖）
+- `lighthing-v0.6.1-windows-x64-setup.exe`：**4.55 MiB**（Inno Setup 6 固实压缩安装包，打包 GUI + CLI + 协议与说明文档）
+- `lighthing-gui.exe`：**8.12 MiB**（纯 Win32 原生界面，内嵌拼音词表、`mimalloc`、`zstd`、内置与沙盒隔离预览器及 APP 启动器，无 Electron / WebView2 依赖）
 - `lighthing-cli.exe`：**3.56 MiB**
 - 统一 `.lthg` v1 索引文件（1,496 万条目，Zstd-3 块压缩 6.35× + Trigram/扩展名索引）：**337.05 MiB**
 
@@ -118,11 +118,11 @@ Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈按**可配置定时间
 
 ### 方式一：直接下载 Windows 安装包或免安装版
 前往 [GitHub Releases](https://github.com/frankfoxy/lighthing/releases) 下载：
-1. **Windows x64 安装包（推荐）**：**`lighthing-v0.6.0-windows-x64-setup.exe`**
+1. **Windows x64 安装包（推荐）**：**`lighthing-v0.6.1-windows-x64-setup.exe`**
    - **装完即用 & UAC 极速建索引**：首次启动若尚无 `.lthg` 索引，直接进入主界面并立即启用 APP 快速启动器；同时自动拉起一次性 UAC 提权后台 MFT 极速全盘扫描（数秒完成并建立 USN 游标，若取消提权则自动无缝降级为多核工作窃取目录扫描），并在状态栏与列表区实时显示扫描阶段、条目数与耗时。
    - 默认单用户免 UAC 安装到 `%LOCALAPPDATA%\Programs\Lighthing`，与内置免重启热更新完美配合；也支持在向导中切换到“所有用户”安装至 `Program Files`。
    - 支持一键勾选：开始菜单与桌面快捷方式、文件夹右键菜单（`用 Lighthing 搜索...` / `Search with Lighthing...`）、**24 种音视频与图片格式的“打开方式”/默认应用与“用 Lighthing 预览”右键菜单**、开机自动静默启动以及将安装目录写入 `PATH` 以便终端直接调用 `lighthing-cli`。
-2. **绿色便携版 / 单文件**：压缩包 **`lighthing-v0.6.0-windows-x64.zip`**（含 `lighthing-gui.exe` 与 `lighthing-cli.exe`）或单文件 **`lighthing-gui.exe`**。
+2. **绿色便携版 / 单文件**：压缩包 **`lighthing-v0.6.1-windows-x64.zip`**（含 `lighthing-gui.exe` 与 `lighthing-cli.exe`）或单文件 **`lighthing-gui.exe`**。
 
 ### 方式二：从源码编译运行
 
@@ -131,7 +131,7 @@ Lighthing 直接使用 Windows 原生 `WinHTTP` 网络栈按**可配置定时间
 cargo build --workspace --release
 
 # 本地打包 Windows 安装包（产物输出至 .\dist\）
-.\packaging\windows\build-installer.ps1 -Version 0.6.0 -Tag v0.6.0
+.\packaging\windows\build-installer.ps1 -Version 0.6.1 -Tag v0.6.1
 
 # 无需管理员权限即可极速构建目录索引：
 .\target\release\lighthing-cli.exe index --dir D:\Projects --out "$env:LOCALAPPDATA\Lighthing\index.lthg"
@@ -169,12 +169,12 @@ cargo build --workspace --release
 
 ---
 
-## `v0.6.0` 核心更新
+## `v0.6.1` 核心更新
 
-- **内置视频预览交互缩放、四向平移与右上角鸟瞰小窗**：视频预览与图片共享同一套交互视口引擎——支持光标锚定滚轮缩放（最高 `64×`）、缩放后左键拖拽及 `W/A/S/D` / 方向键四向平移、播放切帧保持缩放/平移状态、右上角鸟瞰小窗（`Shift+M`，避让底部播控栏）、顶栏 `[取色/Loupe] [1:1] [适配/Fit] [鸟瞰/Map]` 胶囊按钮、双击 `适配 ↔ 1:1`、`,`/`.` 逐帧步进，解码上限提升至 `2048px`、帧历史预算提升至 `32 MiB`，并新增 `.webp` 原生图片预览支持。
-- **资源管理器“打开方式”、默认应用与 `parent:` 目录媒体快览**：在 HKCU 中为 24 种视频/图片格式（14 种视频 + 10 种图片）注册“打开方式”、默认应用与可选右键“用 Lighthing 预览”（可在 `选项 -> 常规` 与安装包中勾选）。外部打开通过跨 UIPI `WM_COPYDATA` 无 UAC 移交给运行中实例，自动筛选 `parent:"<dir>"` 直接子项（零 Zstd 解压 `DirTable::find_exact_dir_ids` + delta overlay 补全）、选中目标并展开预览，并自带防自身默认应用死循环保护。
-- **录屏/UIA 卡死修复、统一零闪烁视口固定与托盘自恢复**：实现零子节点 `IRawElementProviderSimple`（`uia.rs`）避免 UIA 录屏工具枚举 25 万+ 行导致未响应；统一实时刷新策略（仅在顶端且未选中时自动跟随，滚动离开顶端或有选中项时仅更新滚动条）；增加 `TaskbarCreated` 过滤与重试定时恢复，Explorer 重启后托盘图标自动找回。
-- **完整包含 `v0.5.8` 及前期核心特性**：选中项零闪烁视口锚定、可配置定时检查更新与 Windows 11 彩色标题栏更新提示、OS Previewer 独立沙盒进程隔离（`--preview-host`）、首次启动 UAC 提权极速 MFT 建索引、APP 双语快速启动器（`Alt+Space` / `Alt+A`）、缩略图网格视图、批量重命名（`Shift+F2`）、内置 `.efu` 编辑器与 Hybrid 极低内存架构。
+- **致命 `USN_RECORD_V2` 修复与自愈增量同步**：修复 `mft.rs` 与 `usn.rs` 中 `FileNameOffset`（`60 >= 64`）结构体填充判定错误导致的 MFT/USN 全量丢记录 Bug，升级审计标记至 `audit2.<D>` 触发一次历史漏项自动自愈；监听缓冲区提至 `1 MiB` 并新增 `Overflow` 恢复队列与游标阻塞；修复压缩/重建并发写入竞态（`mutation_seq`）；`DIR_CHILD_WALK_CAP` 扩至 `50,000` 并支持跨目录移动递归子项索引（含 8.3 短路径前缀修正）。
+- **增量追平大幅并行提速与更低刷新延迟**：移除 `THREAD_MODE_BACKGROUND_BEGIN`（`IoPriorityVeryLow`）磁盘 I/O 限速，扩大 MFT/USN 缓冲区（`1 MiB` / `512 KiB`），新增单遍多盘基础摘要、3 路并行 Pass-2 `MFT DirDiff`、并行 Pass-1 USN / `OpenFileById` / `list_dir_win32` / `paf` 扫描，`Exact USN` 后跳过冗余 `equal_heap` 探测，并将实时冲刷周期降至 `80ms`、GUI 刷新降至 `100ms`。
+- **预览旋转、清晰重采样与回车跳转修复**：图片与视频内置预览新增 `0°/90°/180°/270°` 旋转、Lanczos-2 / Box-Area 下采样与 4K 原生视频解码，并修复输入后立即按回车不跳转到最高 `run_count` 的竞态问题。
+- **完整包含 `v0.6.0` 及前期核心特性**：内置视频缩放/平移/右上角鸟瞰小窗预览、资源管理器“打开方式”/默认应用与 `parent:` 媒体快览、UIA 录屏卡死修复、统一零闪烁视口固定、定时检查更新与 Windows 11 彩色标题栏更新提示、OS Previewer 独立沙盒进程隔离（`--preview-host`）、APP 双语快速启动器、缩略图网格、批量重命名、内置 `.efu` 编辑器与 Hybrid 极低内存架构。
 
 完整发布说明见 [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)，存储格式与架构详述见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 

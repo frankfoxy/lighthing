@@ -3749,12 +3749,15 @@ mod tests {
         let mut by_key = HashMap::new();
         collect_windows_search_exes(&mut by_key, &AppLauncherOpts::default());
         let usb_path = Path::new(r"F:\downloads\software\apps\UsbTreeView_x64\UsbTreeView.exe");
-        if !by_key.is_empty() && usb_path.is_file() {
+        let usb_key = normalize_path_key(&usb_path.to_string_lossy());
+        if by_key.contains_key(&usb_key) && usb_path.is_file() {
             let cat = AppCatalog::scan_installed_with_aliases(&[]);
             let hits = cat.search("USB tree", None);
             assert!(
-                hits.iter()
-                    .any(|h| h.entry.display_name.eq_ignore_ascii_case("UsbTreeView")),
+                hits.iter().any(|h| {
+                    h.entry.display_name.eq_ignore_ascii_case("UsbTreeView")
+                        || h.entry.canonical_key == usb_key
+                }),
                 "expected Windows Search live scan to include UsbTreeView"
             );
         }

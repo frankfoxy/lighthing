@@ -13,6 +13,7 @@ use lighthing_core::{
     path_hash128_full, path_hash128_step, DeltaSnapshot, DriveDirBaseSummary, HybridEngine,
     RawInputEntry, PATH_HASH128_INIT,
 };
+use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_HANDLE_EOF, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -34,6 +35,35 @@ const FILETIME_UNIX_DIFF_SEC: i64 = 11_644_473_600;
 const ROOT_FRN: u64 = 5;
 const FILE_ATTR_HIDDEN_SYS: u32 = 0x0000_0002 | 0x0000_0004;
 const FILE_ATTR_REPARSE_POINT: u32 = 0x0000_0400;
+const USN_V2_FILENAME_OFFSET: usize = std::mem::offset_of!(USN_RECORD_V2, FileName);
+const MFT_ENUM_BUF_BYTES: usize = 1024 * 1024;
+const MFT_ENUM_FALLBACK_BUF_BYTES: usize = 64 * 1024;
+const ERR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERR_INVALID_PARAMETER: u32 = 87;
+const ERR_NO_SYSTEM_RESOURCES: u32 = 1450;
+
+#[inline]
+fn is_buf_size_error(err: u32) -> bool {
+    matches!(
+        err,
+        ERR_INVALID_PARAMETER | ERR_NOT_ENOUGH_MEMORY | ERR_NO_SYSTEM_RESOURCES
+    )
+}
+
+#[inline]
+fn parse_usn_v2_name_span(rec: &USN_RECORD_V2, rec_len: usize) -> Option<(usize, usize)> {
+    let name_off_rel = rec.FileNameOffset as usize;
+    let name_bytes = (rec.FileNameLength as usize) & !1;
+    if name_off_rel >= USN_V2_FILENAME_OFFSET
+        && name_off_rel
+            .checked_add(name_bytes)
+            .is_some_and(|e| e <= rec_len)
+    {
+        Some((name_off_rel, name_bytes))
+    } else {
+        None
+    }
+}
 
 struct RawUsnItem {
     frn: u64,
@@ -141,7 +171,7 @@ fn enumerate_handle(
         LowUsn: 0,
         HighUsn: journal.NextUsn,
     };
-    let mut buf = vec![0u64; (64 * 1024) / 8];
+    let mut buf = vec![0u64; MFT_ENUM_BUF_BYTES / 8];
     let mut raw_items = Vec::with_capacity(65_536);
 
     loop {
@@ -162,6 +192,10 @@ fn enumerate_handle(
             let err = unsafe { GetLastError() };
             if err == ERROR_HANDLE_EOF {
                 break;
+            }
+            if buf.len() * 8 > MFT_ENUM_FALLBACK_BUF_BYTES && is_buf_size_error(err) {
+                buf = vec![0u64; MFT_ENUM_FALLBACK_BUF_BYTES / 8];
+                continue;
             }
             return Err(io::Error::from_raw_os_error(err as i32));
         }
@@ -185,13 +219,7 @@ fn enumerate_handle(
                 break;
             }
             if rec.MajorVersion == 2 {
-                let name_off_rel = rec.FileNameOffset as usize;
-                let name_bytes = (rec.FileNameLength as usize) & !1;
-                if name_off_rel >= rec_min
-                    && name_off_rel
-                        .checked_add(name_bytes)
-                        .is_some_and(|e| e <= rec_len)
-                {
+                if let Some((name_off_rel, name_bytes)) = parse_usn_v2_name_span(&rec, rec_len) {
                     let abs_start = offset + name_off_rel;
                     let utf16: Vec<u16> = buf_bytes[abs_start..abs_start + name_bytes]
                         .chunks_exact(2)
@@ -375,6 +403,7 @@ pub(crate) fn diff_mft_dirs_against_base(
     base_summary: DriveDirBaseSummary,
     overlay_snap: &DeltaSnapshot,
     cutoff_unix_sec: u64,
+    equal_probe_limit: usize,
     ignore_prefix_lower: Option<&str>,
     engine: &RwLock<HybridEngine>,
     filter: &CompiledExclude,
@@ -434,7 +463,7 @@ pub(crate) fn diff_mft_dirs_against_base(
         LowUsn: 0,
         HighUsn: journal.NextUsn,
     };
-    let mut buf = vec![0u64; (64 * 1024) / 8];
+    let mut buf = vec![0u64; MFT_ENUM_BUF_BYTES / 8];
     let mut name_buf = String::with_capacity(256);
     let rec_min = std::mem::size_of::<USN_RECORD_V2>();
 
@@ -459,6 +488,10 @@ pub(crate) fn diff_mft_dirs_against_base(
             let err = unsafe { GetLastError() };
             if err == ERROR_HANDLE_EOF {
                 break;
+            }
+            if buf.len() * 8 > MFT_ENUM_FALLBACK_BUF_BYTES && is_buf_size_error(err) {
+                buf = vec![0u64; MFT_ENUM_FALLBACK_BUF_BYTES / 8];
+                continue;
             }
             return Err(io::Error::from_raw_os_error(err as i32));
         }
@@ -486,13 +519,7 @@ pub(crate) fn diff_mft_dirs_against_base(
                 let is_meta = (frn48 < 24 && frn48 != ROOT_FRN) || parent_frn48 == 11;
                 let is_reparse = (rec.FileAttributes & FILE_ATTR_REPARSE_POINT) != 0;
                 if !is_meta && !is_reparse && frn48 != ROOT_FRN {
-                    let name_off_rel = rec.FileNameOffset as usize;
-                    let name_bytes = (rec.FileNameLength as usize) & !1;
-                    if name_off_rel >= rec_min
-                        && name_off_rel
-                            .checked_add(name_bytes)
-                            .is_some_and(|e| e <= rec_len)
-                    {
+                    if let Some((name_off_rel, name_bytes)) = parse_usn_v2_name_span(&rec, rec_len) {
                         let abs_start = offset + name_off_rel;
                         decode_utf16_bytes_into(
                             &buf_bytes[abs_start..abs_start + name_bytes],
@@ -661,7 +688,9 @@ pub(crate) fn diff_mft_dirs_against_base(
 
     let mut dirty_dirs: Vec<String> = Vec::new();
     let mut dirty_seen: HashSet<usize> = HashSet::new();
-    let mut equal_heap: BinaryHeap<(Reverse<i64>, usize)> = BinaryHeap::with_capacity(2048);
+    let mut shrink_candidates: Vec<(usize, u32, String)> = Vec::new();
+    let mut equal_heap: BinaryHeap<(Reverse<i64>, usize)> =
+        BinaryHeap::with_capacity(equal_probe_limit);
 
     for idx in 0..m {
         if (idx & 4095) == 0 && stop.load(Ordering::Relaxed) {
@@ -689,20 +718,10 @@ pub(crate) fn diff_mft_dirs_against_base(
                 }
             } else if mft_count < base_cnt {
                 if reconstruct_mft_dir_path(idx, &dirs, &dir_names, &frn_to_idx, &mut path_buf) {
-                    if let Some((disk_mt, disk_ct)) = query_dir_mtime_ctime_win32(&path_buf) {
-                        let dirty = base_mt == 0
-                            || disk_mt > base_mt.saturating_add(1)
-                            || disk_ct > base_mt.saturating_add(1)
-                            || (cutoff_unix_sec > 0
-                                && ((disk_mt as u64) >= cutoff_unix_sec
-                                    || (disk_ct as u64) >= cutoff_unix_sec));
-                        if dirty && dirty_seen.insert(idx) {
-                            dirty_dirs.push(path_buf.clone());
-                        }
-                    }
+                    shrink_candidates.push((idx, base_mt, path_buf.clone()));
                 }
-            } else if dir_max_usn > 0 {
-                if equal_heap.len() < 2000 {
+            } else if equal_probe_limit > 0 && dir_max_usn > 0 {
+                if equal_heap.len() < equal_probe_limit {
                     equal_heap.push((Reverse(dir_max_usn), idx));
                 } else if let Some(&min_top) = equal_heap.peek() {
                     if dir_max_usn > (min_top.0).0 {
@@ -743,26 +762,85 @@ pub(crate) fn diff_mft_dirs_against_base(
         }
     }
 
-    for (_, eq_idx) in equal_heap.into_iter() {
+    let check_candidate_dirty = |base_mt: u32, path: &str| -> bool {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some((disk_mt, disk_ct)) = query_dir_mtime_ctime_win32(path) else {
+            return false;
+        };
+        base_mt == 0
+            || disk_mt > base_mt.saturating_add(1)
+            || disk_ct > base_mt.saturating_add(1)
+            || (cutoff_unix_sec > 0
+                && ((disk_mt as u64) >= cutoff_unix_sec
+                    || (disk_ct as u64) >= cutoff_unix_sec))
+    };
+
+    if !shrink_candidates.is_empty() {
+        let filtered: Vec<(usize, u32, String)> = shrink_candidates
+            .into_iter()
+            .filter(|(idx, _, _)| !dirty_seen.contains(idx))
+            .collect();
+        let hits: Vec<(usize, String)> = if filtered.len() >= 32 {
+            filtered
+                .into_par_iter()
+                .filter_map(|(idx, base_mt, path)| {
+                    check_candidate_dirty(base_mt, &path).then_some((idx, path))
+                })
+                .collect()
+        } else {
+            filtered
+                .into_iter()
+                .filter_map(|(idx, base_mt, path)| {
+                    check_candidate_dirty(base_mt, &path).then_some((idx, path))
+                })
+                .collect()
+        };
         if stop.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
-        if dirty_seen.contains(&eq_idx) {
-            continue;
+        for (idx, path) in hits {
+            if dirty_seen.insert(idx) {
+                dirty_dirs.push(path);
+            }
         }
-        let Some(&(_, _, base_mt, _)) = base_dirs.get(&dir_hashes[eq_idx]) else {
-            continue;
+    }
+
+    if equal_probe_limit > 0 {
+        let mut equal_candidates: Vec<(usize, u32, String)> = Vec::with_capacity(equal_heap.len());
+        for (_, eq_idx) in equal_heap.into_iter() {
+            if dirty_seen.contains(&eq_idx) {
+                continue;
+            }
+            let Some(&(_, _, base_mt, _)) = base_dirs.get(&dir_hashes[eq_idx]) else {
+                continue;
+            };
+            if reconstruct_mft_dir_path(eq_idx, &dirs, &dir_names, &frn_to_idx, &mut path_buf) {
+                equal_candidates.push((eq_idx, base_mt, path_buf.clone()));
+            }
+        }
+        let hits: Vec<(usize, String)> = if equal_candidates.len() >= 32 {
+            equal_candidates
+                .into_par_iter()
+                .filter_map(|(idx, base_mt, path)| {
+                    check_candidate_dirty(base_mt, &path).then_some((idx, path))
+                })
+                .collect()
+        } else {
+            equal_candidates
+                .into_iter()
+                .filter_map(|(idx, base_mt, path)| {
+                    check_candidate_dirty(base_mt, &path).then_some((idx, path))
+                })
+                .collect()
         };
-        if reconstruct_mft_dir_path(eq_idx, &dirs, &dir_names, &frn_to_idx, &mut path_buf) {
-            if let Some((disk_mt, disk_ct)) = query_dir_mtime_ctime_win32(&path_buf) {
-                let touched = disk_mt > base_mt.saturating_add(1)
-                    || disk_ct > base_mt.saturating_add(1)
-                    || (cutoff_unix_sec > 0
-                        && ((disk_mt as u64) >= cutoff_unix_sec
-                            || (disk_ct as u64) >= cutoff_unix_sec));
-                if touched && dirty_seen.insert(eq_idx) {
-                    dirty_dirs.push(path_buf.clone());
-                }
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        for (idx, path) in hits {
+            if dirty_seen.insert(idx) {
+                dirty_dirs.push(path);
             }
         }
     }
@@ -806,14 +884,34 @@ pub(crate) fn diff_mft_dirs_against_base(
                 Vec::new()
             }
         };
-        for p in candidate_paths {
-            let check = if p.len() == 2 && p.as_bytes()[1] == b':' {
-                format!("{p}\\")
-            } else {
-                p.clone()
-            };
-            if !Path::new(&check).exists() {
-                deleted_dirs.push(p);
+        if candidate_paths.len() >= 32 {
+            deleted_dirs = candidate_paths
+                .into_par_iter()
+                .filter(|p| {
+                    if stop.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    let check = if p.len() == 2 && p.as_bytes()[1] == b':' {
+                        format!("{p}\\")
+                    } else {
+                        p.clone()
+                    };
+                    !Path::new(&check).exists()
+                })
+                .collect();
+        } else {
+            for p in candidate_paths {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let check = if p.len() == 2 && p.as_bytes()[1] == b':' {
+                    format!("{p}\\")
+                } else {
+                    p.clone()
+                };
+                if !Path::new(&check).exists() {
+                    deleted_dirs.push(p);
+                }
             }
         }
     }
@@ -823,4 +921,62 @@ pub(crate) fn diff_mft_dirs_against_base(
         deleted_dirs,
         journal_state: jstate,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usn_record_v2_filename_offset_handles_60_byte_header_and_rejects_bad_spans() {
+        assert_eq!(USN_V2_FILENAME_OFFSET, 60);
+        assert_eq!(std::mem::size_of::<USN_RECORD_V2>(), 64);
+
+        let make_rec = |rec_len: u32, name_off: u16, name_utf16: &[u16]| -> Vec<u8> {
+            let mut buf = vec![0u8; rec_len as usize];
+            buf[0..4].copy_from_slice(&rec_len.to_le_bytes());
+            buf[4..6].copy_from_slice(&2u16.to_le_bytes()); // MajorVersion = 2
+            let name_bytes = (name_utf16.len() * 2) as u16;
+            buf[56..58].copy_from_slice(&name_bytes.to_le_bytes());
+            buf[58..60].copy_from_slice(&name_off.to_le_bytes());
+            for (i, &ch) in name_utf16.iter().enumerate() {
+                let pos = name_off as usize + i * 2;
+                if pos + 2 <= buf.len() {
+                    buf[pos..pos + 2].copy_from_slice(&ch.to_le_bytes());
+                }
+            }
+            buf
+        };
+
+        let mut decoded = String::new();
+
+        // Standard 72-byte record with "a.txt" (10 bytes UTF-16LE) at offset 60
+        let name1: Vec<u16> = "a.txt".encode_utf16().collect();
+        let b1 = make_rec(72, 60, &name1);
+        let r1 = unsafe { std::ptr::read_unaligned(b1.as_ptr() as *const USN_RECORD_V2) };
+        let (off1, len1) = parse_usn_v2_name_span(&r1, r1.RecordLength as usize)
+            .expect("offset 60 must be accepted");
+        decode_utf16_bytes_into(&b1[off1..off1 + len1], &mut decoded);
+        assert_eq!(decoded, "a.txt");
+
+        // Minimum 64-byte record with 1-char name "x" (2 bytes UTF-16LE) at offset 60
+        let name2: Vec<u16> = "x".encode_utf16().collect();
+        let b2 = make_rec(64, 60, &name2);
+        let r2 = unsafe { std::ptr::read_unaligned(b2.as_ptr() as *const USN_RECORD_V2) };
+        let (off2, len2) = parse_usn_v2_name_span(&r2, r2.RecordLength as usize)
+            .expect("64-byte record with offset 60 must be accepted");
+        decode_utf16_bytes_into(&b2[off2..off2 + len2], &mut decoded);
+        assert_eq!(decoded, "x");
+
+        // Offset 58 points inside the header -> rejected
+        let b_bad_off = make_rec(72, 58, &name1);
+        let r_bad_off =
+            unsafe { std::ptr::read_unaligned(b_bad_off.as_ptr() as *const USN_RECORD_V2) };
+        assert!(parse_usn_v2_name_span(&r_bad_off, r_bad_off.RecordLength as usize).is_none());
+
+        // Out-of-bounds FileNameLength -> rejected
+        let mut r_oob = r1;
+        r_oob.FileNameLength = 20;
+        assert!(parse_usn_v2_name_span(&r_oob, r_oob.RecordLength as usize).is_none());
+    }
 }

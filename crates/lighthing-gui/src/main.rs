@@ -984,7 +984,7 @@ fn live_refresh_delay_ms(raw_query: &str, total_hits: usize) -> u32 {
     if raw_query.trim().is_empty() || total_hits > 100_000 {
         1200
     } else {
-        250
+        100
     }
 }
 
@@ -1003,6 +1003,7 @@ struct RebuildOutcome {
     ok: Result<usize, String>,
     target_path: PathBuf,
     silent: bool,
+    reconcile_post_swap: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2130,6 +2131,30 @@ fn finish_swap_after_build(
     Ok(total)
 }
 
+fn finish_swap_after_compact(
+    engine: &Arc<RwLock<HybridEngine>>,
+    overlay: &Arc<SharedOverlay>,
+    wal: &Arc<Mutex<IndexWal>>,
+    tmp_path: &Path,
+    target_path: &Path,
+    snap_seq: u64,
+) -> Result<(usize, bool), String> {
+    HybridEngine::hot_swap_from_tmp(engine, tmp_path, target_path).map_err(|e| e.to_string())?;
+    let (sig, total) = {
+        let eng = engine.read().unwrap();
+        (eng.snapshot_signature(), eng.total_entries())
+    };
+    let had_concurrent_writes = overlay.mutate(|ov| {
+        let dirty = ov.mutation_seq() != snap_seq;
+        ov.reset_for_base_with_sig(total, sig);
+        dirty
+    });
+    if let Ok(mut w) = wal.lock() {
+        let _ = w.reset_for_base(sig);
+    }
+    Ok((total, had_concurrent_writes))
+}
+
 fn save_usn_cursors_after_swap(
     target_path: &Path,
     engine: &Arc<RwLock<HybridEngine>>,
@@ -2155,6 +2180,7 @@ fn post_rebuild_outcome(
     ok: Result<usize, String>,
     target_path: PathBuf,
     silent: bool,
+    reconcile_post_swap: bool,
 ) {
     post_boxed_to_slot(
         hwnd_slot,
@@ -2165,6 +2191,7 @@ fn post_rebuild_outcome(
             ok,
             target_path,
             silent,
+            reconcile_post_swap,
         },
     );
 }
@@ -2407,7 +2434,9 @@ fn run_headless_ntfs_index_builder(
         }
         let summary = IndexBuilder::build(all_entries, out_path).map_err(|e| e.to_string())?;
         if let Some(up) = usn_out {
-            let _ = pre_cursors.save_atomic(up);
+            let mut cursors = pre_cursors;
+            cursors.mark_all_cursors_audited(now_unix_sec());
+            let _ = cursors.save_atomic(up);
         }
         Ok(summary.total_entries)
     })();
@@ -2450,6 +2479,7 @@ fn start_compact_job_ex(st: &mut GuiState, silent: bool) {
     }
     update_status_bar(st);
 
+    let roots = resolve_watch_roots(&st.cfg);
     let engine = Arc::clone(&st.engine);
     let overlay = Arc::clone(&st.overlay);
     let wal = Arc::clone(&st.wal);
@@ -2468,33 +2498,51 @@ fn start_compact_job_ex(st: &mut GuiState, silent: bool) {
             }
         }
         let t0 = std::time::Instant::now();
+        let usn_path = UsnCursorStore::default_path_for(&target_path);
+        let pre_compact_cursors = {
+            let mut store = UsnCursorStore::capture_current_for_roots(&roots, 0);
+            if let Some(prev) = UsnCursorStore::load(&usn_path) {
+                store.audited_unix_sec = prev.audited_unix_sec;
+            }
+            store
+        };
         let ov_snap = overlay.snapshot();
+        let snap_seq = ov_snap.mutation_seq();
         let d_add = ov_snap.live_added_count();
         let d_del = ov_snap.deleted_count();
         let wal_bytes = wal.lock().map(|w| w.file_bytes()).unwrap_or(0);
-        let res = (|| -> Result<usize, String> {
+        let res = (|| -> Result<(usize, bool), String> {
             let tmp = target_path.with_extension("lthg.tmp");
             {
                 let eng = engine.read().unwrap();
                 eng.compact_with_overlay(Some(&*ov_snap), &tmp)
                     .map_err(|e| e.to_string())?;
             }
-            let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
-            update_usn_sig_after_compact(&target_path, &engine);
+            let (n, had_concurrent_writes) =
+                finish_swap_after_compact(&engine, &overlay, &wal, &tmp, &target_path, snap_seq)?;
+            if had_concurrent_writes {
+                save_usn_cursors_after_swap(&target_path, &engine, pre_compact_cursors);
+            } else {
+                update_usn_sig_after_compact(&target_path, &engine);
+            }
             trim_process_heap_thorough();
-            Ok(n)
+            Ok((n, had_concurrent_writes))
         })();
+        let (res_count, reconcile_post_swap) = match res {
+            Ok((n, dirty)) => (Ok(n), dirty),
+            Err(e) => (Err(e), false),
+        };
         perf.log_compact(
             trigger,
             d_add,
             d_del,
             wal_bytes,
             t0.elapsed().as_secs_f64() * 1000.0,
-            res.as_ref().copied().unwrap_or(0),
-            res.is_ok(),
+            res_count.as_ref().copied().unwrap_or(0),
+            res_count.is_ok(),
         );
         drop(_busy_guard);
-        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, silent);
+        post_rebuild_outcome(&hwnd_slot, &kind, res_count, target_path, silent, reconcile_post_swap);
     });
 }
 
@@ -2614,7 +2662,7 @@ fn launch_confirmed_scan_rebuild_job_ex(st: &mut GuiState, silent: bool) {
             Ok(n)
         })();
         drop(_busy_guard);
-        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, silent);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, silent, true);
     });
 }
 
@@ -2673,7 +2721,7 @@ fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool, fallback_to_walkdi
             let tmp = target_path.with_extension("lthg.tmp");
             if is_ntfs_admin_available() {
                 stage.store(REBUILD_STAGE_NTFS, Ordering::Release);
-                let (all_entries, pre_cursors) = enumerate_ntfs_and_extra_entries(
+                let (all_entries, mut pre_cursors) = enumerate_ntfs_and_extra_entries(
                     &drives_spec,
                     &custom_folders,
                     &filter,
@@ -2683,6 +2731,7 @@ fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool, fallback_to_walkdi
                 stage.store(REBUILD_STAGE_BUILD, Ordering::Release);
                 IndexBuilder::build(all_entries, &tmp).map_err(|e| e.to_string())?;
                 let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
+                pre_cursors.mark_all_cursors_audited(now_unix_sec());
                 save_usn_cursors_after_swap(&target_path, &engine, pre_cursors);
                 trim_process_heap_thorough();
                 return Ok(n);
@@ -2762,8 +2811,9 @@ fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool, fallback_to_walkdi
                 if exit_code != 0 || !tmp.is_file() {
                     return Err(format!("Elevated NTFS indexer exited with code {exit_code}"));
                 }
-                let final_cursors =
+                let mut final_cursors =
                     UsnCursorStore::load(&usn_tmp_path).unwrap_or(pre_cursors);
+                final_cursors.mark_all_cursors_audited(now_unix_sec());
                 let n = finish_swap_after_build(&engine, &overlay, &wal, &tmp, &target_path)?;
                 save_usn_cursors_after_swap(&target_path, &engine, final_cursors);
                 trim_process_heap_thorough();
@@ -2798,7 +2848,7 @@ fn start_ntfs_rebuild_job_ex(st: &mut GuiState, silent: bool, fallback_to_walkdi
             }
         })();
         drop(_busy_guard);
-        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, silent);
+        post_rebuild_outcome(&hwnd_slot, &kind, res, target_path, silent, true);
     });
 }
 
@@ -3001,6 +3051,15 @@ fn should_drop_inflight_live_update(
 }
 
 #[inline]
+fn is_user_query_busy_for_live_refresh(st: &GuiState) -> bool {
+    st.debounce_pending
+        || st.pending_select_on_done
+        || st.snap.gen != st.current_gen
+        || st.snap.is_refining
+        || (st.filter_idx == FILTER_APP_IDX && st.app_supplement_in_flight)
+}
+
+#[inline]
 fn wheel_delta_to_scroll_lines(delta: i16) -> i32 {
     if delta == 0 {
         0
@@ -3090,7 +3149,11 @@ fn is_auto_live_frozen(st: &GuiState) -> bool {
 }
 
 fn flush_deferred_sync_if_live(st: &mut GuiState, immediate: bool) {
-    if !st.sync_refresh_deferred || st.context_menu_open || is_auto_live_frozen(st) {
+    if !st.sync_refresh_deferred
+        || st.context_menu_open
+        || is_auto_live_frozen(st)
+        || is_user_query_busy_for_live_refresh(st)
+    {
         return;
     }
     st.sync_refresh_deferred = false;
@@ -3218,8 +3281,8 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool, force_live_update:
         st.sync_refresh_deferred = true;
         return;
     }
-    st.debounce_pending = false;
     if !is_live_refresh {
+        st.debounce_pending = false;
         st.priority_gate.note_user_input();
         st.preserved_sel_paths.clear();
         st.sync_refresh_timer_armed = false;
@@ -3241,8 +3304,8 @@ fn trigger_query_ex(st: &mut GuiState, is_live_refresh: bool, force_live_update:
         st.best_run_eid = None;
         if !is_live_refresh {
             st.manual_selection = false;
+            st.pending_select_on_done = false;
         }
-        st.pending_select_on_done = false;
         if st.active_date_tag_label.is_some() {
             st.active_date_tag_label = None;
             layout_children(st);
@@ -8752,6 +8815,104 @@ fn best_run_eid_in_result(st: &GuiState) -> Option<usize> {
     st.snap.row_of_eid(eid)
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn should_wait_query_on_enter(
+    is_app_filter: bool,
+    debounce_pending: bool,
+    app_supplement_in_flight: bool,
+    has_selection: bool,
+    snap_gen: u64,
+    current_gen: u64,
+    is_refining: bool,
+    has_best_run_eid: bool,
+    best_run_in_result: bool,
+) -> bool {
+    if is_app_filter {
+        debounce_pending || (app_supplement_in_flight && !has_selection)
+    } else {
+        debounce_pending
+            || snap_gen != current_gen
+            || (!has_selection && is_refining && has_best_run_eid && !best_run_in_result)
+    }
+}
+
+#[inline]
+fn effective_max_valid_mtime_for_opts(opts: &SearchOptions) -> u32 {
+    const FUTURE_MTIME_SKEW_SECS: u32 = 300;
+    let base = opts
+        .now_unix_sec
+        .unwrap_or_else(|| now_unix_sec().min(u32::MAX as u64) as u32);
+    base.saturating_add(FUTURE_MTIME_SKEW_SECS)
+}
+
+fn is_entry_allowed_by_future_mtime(
+    eng: &HybridEngine,
+    ov: &DeltaSnapshot,
+    eid: u32,
+    opts: &SearchOptions,
+    max_valid_mtime: u32,
+) -> bool {
+    if opts.sort != SortKey::Modified || opts.future_mtime_mode != FutureMtimeMode::Exclude {
+        return true;
+    }
+    let h = eng.materialize_entry(eid, Some(ov));
+    h.mtime_sec <= max_valid_mtime
+}
+
+fn select_best_run_for_result(
+    matched: &[(RunRecord, u32)],
+    res: &mut VirtualSearchResult,
+    is_preview_stage: bool,
+    allow_eid: impl Fn(u32) -> bool,
+) -> Option<(RunRecord, u32)> {
+    if matched.is_empty() {
+        return None;
+    }
+    let mut first_allowed: Option<(RunRecord, u32)> = None;
+    if is_preview_stage {
+        return matched
+            .iter()
+            .find(|(_, eid)| allow_eid(*eid))
+            .map(|(rec, eid)| (rec.clone(), *eid));
+    }
+    match &mut res.backing {
+        VirtualBacking::AllById { total, .. } => matched
+            .iter()
+            .find(|(_, eid)| (*eid & DELTA_BIT) == 0 && (*eid as usize) < *total && allow_eid(*eid))
+            .map(|(rec, eid)| (rec.clone(), *eid)),
+        VirtualBacking::HitIds(ids) => {
+            for (rec, eid) in matched {
+                if !allow_eid(*eid) {
+                    continue;
+                }
+                if first_allowed.is_none() {
+                    first_allowed = Some((rec.clone(), *eid));
+                }
+                if ids.contains(eid) {
+                    // For a complete (untruncated) result, prefer the highest-ranked allowed hit
+                    // that actually appears in `ids`. For a truncated result, if candidate #1 is
+                    // not in `ids`, append candidate #1 at the end instead of picking a lower hit.
+                    if res.total_hits <= ids.len() {
+                        return Some((rec.clone(), *eid));
+                    }
+                    if first_allowed.as_ref().is_some_and(|(_, feid)| feid == eid) {
+                        return Some((rec.clone(), *eid));
+                    }
+                    break;
+                }
+            }
+            if res.total_hits > ids.len() {
+                if let Some((rec, eid)) = first_allowed {
+                    ids.push(eid);
+                    return Some((rec, eid));
+                }
+            }
+            None
+        }
+    }
+}
+
 fn find_best_app_run_row(hits: &[apps::AppHit], rh: &RunHistory) -> Option<(usize, RunRecord)> {
     let mut best: Option<(usize, bool, u32, u64, String)> = None;
     for (idx, hit) in hits.iter().enumerate() {
@@ -10872,19 +11033,25 @@ unsafe fn handle_accelerator(app: &Rc<GuiApp>, msg: &MSG) -> bool {
             VK_RETURN => {
                 let mut st = app.state.borrow_mut();
                 commit_current_query_to_history(&mut st);
-                let in_flight = if st.filter_idx == FILTER_APP_IDX {
-                    st.debounce_pending
-                        || (st.app_supplement_in_flight && active_selected_rows(&st).is_empty())
-                } else {
-                    st.debounce_pending || st.snap.gen != st.current_gen
-                };
+                let has_sel = !active_selected_rows(&st).is_empty();
+                let in_flight = should_wait_query_on_enter(
+                    st.filter_idx == FILTER_APP_IDX,
+                    st.debounce_pending,
+                    st.app_supplement_in_flight,
+                    has_sel,
+                    st.snap.gen,
+                    st.current_gen,
+                    st.snap.is_refining,
+                    st.best_run_eid.is_some(),
+                    best_run_eid_in_result(&st).is_some(),
+                );
                 if in_flight {
                     KillTimer(st.hwnd_main, TIMER_DEBOUNCE);
                     if st.debounce_pending {
                         trigger_query(&mut st);
                     }
                     if st.filter_idx == FILTER_APP_IDX && !st.app_supplement_in_flight {
-                        if active_selected_rows(&st).is_empty() {
+                        if !has_sel {
                             if let Some(r) = find_best_run_count_row(&st) {
                                 let align = st.cfg.enter_scroll_align;
                                 select_list_row_aligned(&mut st, r, Some(align));
@@ -10895,8 +11062,7 @@ unsafe fn handle_accelerator(app: &Rc<GuiApp>, msg: &MSG) -> bool {
                     }
                     return true;
                 }
-                let sel = active_selected_rows(&st);
-                if sel.is_empty() {
+                if !has_sel {
                     if let Some(r) = find_best_run_count_row(&st) {
                         let align = st.cfg.enter_scroll_align;
                         select_list_row_aligned(&mut st, r, Some(align));
@@ -13320,6 +13486,10 @@ unsafe fn wnd_proc_inner(
                 st.pending_select_on_done = false;
                 st.pending_open_select_path = None;
                 st.pending_open_focus_list = false;
+                if st.sync_refresh_timer_armed {
+                    KillTimer(hwnd, TIMER_SYNC_REFRESH);
+                    st.sync_refresh_timer_armed = false;
+                }
                 let q_len = GetWindowTextLengthW(st.hwnd_edit);
                 if q_len > 0 && st.cfg.enable_search_history {
                     SetTimer(hwnd, TIMER_HIST_COMMIT, 2500, None);
@@ -13448,13 +13618,15 @@ unsafe fn wnd_proc_inner(
                 spawn_shell_warmup(AppConfig::ini_path());
             } else if wparam == TIMER_SYNC_REFRESH {
                 KillTimer(hwnd, TIMER_SYNC_REFRESH);
-                if should_defer_auto_live_refresh(
-                    IsWindowVisible(hwnd) != 0,
-                    IsIconic(hwnd) != 0,
-                    st.context_menu_open,
-                    has_active_selection(&st),
-                    is_viewport_scrolled_from_top(&st),
-                ) {
+                if is_user_query_busy_for_live_refresh(&st)
+                    || should_defer_auto_live_refresh(
+                        IsWindowVisible(hwnd) != 0,
+                        IsIconic(hwnd) != 0,
+                        st.context_menu_open,
+                        has_active_selection(&st),
+                        is_viewport_scrolled_from_top(&st),
+                    )
+                {
                     st.sync_refresh_timer_armed = false;
                     st.sync_refresh_deferred = true;
                 } else if GetKeyState(VK_LBUTTON as i32) < 0
@@ -13549,6 +13721,10 @@ unsafe fn wnd_proc_inner(
             let minimized = IsIconic(hwnd) != 0;
             let has_sel = has_active_selection(&st);
             let scrolled_away = is_viewport_scrolled_from_top(&st);
+            if is_user_query_busy_for_live_refresh(&st) {
+                st.sync_refresh_deferred = true;
+                return 0;
+            }
             if should_defer_auto_live_refresh(
                 visible,
                 minimized,
@@ -13594,7 +13770,7 @@ unsafe fn wnd_proc_inner(
                 }
                 if outcome.ok.is_ok() {
                     if let Some(live) = &st.live_sync {
-                        live.notify_base_swapped();
+                        live.notify_base_swapped_ex(outcome.reconcile_post_swap);
                     }
                     st.index_path = outcome.target_path.clone();
                     st.loaded_efu_paths.clear();
@@ -16195,10 +16371,8 @@ unsafe fn wnd_proc_inner(
                         st.snap.gen = p.gen;
                         st.snap.last_ov_added = p.live_added;
                         st.snap.last_ov_deleted = p.live_deleted;
-                        if stage != STAGE_LIVE_UPDATE {
-                            st.best_run_hit = p.best_run_hit;
-                            st.best_run_eid = p.best_run_eid;
-                        }
+                        st.best_run_hit = p.best_run_hit;
+                        st.best_run_eid = p.best_run_eid;
 
                         let show_n = st.snap.visible_count();
                         let is_refining = st.snap.is_refining;
@@ -16207,7 +16381,8 @@ unsafe fn wnd_proc_inner(
                             st.thumb_grid.set_item_count(show_n, false);
                             let explicit = std::mem::take(&mut st.preserved_sel_paths);
                             let anchor = live_anchor.unwrap();
-                            let plan = compute_snap_live_sync(
+                            let is_thumb = anchor.is_thumb;
+                            let mut plan = compute_snap_live_sync(
                                 &mut st,
                                 &metrics,
                                 &anchor,
@@ -16217,12 +16392,41 @@ unsafe fn wnd_proc_inner(
                                 &old_vis_fps,
                                 old_zebra_xor,
                             );
+                            let mut want_preview = false;
+                            if st.pending_select_on_done {
+                                st.pending_select_on_done = false;
+                                if let Some(r) = find_best_run_count_row(&st) {
+                                    st.manual_selection = true;
+                                    want_preview = st.cfg.show_preview_panel;
+                                    if is_thumb && !st.hwnd_thumb.is_null() {
+                                        let hwnd_thumb = st.hwnd_thumb;
+                                        let mut rc: RECT = std::mem::zeroed();
+                                        GetClientRect(hwnd_thumb, &mut rc);
+                                        let dpi = window_dpi(st.hwnd_main);
+                                        st.thumb_grid.select_row_aligned(
+                                            hwnd_thumb,
+                                            r,
+                                            rc.right - rc.left,
+                                            rc.bottom - rc.top,
+                                            dpi,
+                                        );
+                                        plan.select_aligned =
+                                            Some((r, st.cfg.enter_scroll_align));
+                                    } else {
+                                        plan.clear_selection = true;
+                                        plan.new_selection = None;
+                                        plan.scroll_target_top = None;
+                                        plan.select_aligned =
+                                            Some((r, st.cfg.enter_scroll_align));
+                                    }
+                                }
+                            }
                             QueryDoneOutcome::Apply {
                                 plan: Box::new(plan),
                                 stage,
                                 is_refining,
                                 show_n,
-                                want_preview: false,
+                                want_preview,
                                 immediate_preview: false,
                             }
                         } else {
@@ -17445,50 +17649,62 @@ fn main() {
         if recs.is_empty() {
             return Vec::new();
         }
-        let norms: Vec<String> = recs
-            .iter()
-            .map(|r| lighthing_core::overlay::normalize_win_path(&r.full_path))
+        let matcher = CompiledPathMatcher::from_opts(opts);
+        let cand_recs: Vec<(RunRecord, String)> = recs
+            .into_iter()
+            .filter_map(|rec| {
+                let norm = lighthing_core::overlay::normalize_win_path(&rec.full_path);
+                if matcher.may_match_path_without_meta(&norm) {
+                    Some((rec, norm))
+                } else {
+                    None
+                }
+            })
             .collect();
-        let refs: Vec<&str> = norms.iter().map(String::as_str).collect();
-        let base_lists = eng.find_all_entry_ids_by_paths_batch(&refs);
+        if cand_recs.is_empty() {
+            return Vec::new();
+        }
         let has_live_added = ov.has_live_added();
 
-        let mut out: Vec<(RunRecord, u32)> = Vec::with_capacity(max_n.min(recs.len()));
+        let mut out: Vec<(RunRecord, u32)> = Vec::with_capacity(max_n.min(cand_recs.len()));
         let mut seen_eids: Vec<u32> = Vec::with_capacity(max_n);
-        for (idx, rec) in recs.iter().enumerate() {
-            let mut eid_opt: Option<u32> = None;
-            if let Some(ids) = base_lists.get(idx) {
-                for &gid in ids {
-                    if !ov.is_deleted(gid as usize) {
-                        eid_opt = Some(gid);
-                        break;
+        for chunk in cand_recs.chunks(64) {
+            let refs: Vec<&str> = chunk.iter().map(|(_, norm)| norm.as_str()).collect();
+            let base_lists = eng.find_all_entry_ids_by_paths_batch(&refs);
+            for (idx, (rec, norm)) in chunk.iter().enumerate() {
+                let mut eid_opt: Option<u32> = None;
+                if let Some(ids) = base_lists.get(idx) {
+                    for &gid in ids {
+                        if !ov.is_deleted(gid as usize) {
+                            eid_opt = Some(gid);
+                            break;
+                        }
                     }
                 }
-            }
-            if eid_opt.is_none() && has_live_added {
-                let norm = &norms[idx];
-                if let Some(ov_idx) = (0..ov.added_len()).rev().find(|&k| {
-                    ov.added_get(k)
-                        .is_some_and(|e| !e.deleted && e.full_path().eq_ignore_ascii_case(norm))
-                }) {
-                    eid_opt = Some(DELTA_BIT | (ov_idx as u32));
+                if eid_opt.is_none() && has_live_added {
+                    if let Some(ov_idx) = (0..ov.added_len()).rev().find(|&k| {
+                        ov.added_get(k)
+                            .is_some_and(|e| !e.deleted && e.full_path().eq_ignore_ascii_case(norm))
+                    }) {
+                        eid_opt = Some(DELTA_BIT | (ov_idx as u32));
+                    }
                 }
-            }
-            let Some(eid) = eid_opt else {
-                continue;
-            };
-            if seen_eids.contains(&eid) {
-                continue;
-            }
-            let matched = matches_path_query_lazy(opts, &rec.full_path, || {
-                let h = eng.materialize_entry(eid, Some(ov));
-                Some((h.is_dir, h.size, h.mtime_sec))
-            });
-            if matched {
-                seen_eids.push(eid);
-                out.push((rec.clone(), eid));
-                if out.len() >= max_n {
-                    break;
+                let Some(eid) = eid_opt else {
+                    continue;
+                };
+                if seen_eids.contains(&eid) {
+                    continue;
+                }
+                let matched = matches_path_query_lazy(opts, norm, || {
+                    let h = eng.materialize_entry(eid, Some(ov));
+                    Some((h.is_dir, h.size, h.mtime_sec))
+                });
+                if matched {
+                    seen_eids.push(eid);
+                    out.push((rec.clone(), eid));
+                    if out.len() >= max_n {
+                        return out;
+                    }
                 }
             }
         }
@@ -17657,6 +17873,12 @@ fn main() {
                 let has_delta = ov_snap.has_live_added() || ov_snap.deleted_count() > 0;
                 let live_added = ov_snap.live_added_count();
                 let live_deleted = ov_snap.deleted_count();
+                let hist_need = if req.boost_history || req.want_best_run {
+                    32
+                } else {
+                    0
+                };
+                let max_valid_mtime = effective_max_valid_mtime_for_opts(&req.opts);
                 heap_dirty = true;
                 let search_res = {
                     let eng = eng_bg.read().unwrap();
@@ -17667,24 +17889,40 @@ fn main() {
                         ov_ref,
                         Some((&req_gen_bg, req.gen)),
                     );
-                    res.map(|r| {
+                    res.map(|mut r| {
+                        let matched =
+                            resolve_matching_run_history(&eng, &ov_snap, &req.opts, hist_need);
+                        let best_pair = if req.want_best_run {
+                            select_best_run_for_result(&matched, &mut r, false, |eid| {
+                                is_entry_allowed_by_future_mtime(
+                                    &eng,
+                                    &ov_snap,
+                                    eid,
+                                    &req.opts,
+                                    max_valid_mtime,
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         let boosted = if req.boost_history {
-                            resolve_matching_run_history(&eng, &ov_snap, &req.opts, 32)
-                                .into_iter()
-                                .map(|(_, id)| id)
-                                .collect()
+                            matched.into_iter().map(|(_, id)| id).collect()
                         } else {
                             Vec::new()
                         };
-                        (r, eng.mode().label(), eng.total_entries(), boosted)
+                        (r, eng.mode().label(), eng.total_entries(), best_pair, boosted)
                     })
                 };
-                let Some((res, mode_label, total_items, boosted)) = search_res else {
+                let Some((res, mode_label, total_items, best_pair, boosted)) = search_res else {
                     continue;
                 };
                 if req.gen != req_gen_bg.load(Ordering::Acquire) {
                     continue;
                 }
+                let (best_hit, best_eid) = match best_pair {
+                    Some((h, id)) => (Some(h), Some(id)),
+                    None => (None, None),
+                };
                 post_payload(QueryResultPayload {
                     gen: req.gen,
                     stage: STAGE_LIVE_UPDATE,
@@ -17697,8 +17935,8 @@ fn main() {
                     is_refining: false,
                     live_added,
                     live_deleted,
-                    best_run_hit: None,
-                    best_run_eid: None,
+                    best_run_hit: best_hit,
+                    best_run_eid: best_eid,
                     boosted_eids: boosted,
                 });
                 live_queries_since_trim = live_queries_since_trim.saturating_add(1);
@@ -17718,13 +17956,12 @@ fn main() {
             let has_delta1 = ov_snap1.has_live_added() || ov_snap1.deleted_count() > 0;
             let live_added1 = ov_snap1.live_added_count();
             let live_deleted1 = ov_snap1.deleted_count();
-            let hist_need = if req.boost_history {
+            let hist_need = if req.boost_history || req.want_best_run {
                 32
-            } else if req.want_best_run {
-                1
             } else {
                 0
             };
+            let max_valid_mtime = effective_max_valid_mtime_for_opts(&req.opts);
             heap_dirty = true;
             let stage1 = {
                 let eng = eng_bg.read().unwrap();
@@ -17735,22 +17972,44 @@ fn main() {
                     ov_ref,
                     Some((&req_gen_bg, req.gen)),
                 );
-                res.map(|r| {
-                    let matched = resolve_matching_run_history(&eng, &ov_snap1, &req.opts, hist_need);
+                res.map(|mut r| {
+                    let needs_stage2 = r.total_hits > FAST_PREVIEW_CAP
+                        && matches!(r.backing, VirtualBacking::HitIds(_))
+                        && r.visible_count() == FAST_PREVIEW_CAP;
+                    let matched =
+                        resolve_matching_run_history(&eng, &ov_snap1, &req.opts, hist_need);
                     let best_pair = if req.want_best_run {
-                        matched.first().map(|(rec, id)| (rec.clone(), *id))
+                        select_best_run_for_result(&matched, &mut r, needs_stage2, |eid| {
+                            is_entry_allowed_by_future_mtime(
+                                &eng,
+                                &ov_snap1,
+                                eid,
+                                &req.opts,
+                                max_valid_mtime,
+                            )
+                        })
                     } else {
                         None
                     };
                     let boosted = if req.boost_history {
-                        matched.into_iter().map(|(_, id)| id).collect()
+                        matched.iter().map(|(_, id)| *id).collect()
                     } else {
                         Vec::new()
                     };
-                    (r, eng.mode().label(), eng.total_entries(), best_pair, boosted)
+                    (
+                        r,
+                        needs_stage2,
+                        eng.mode().label(),
+                        eng.total_entries(),
+                        best_pair,
+                        boosted,
+                        matched,
+                    )
                 })
             };
-            let Some((res1, mode_label, total_items, best_pair1, boosted1)) = stage1 else {
+            let Some((res1, needs_stage2, mode_label, total_items, best_pair1, boosted1, matched)) =
+                stage1
+            else {
                 continue;
             };
             if req.gen != req_gen_bg.load(Ordering::Acquire) {
@@ -17761,9 +18020,6 @@ fn main() {
                 None => (None, None),
             };
             let first_ms = res1.elapsed_ms;
-            let needs_stage2 = res1.total_hits > FAST_PREVIEW_CAP
-                && matches!(res1.backing, VirtualBacking::HitIds(_))
-                && res1.visible_count() == FAST_PREVIEW_CAP;
 
             post_payload(QueryResultPayload {
                 gen: req.gen,
@@ -17777,7 +18033,7 @@ fn main() {
                 is_refining: needs_stage2,
                 live_added: live_added1,
                 live_deleted: live_deleted1,
-                best_run_hit: best_hit1.clone(),
+                best_run_hit: best_hit1,
                 best_run_eid: best_eid1,
                 boosted_eids: boosted1.clone(),
             });
@@ -17795,13 +18051,33 @@ fn main() {
                         ov_ref,
                         Some((&req_gen_bg, req.gen)),
                     )
+                    .map(|mut res2| {
+                        let best_pair2 = if req.want_best_run {
+                            select_best_run_for_result(&matched, &mut res2, false, |eid| {
+                                is_entry_allowed_by_future_mtime(
+                                    &eng,
+                                    &ov_snap1,
+                                    eid,
+                                    &req.opts,
+                                    max_valid_mtime,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        (res2, best_pair2)
+                    })
                 };
-                let Some(res2) = stage2_opt else {
+                let Some((res2, best_pair2)) = stage2_opt else {
                     continue;
                 };
                 if req.gen != req_gen_bg.load(Ordering::Acquire) {
                     continue;
                 }
+                let (best_hit2, best_eid2) = match best_pair2 {
+                    Some((h, id)) => (Some(h), Some(id)),
+                    None => (None, None),
+                };
                 post_payload(QueryResultPayload {
                     gen: req.gen,
                     stage: STAGE_EXPAND,
@@ -17814,8 +18090,8 @@ fn main() {
                     is_refining: false,
                     live_added: live_added1,
                     live_deleted: live_deleted1,
-                    best_run_hit: best_hit1,
-                    best_run_eid: best_eid1,
+                    best_run_hit: best_hit2,
+                    best_run_eid: best_eid2,
                     boosted_eids: boosted1,
                 });
                 if req.gen == req_gen_bg.load(Ordering::Acquire) {
@@ -19301,8 +19577,8 @@ mod tests {
         assert_eq!(live_refresh_delay_ms("   ", 500), 1200);
         // Broad typed query with >100k hits -> 1200 ms.
         assert_eq!(live_refresh_delay_ms("log", 250_000), 1200);
-        // Narrow typed query -> 250 ms.
-        assert_eq!(live_refresh_delay_ms("stats.json", 42), 250);
+        // Narrow typed query -> 100 ms.
+        assert_eq!(live_refresh_delay_ms("stats.json", 42), 100);
     }
 
     #[test]
@@ -19904,5 +20180,101 @@ mod tests {
             DestroyWindow(host);
             drop(ctx);
         }
+    }
+
+    #[test]
+    fn enter_waits_while_refining_when_best_run_missing_from_preview() {
+        // Refining Stage 1 finished with best_run_eid outside FAST_PREVIEW_CAP -> must wait.
+        assert!(should_wait_query_on_enter(
+            false, false, false, false, 7, 7, true, true, false
+        ));
+        // Already in preview stage -> can select immediately without waiting for Stage 2.
+        assert!(!should_wait_query_on_enter(
+            false, false, false, false, 7, 7, true, true, true
+        ));
+        // Finalized Stage 2 -> do not wait even if missing.
+        assert!(!should_wait_query_on_enter(
+            false, false, false, false, 7, 7, false, true, false
+        ));
+        // Already has a manual selection -> pressing Enter should open it right away.
+        assert!(!should_wait_query_on_enter(
+            false, false, false, true, 7, 7, true, true, false
+        ));
+        // Generation mismatch or debounce pending always waits.
+        assert!(should_wait_query_on_enter(
+            false, true, false, true, 7, 7, false, false, false
+        ));
+        assert!(should_wait_query_on_enter(
+            false, false, false, true, 6, 7, false, false, false
+        ));
+        // APP mode only waits on debounce or in-flight supplement with empty selection.
+        assert!(should_wait_query_on_enter(
+            true, false, true, false, 7, 7, false, false, false
+        ));
+        assert!(!should_wait_query_on_enter(
+            true, false, true, true, 7, 7, false, false, false
+        ));
+    }
+
+    #[test]
+    fn select_best_run_for_result_handles_cap_truncation_and_fallback() {
+        let mk_rec = |name: &str, rc: u32| RunRecord {
+            full_path: format!(r"D:\Tools\{name}.exe"),
+            run_count: rc,
+            last_run_unix: 1_797_900_000,
+        };
+        let mk_res = |ids: Vec<u32>, total_hits: usize| VirtualSearchResult {
+            backing: VirtualBacking::HitIds(ids),
+            total_hits,
+            elapsed_ms: 0.0,
+            blocks_scanned: 0,
+            blocks_total: 0,
+            ssd_bytes_read: 0,
+        };
+
+        let matched = vec![(mk_rec("top1", 50), 999), (mk_rec("second", 20), 42)];
+
+        // 1. Truncated result (`total_hits > ids.len()`): appends candidate #1 so row_of_eid works.
+        let mut trunc = mk_res((0..10).collect(), 500_000);
+        let picked = select_best_run_for_result(&matched, &mut trunc, false, |_| true);
+        assert_eq!(picked.as_ref().map(|(_, eid)| *eid), Some(999));
+        match &trunc.backing {
+            VirtualBacking::HitIds(ids) => {
+                assert_eq!(ids.len(), 11);
+                assert_eq!(ids[10], 999);
+            }
+            _ => panic!("expected HitIds"),
+        }
+
+        // 2. Complete result (`total_hits <= ids.len()`): falls back to #2 present in `ids`.
+        let mut complete = mk_res(vec![10, 42, 77], 3);
+        let picked2 = select_best_run_for_result(&matched, &mut complete, false, |_| true);
+        assert_eq!(picked2.as_ref().map(|(_, eid)| *eid), Some(42));
+        match &complete.backing {
+            VirtualBacking::HitIds(ids) => assert_eq!(ids.len(), 3),
+            _ => panic!("expected HitIds"),
+        }
+
+        // 3. Excluded candidate #1 (`allow_eid(999) == false`) falls back to #2 even when truncated.
+        let mut excl = mk_res((0..10).collect(), 500_000);
+        let picked3 = select_best_run_for_result(&matched, &mut excl, false, |eid| eid != 999);
+        assert_eq!(picked3.as_ref().map(|(_, eid)| *eid), Some(42));
+        match &excl.backing {
+            VirtualBacking::HitIds(ids) => assert_eq!(ids.last().copied(), Some(42)),
+            _ => panic!("expected HitIds"),
+        }
+
+        // 4. Preview stage returns #1 allowed without mutating `ids`.
+        let mut preview = mk_res((0..10).collect(), 1000);
+        let picked4 = select_best_run_for_result(&matched, &mut preview, true, |_| true);
+        assert_eq!(picked4.as_ref().map(|(_, eid)| *eid), Some(999));
+        match &preview.backing {
+            VirtualBacking::HitIds(ids) => assert_eq!(ids.len(), 10),
+            _ => panic!("expected HitIds"),
+        }
+
+        // 5. Complete result with no candidates in `ids` returns None.
+        let mut disjoint = mk_res(vec![1, 2, 3], 3);
+        assert!(select_best_run_for_result(&matched, &mut disjoint, false, |_| true).is_none());
     }
 }
